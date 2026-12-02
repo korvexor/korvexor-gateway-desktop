@@ -6,7 +6,15 @@
 
 [Windows x64 0.1.0 安装包](https://github.com/korvexor/korvexor-gateway-desktop/releases/download/v0.1.0/korvexor-gateway-desktop-0.1.0-windows-x64-setup.exe) · [SHA-256](https://github.com/korvexor/korvexor-gateway-desktop/releases/download/v0.1.0/korvexor-gateway-desktop-0.1.0-windows-x64-setup.exe.sha256) · [版本说明](https://github.com/korvexor/korvexor-gateway-desktop/releases/tag/v0.1.0)
 
+[Windows x64 0.1.0 ZIP 解压版](https://github.com/korvexor/korvexor-gateway-desktop/releases/download/v0.1.0/korvexor-gateway-desktop-0.1.0-windows-x64-zip.zip) · [ZIP SHA-256](https://github.com/korvexor/korvexor-gateway-desktop/releases/download/v0.1.0/korvexor-gateway-desktop-0.1.0-windows-x64-zip.zip.sha256)
+
 0.1.0 是用于 Windows 实机联调的未签名验证版。macOS 安装包待构建与验收。
+
+### Windows 安装向导提示文件写入失败
+
+选择 Abort 退出安装向导。关闭已打开的 Korvexor Gateway。按 `Win + R` 并输入 `%LOCALAPPDATA%`，然后将 ZIP 中的 `Korvexor Gateway` 文件夹复制到这个目录。双击其中的 `korvexor-gateway-desktop.exe` 启动。
+
+ZIP 解压版使用系统的 Microsoft Edge WebView2 Runtime。保留上述启动路径，工具才能配置实际客户端。
 
 ## Windows 测试
 

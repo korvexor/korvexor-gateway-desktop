@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Korvexor Gateway</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="mark" aria-hidden="true"><span></span></div>
+      <div><p class="brand">KORVEXOR</p><h1>Gateway 客户端接入</h1></div>
+    </header>
+    <p id="sandbox" class="sandbox" hidden>隔离开发模式 · 配置和重启均在测试环境模拟</p>
+    <section class="credentials" aria-labelledby="credential-label">
+      <label id="credential-label" for="key">Gateway API Key</label>
+      <input type="password" id="key" autocomplete="off" placeholder="输入 Gateway API Key" spellcheck="false">
+    </section>
+    <section aria-label="官方客户端">
+      <article data-client="codex">
+        <div class="client-heading">
+          <div><h2>Codex</h2><p>ChatGPT 桌面版</p></div>
+          <span class="badge" data-status>正在检测</span>
+        </div>
+        <div class="actions">
+          <button class="primary" data-action="apply" disabled>配置并重启</button>
+          <button data-action="restore" disabled>恢复原配置</button>
+          <button data-action="restart" disabled>重启</button>
+          <button class="link" data-action="download">官方下载</button>
+        </div>
+        <p data-message class="message" role="status"></p>
+      </article>
+      <article data-client="claude">
+        <div class="client-heading">
+          <div><h2>Claude Desktop</h2><p>第三方推理配置</p></div>
+          <span class="badge" data-status>正在检测</span>
+        </div>
+        <div class="actions">
+          <button class="primary" data-action="apply" disabled>准备导入</button>
+          <button data-action="restore" disabled>清理接入凭据</button>
+          <button data-action="restart" disabled>重启</button>
+          <button class="link" data-action="download">官方下载</button>
+        </div>
+        <p data-message class="message" role="status"></p>
+        <div class="profile" data-profile hidden>
+          <label for="profile-path">在 Claude Desktop 中选择「导入配置」并打开这个文件</label>
+          <input id="profile-path" readonly aria-label="Claude 配置文件路径">
+        </div>
+      </article>
+    </section>
+    <p id="global-status" class="message" role="alert"></p>
+  </main>
+</body>
+</html>

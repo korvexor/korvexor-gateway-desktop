@@ -1,0 +1,39 @@
+[package]
+name = "korvexor-gateway-desktop"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "gateway_desktop"
+
+[features]
+desktop = ["dep:tauri", "dep:tauri-build", "dep:open"]
+live = ["desktop", "dep:keyring", "dep:plist", "dep:reqwest", "dep:winreg"]
+
+[dependencies]
+fs2 = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+toml_edit = "0.23"
+open = { version = "5", optional = true }
+tauri = { version = "2", optional = true , features = [] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", features = ["apple-native"], optional = true }
+plist = { version = "1", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6", features = ["windows-native"], optional = true }
+winreg = { version = "0.56", optional = true }
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"], optional = true }
+
+[build-dependencies]
+tauri-build = { version = "2", optional = true , features = [] }
+
+[[bin]]
+name = "korvexor-gateway-desktop"
+path = "src/bin/gateway-desktop.rs"
+required-features = ["desktop"]

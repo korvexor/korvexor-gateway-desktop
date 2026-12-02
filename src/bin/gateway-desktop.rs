@@ -1,0 +1,127 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use gateway_desktop::desktop::{Action, Client, Desktop, Status};
+use std::sync::{Arc, Mutex};
+use tauri::State;
+
+type Shared = Arc<Mutex<Desktop>>;
+
+#[tauri::command]
+async fn status(state: State<'_, Shared>) -> Result<Status, String> {
+    let desktop = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(desktop.lock().map_err(|_| "桌面服务不可用")?.status())
+    })
+    .await
+    .map_err(|_| "无法读取客户端状态")?
+}
+
+#[tauri::command]
+async fn operate(
+    state: State<'_, Shared>,
+    client: Client,
+    action: String,
+    key: Option<String>,
+) -> Result<Action, String> {
+    let desktop = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut desktop = desktop.lock().map_err(|_| "桌面服务不可用")?;
+        match action.as_str() {
+            "apply" => desktop.apply(client, key.as_deref().ok_or("请输入 Gateway API Key")?),
+            "restore" => desktop.restore(client),
+            "restart" => Ok(desktop.restart(client)),
+            _ => Err("不支持的操作".into()),
+        }
+    })
+    .await
+    .map_err(|_| "桌面操作未完成")?
+}
+
+#[tauri::command]
+fn open_download(client: Client) -> Result<(), String> {
+    open::that(client.download()).map_err(|_| "无法打开官方下载页面".into())
+}
+
+fn main() {
+    #[cfg(all(
+        feature = "live",
+        any(windows, target_os = "macos"),
+        not(debug_assertions)
+    ))]
+    if let Some(code) = credential_mode() {
+        std::process::exit(code);
+    }
+
+    tauri::Builder::default()
+        .setup(|app| {
+            use tauri::Manager;
+            app.manage(Arc::new(Mutex::new(create_desktop(app)?)));
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![status, operate, open_download])
+        .run(tauri::generate_context!())
+        .expect("无法启动 Korvexor Gateway");
+}
+
+fn create_desktop(_app: &tauri::App) -> Result<Desktop, Box<dyn std::error::Error>> {
+    #[cfg(all(
+        feature = "live",
+        any(windows, target_os = "macos"),
+        not(debug_assertions)
+    ))]
+    if let Some(executable) = bundled_executable() {
+        use tauri::Manager;
+        return Ok(Desktop::installed(
+            _app.path().home_dir()?,
+            _app.path().app_data_dir()?,
+            executable,
+        )?);
+    }
+    Ok(Desktop::sandbox()?)
+}
+
+#[cfg(all(feature = "live", target_os = "macos", not(debug_assertions)))]
+fn bundled_executable() -> Option<std::path::PathBuf> {
+    use std::ffi::OsStr;
+    let executable = std::env::current_exe().ok()?;
+    let macos = executable.parent()?;
+    let contents = macos.parent()?;
+    let bundle = contents.parent()?;
+    (macos.file_name()? == "MacOS"
+        && contents.file_name()? == "Contents"
+        && bundle.extension() == Some(OsStr::new("app")))
+    .then_some(executable)
+}
+
+#[cfg(all(feature = "live", windows, not(debug_assertions)))]
+fn bundled_executable() -> Option<std::path::PathBuf> {
+    let root = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    let installed = root.join("Korvexor Gateway").canonicalize().ok()?;
+    let executable = std::env::current_exe().ok()?;
+    let resolved = executable.canonicalize().ok()?;
+    (resolved.parent()? == installed && resolved.file_name()? == "korvexor-gateway-desktop.exe")
+        .then_some(executable)
+}
+
+#[cfg(all(
+    feature = "live",
+    any(windows, target_os = "macos"),
+    not(debug_assertions)
+))]
+fn credential_mode() -> Option<i32> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next()?.as_os_str() != "--credential" {
+        return None;
+    }
+    let client = match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("codex") => Client::Codex,
+        Some("claude") => Client::Claude,
+        _ => return Some(2),
+    };
+    if args.next().is_some() || bundled_executable().is_none() {
+        return Some(2);
+    }
+    Some(i32::from(
+        gateway_desktop::desktop::emit_credential(client).is_err(),
+    ))
+}

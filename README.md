@@ -4,23 +4,23 @@
 
 ## 下载
 
-[Windows x64 0.1.0 安装包](https://github.com/korvexor/korvexor-gateway-desktop/releases/download/v0.1.0/korvexor-gateway-desktop-0.1.0-windows-x64-setup.exe) · [SHA-256](https://github.com/korvexor/korvexor-gateway-desktop/releases/download/v0.1.0/korvexor-gateway-desktop-0.1.0-windows-x64-setup.exe.sha256) · [版本说明](https://github.com/korvexor/korvexor-gateway-desktop/releases/tag/v0.1.0)
+[Windows x64 0.1.1 MSI 安装包](https://github.com/korvexor/korvexor-gateway-desktop/releases/download/v0.1.1/korvexor-gateway-desktop-0.1.1-windows-x64.msi) · [SHA-256](https://github.com/korvexor/korvexor-gateway-desktop/releases/download/v0.1.1/korvexor-gateway-desktop-0.1.1-windows-x64.msi.sha256) · [版本说明](https://github.com/korvexor/korvexor-gateway-desktop/releases/tag/v0.1.1)
 
 [Windows x64 0.1.0 ZIP 解压版](https://github.com/korvexor/korvexor-gateway-desktop/releases/download/v0.1.0/korvexor-gateway-desktop-0.1.0-windows-x64-zip.zip) · [ZIP SHA-256](https://github.com/korvexor/korvexor-gateway-desktop/releases/download/v0.1.0/korvexor-gateway-desktop-0.1.0-windows-x64-zip.zip.sha256)
 
-0.1.0 是用于 Windows 实机联调的未签名验证版。macOS 安装包待构建与验收。
+Windows 安装包为未签名验证版。macOS 安装包待构建与验收。
 
 ### Windows 安装向导提示文件写入失败
 
-选择 Abort 退出安装向导。关闭已打开的 Korvexor Gateway。按 `Win + R` 并输入 `%LOCALAPPDATA%`，然后将 ZIP 中的 `Korvexor Gateway` 文件夹复制到这个目录。双击其中的 `korvexor-gateway-desktop.exe` 启动。
+如果 0.1.0 安装向导提示写入失败，请退出向导后安装 0.1.1 MSI，再打开新建的「Korvexor Gateway Desktop」快捷方式。MSI 安装到当前用户目录 `%LOCALAPPDATA%\Programs\Korvexor Gateway`，由 Windows Installer 管理安装失败回滚。系统缺少 Microsoft Edge WebView2 Runtime 时，安装包会尝试通过微软的引导程序安装运行时。
 
-ZIP 解压版使用系统的 Microsoft Edge WebView2 Runtime。保留上述启动路径，工具才能配置实际客户端。
+0.1.0 ZIP 若仍需使用，请把压缩包内的 `Korvexor Gateway` 文件夹解压到 `%LOCALAPPDATA%`，然后双击文件夹里的程序。
 
 ## Windows 测试
 
 在独立测试机或隔离 Windows 用户下安装官方客户端。Codex 使用 ChatGPT 官方 MSIX，Claude 使用官方安装包提供的 Claude MSIX。已只读核对的包标识为 `OpenAI.Codex_2p2nqsd0c76g0` 和 `Claude_pzs8sxrjxfjjc`。Claude 一键配置使用 Anthropic 文档支持的用户策略，要求 Claude Desktop 4.16336.0 或更新版本，且机器和用户未配置其他 Claude 策略。
 
-1. 将 Gateway 工具安装到当前用户默认目录 `%LOCALAPPDATA%\Korvexor Gateway` 并打开。标题下方显示「隔离开发模式」时，此次运行只会模拟。
+1. 使用 MSI 将 Gateway 工具安装到当前用户默认目录 `%LOCALAPPDATA%\Programs\Korvexor Gateway` 并打开。标题下方显示「隔离开发模式」时，此次运行只会模拟。
 2. 填写可用 Gateway API Key，选择一个客户端，点击「配置并重启」。若提示客户端仍在运行，正常退出后使用「重启」。Codex 验证要求 Key 能访问工具支持的 Codex 模型。
 3. 在客户端开启一条新会话，确认流式响应与一次本地工具调用。从 Gateway 调用记录核对协议、模型和请求标识。
 4. 回到工具点击「恢复原配置」。确认重开后改回原 provider 或 Claude 原有模式。若用户在工具应用后改动了同一配置项，工具会显示冲突。
@@ -39,13 +39,16 @@ cargo run --locked --features desktop
 
 ## 客户端验证包
 
-需要 Rust、Tauri 系统依赖和 Node.js。构建命令选用对应 OS 的主机。
+需要 Rust 和 Tauri 系统依赖。在 Windows x64 上使用 PowerShell 和 WiX Toolset 3.14 构建 MSI，验证脚本另需 Node.js。脚本默认查找 Tauri 的 WiX 工具缓存，也可用 `-WixDirectory` 提供 WiX 安装目录。
+
+```powershell
+./scripts/build-windows-msi.ps1
+./scripts/test-windows-msi.ps1 -Msi ./target/windows-msi/korvexor-gateway-desktop-0.1.1-windows-x64.msi
+```
+
+在 macOS 上构建验证应用包。
 
 ```sh
-# Windows x64 验证安装包
-npx --yes --package @tauri-apps/cli@2 tauri build --features live --bundles nsis --ci
-
-# macOS 验证应用包
 npx --yes --package @tauri-apps/cli@2 tauri build --features live --bundles app --ci
 ```
 

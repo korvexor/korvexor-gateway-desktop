@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="Korvexor Gateway Desktop" Language="1033"
+           Version="$(var.ProductVersion)" Manufacturer="Korvexor"
+           UpgradeCode="5D257D2D-860C-4038-85D5-86F563DECFA3">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser"
+             InstallPrivileges="limited" />
+    <MediaTemplate EmbedCab="yes" />
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of Korvexor Gateway Desktop is already installed." />
+
+    <Icon Id="GatewayIcon" SourceFile="$(var.IconFile)" />
+    <Property Id="ARPPRODUCTICON" Value="GatewayIcon" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/korvexor/korvexor-gateway-desktop" />
+    <Property Id="EXISTING_INSTALLDIR" Secure="yes">
+      <RegistrySearch Id="PreviousInstallPath" Root="HKCU"
+                      Key="Software\Korvexor\GatewayDesktop\Installer"
+                      Name="InstallPath" Type="raw" Win64="yes" />
+    </Property>
+    <SetProperty Id="INSTALLDIR" Value="[EXISTING_INSTALLDIR]" Before="CostFinalize" Sequence="both">
+      EXISTING_INSTALLDIR AND NOT INSTALLDIR
+    </SetProperty>
+    <SetProperty Id="ARPINSTALLLOCATION" Value="[INSTALLDIR]" After="CostFinalize" />
+
+    <Property Id="WEBVIEW2_MACHINE">
+      <RegistrySearch Id="WebView2Machine" Root="HKLM"
+                      Key="SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+                      Name="pv" Type="raw" Win64="no" />
+    </Property>
+    <Property Id="WEBVIEW2_USER">
+      <RegistrySearch Id="WebView2User" Root="HKCU"
+                      Key="SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+                      Name="pv" Type="raw" Win64="no" />
+    </Property>
+    <Binary Id="WebView2Bootstrapper" SourceFile="$(var.WebView2Bootstrapper)" />
+    <CustomAction Id="InstallWebView2" BinaryKey="WebView2Bootstrapper"
+                  ExeCommand="/silent /install" Execute="immediate" Return="check" />
+    <InstallExecuteSequence>
+      <Custom Action="InstallWebView2" Before="InstallInitialize">
+        NOT Installed AND NOT (WEBVIEW2_MACHINE AND WEBVIEW2_MACHINE &lt;&gt; "0.0.0.0")
+        AND NOT (WEBVIEW2_USER AND WEBVIEW2_USER &lt;&gt; "0.0.0.0")
+      </Custom>
+    </InstallExecuteSequence>
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="UserPrograms" Name="Programs">
+          <Directory Id="INSTALLDIR" Name="Korvexor Gateway" />
+        </Directory>
+      </Directory>
+      <Directory Id="DesktopFolder" />
+      <Directory Id="ProgramMenuFolder" />
+    </Directory>
+
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="ApplicationFiles" Guid="549E9633-7B80-4945-A94D-3B9C9B7A31CD" Win64="yes">
+        <File Id="GatewayDesktopExe" Source="$(var.ApplicationExe)" />
+        <RegistryValue Root="HKCU" Key="Software\Korvexor\GatewayDesktop\Installer"
+                       Name="InstallPath" Value="[INSTALLDIR]" Type="string" KeyPath="yes" />
+        <RemoveFolder Id="RemoveApplicationFolder" On="uninstall" />
+        <RemoveFolder Id="RemoveUserProgramsFolder" Directory="UserPrograms" On="uninstall" />
+        <Shortcut Id="GatewayDesktopShortcut" Name="Korvexor Gateway Desktop"
+                  Directory="DesktopFolder" Target="[#GatewayDesktopExe]" WorkingDirectory="INSTALLDIR" />
+        <Shortcut Id="GatewayStartMenuShortcut" Name="Korvexor Gateway Desktop"
+                  Directory="ProgramMenuFolder" Target="[#GatewayDesktopExe]" WorkingDirectory="INSTALLDIR" />
+      </Component>
+    </DirectoryRef>
+    <Feature Id="GatewayDesktop" Title="Korvexor Gateway Desktop" Level="1">
+      <ComponentRef Id="ApplicationFiles" />
+    </Feature>
+  </Product>
+</Wix>

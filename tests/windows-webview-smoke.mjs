@@ -62,7 +62,7 @@ try {
       const timeout = setTimeout(() => {
         socket.removeEventListener('message', receive);
         fail(new Error('WebView evaluation timed out'));
-      }, 6_000);
+      }, 25_000);
       socket.addEventListener('message', receive);
       socket.send(JSON.stringify({
         id, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true },
@@ -71,32 +71,38 @@ try {
   }
 
   const result = await evaluate(`(async () => {
-    for (let i = 0; i < 30 && document.querySelector('#sandbox')?.hidden; i++) {
-      await new Promise(resolve => setTimeout(resolve, 100));
+    async function waitFor(predicate, describe) {
+      const deadline = Date.now() + 7_000;
+      while (!predicate() && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      if (!predicate()) throw Error(describe());
     }
+    await waitFor(() => document.querySelector('#sandbox')?.hidden === false,
+      () => 'The isolated UI did not finish loading');
     const sandbox = await window.__TAURI__.core.invoke('status');
     if (!sandbox.sandbox) throw Error('expected a development build outside the install directory');
     const codex = document.querySelector('[data-client="codex"]');
     const key = document.querySelector('#key');
+    async function click(card, action, isDone) {
+      const button = card.querySelector('[data-action="' + action + '"]');
+      const message = card.querySelector('[data-message]');
+      await waitFor(() => !button.disabled, () => action + ' is disabled: ' + message.textContent);
+      button.click();
+      await waitFor(() => isDone() || message.hasAttribute('data-error'),
+        () => action + ' did not complete: ' + message.textContent);
+      if (message.hasAttribute('data-error')) throw Error(action + ' failed: ' + message.textContent);
+    }
     key.value = 'synthetic-fixture-key';
     key.dispatchEvent(new Event('input'));
-    codex.querySelector('[data-action="apply"]').click();
-    for (let i = 0; i < 30 && codex.querySelector('[data-status]').textContent !== '已配置'; i++) {
-      await new Promise(resolve => setTimeout(resolve, 100));
-    }
+    await click(codex, 'apply', () => codex.querySelector('[data-status]').textContent === '已配置');
     const applied = codex.querySelector('[data-status]').textContent;
-    codex.querySelector('[data-action="restore"]').click();
-    for (let i = 0; i < 30 && codex.querySelector('[data-status]').textContent !== '已安装'; i++) {
-      await new Promise(resolve => setTimeout(resolve, 100));
-    }
+    await click(codex, 'restore', () => codex.querySelector('[data-status]').textContent === '已安装');
     const restored = codex.querySelector('[data-status]').textContent;
     const claude = document.querySelector('[data-client="claude"]');
     key.value = 'synthetic-fixture-key';
     key.dispatchEvent(new Event('input'));
-    claude.querySelector('[data-action="apply"]').click();
-    for (let i = 0; i < 30 && claude.querySelector('[data-profile]').hidden; i++) {
-      await new Promise(resolve => setTimeout(resolve, 100));
-    }
+    await click(claude, 'apply', () => !claude.querySelector('[data-profile]').hidden);
     return { applied, restored, claudeProfile: claude.querySelector('#profile-path').value };
   })()`);
   assert.equal(result.applied, '已配置');

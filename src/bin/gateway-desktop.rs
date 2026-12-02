@@ -96,10 +96,20 @@ fn bundled_executable() -> Option<std::path::PathBuf> {
 #[cfg(all(feature = "live", windows, not(debug_assertions)))]
 fn bundled_executable() -> Option<std::path::PathBuf> {
     let root = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-    let installed = root.join("Korvexor Gateway").canonicalize().ok()?;
     let executable = std::env::current_exe().ok()?;
     let resolved = executable.canonicalize().ok()?;
-    (resolved.parent()? == installed && resolved.file_name()? == "korvexor-gateway-desktop.exe")
+    if resolved.file_name()? != "korvexor-gateway-desktop.exe" {
+        return None;
+    }
+    let directory = resolved.parent()?;
+    let allowed = [
+        root.join("Programs").join("Korvexor Gateway"),
+        root.join("Korvexor Gateway"),
+    ];
+    allowed
+        .into_iter()
+        .filter_map(|path| path.canonicalize().ok())
+        .any(|path| path == directory)
         .then_some(executable)
 }
 

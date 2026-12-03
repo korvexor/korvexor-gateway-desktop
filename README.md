@@ -8,7 +8,7 @@
 
 [Windows x64 0.1.0 ZIP 解压版](https://github.com/korvexor/korvexor-gateway-desktop/releases/download/v0.1.0/korvexor-gateway-desktop-0.1.0-windows-x64-zip.zip) · [ZIP SHA-256](https://github.com/korvexor/korvexor-gateway-desktop/releases/download/v0.1.0/korvexor-gateway-desktop-0.1.0-windows-x64-zip.zip.sha256)
 
-Windows 安装包为未签名验证版。macOS 安装包待构建与验收。
+Windows 安装包为未签名验证版。macOS 基础版已通过 Apple Silicon 和 Intel 的原生构建验证，目前仅用于验证。
 
 ## macOS 使用方式
 

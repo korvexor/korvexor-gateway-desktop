@@ -9,7 +9,7 @@
 - `INSTALLER_PUBLIC_ORIGIN` 为桌面可访问的 HTTPS 源站地址，例如 `https://installers.example.com`。
 - `INSTALLER_CATALOG_FILE` 指向审核后的目录 JSON。未填写时服务使用空目录，空目录的授权和下载入口返回 404。
 - `INSTALLER_INTERNAL_BEARER_TOKEN` 为 Gateway 与下载服务共享的独立凭据。启用任何资产时必填，使用随机生成的至少 32 字符 Bearer 凭据，由服务端密钥配置注入。
-- `INSTALLER_UPSTREAM_PROXY_ORIGIN` 为受控 HTTP 或 HTTPS 代理的源站地址，例如 `https://proxy.example.com:8443`。启用任何资产时必填。代理需允许对已审核的厂商域名建立 HTTPS 隧道。跨主机传输代理认证信息时使用 HTTPS 代理。
+- `INSTALLER_UPSTREAM_PROXY_ORIGIN` 为受控代理的源站地址，例如 `https://proxy.example.com:8443`。启用任何资产时必填。跨主机必须使用 HTTPS。仅同机 `127.0.0.1` 或 `[::1]` 的受控代理可使用 HTTP。代理需允许对已审核的厂商域名建立 HTTPS 隧道。
 - `INSTALLER_UPSTREAM_PROXY_USERNAME` 和 `INSTALLER_UPSTREAM_PROXY_PASSWORD` 成对配置为代理的 Basic 认证凭据。安装包票据和 Gateway 凭据仅在服务的入站端使用，代理凭据仅发往配置的代理。
 - `INSTALLER_CACHE_ROOT` 为可选的、由服务账号独占的预建目录。默认使用系统临时目录。服务在其中创建专用缓存目录，正常停止时清理。异常终止后，可在确认进程退出后清理其遗留的缓存目录。
 - `INSTALLER_LISTEN_HOST` 和 `INSTALLER_LISTEN_PORT` 可为私有入口调整绑定地址。每套入口运行一个进程，令牌、额度与缓存都由该进程管理。重启会使已签发的票据失效。

@@ -19,6 +19,9 @@ function proxySettings(proxy) {
   const url = new URL(proxy.origin);
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password
     || url.href !== url.origin + '/' || !url.hostname) throw new Error('invalid proxy origin');
+  if (url.protocol === 'http:' && !['127.0.0.1', '[::1]'].includes(url.hostname)) {
+    throw new Error('proxy transport must use HTTPS outside loopback');
+  }
   const { username, password } = proxy;
   if ((username !== undefined || password !== undefined)
     && (typeof username !== 'string' || !username || username.includes(':')

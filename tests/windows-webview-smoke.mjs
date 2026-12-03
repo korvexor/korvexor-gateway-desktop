@@ -97,8 +97,20 @@ try {
     key.dispatchEvent(new Event('input'));
     await click(codex, 'apply', () => codex.querySelector('[data-status]').textContent === '已配置');
     const applied = codex.querySelector('[data-status]').textContent;
+    const credential = () => codex.querySelector('[data-credential]').textContent;
+    if (!credential().includes('••••-key') || credential().includes('synthetic-fixture-key')) {
+      throw Error('The credential readback was not masked');
+    }
+    await click(codex, 'test_key', () => codex.querySelector('[data-message]').textContent.includes('验证通过'));
+    await click(codex, 'test_inference', () => codex.querySelector('[data-message]').textContent.includes('模拟推理验证'));
+    key.value = 'synthetic-rotated-key-2026';
+    key.dispatchEvent(new Event('input'));
+    await click(codex, 'update_key', () =>
+      credential().includes('••••2026') && codex.querySelector('[data-status]').textContent === '待重启');
+    await click(codex, 'restart', () => codex.querySelector('[data-status]').textContent === '已配置');
     await click(codex, 'restore', () => codex.querySelector('[data-status]').textContent === '已安装');
     const restored = codex.querySelector('[data-status]').textContent;
+    if (credential() !== '未保存 Korvexor Key') throw Error('The restored credential is still shown as saved');
     const claude = document.querySelector('[data-client="claude"]');
     key.value = 'synthetic-fixture-key';
     key.dispatchEvent(new Event('input'));

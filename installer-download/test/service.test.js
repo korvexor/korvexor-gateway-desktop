@@ -15,6 +15,13 @@ const grantPath = '/internal/v1/download-authorizations';
 const assetPath = `/v1/installers/codex/windows/x64/${digest}`;
 const selection = { product: 'codex', platform: 'windows', arch: 'x64', subject: 'key:sample' };
 
+test('refuses plaintext proxy credentials outside the loopback interface', async () => {
+  await assert.rejects(createDownloadService({
+    publicOrigin: 'https://downloads.example.test',
+    proxy: { origin: 'http://proxy.example.test:8080', username: 'test', password: 'test-only' },
+  }), /proxy transport must use HTTPS/);
+});
+
 async function start(t, server, protocol = 'http') {
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');

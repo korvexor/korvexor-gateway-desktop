@@ -1,10 +1,14 @@
 const invoke = window.__TAURI__?.core.invoke;
-const key = document.querySelector('#key');
 const sandbox = document.querySelector('#sandbox');
 const globalStatus = document.querySelector('#global-status');
+const version = document.querySelector('#app-version');
+const updateStatus = document.querySelector('#update-status');
+const checkUpdate = document.querySelector('[data-action="check_update"]');
+const installUpdate = document.querySelector('[data-action="install_update"]');
 const installs = new Map();
 let busy = false;
 let clients = [];
+let updateVersion;
 
 function setText(card, selector, text) {
   const element = card.querySelector(selector);
@@ -36,8 +40,14 @@ function verification(info) {
 }
 
 function render() {
+  if (checkUpdate) checkUpdate.disabled = busy;
+  if (installUpdate) {
+    installUpdate.disabled = busy;
+    installUpdate.hidden = !updateVersion;
+  }
   for (const info of clients) {
     const card = document.querySelector(`[data-client="${info.client}"]`);
+    const hasKey = Boolean(card.querySelector('[data-key]').value.trim());
     const install = installs.get(info.client);
     setText(card, '[data-status]', badge(info));
     setText(card, '[data-credential]', info.key_mask ? `Korvexor Key ${info.key_mask} 已保存` : '未保存 Korvexor Key');
@@ -52,7 +62,7 @@ function render() {
       switch (action) {
         case 'apply':
           button.textContent = info.automatic ? '配置并重启' : '准备导入';
-          button.disabled ||= !info.installed || !key.value.trim();
+          button.disabled ||= !info.installed || !hasKey;
           break;
         case 'restore':
           button.textContent = info.automatic ? '恢复原配置' : '准备恢复原配置';
@@ -68,7 +78,7 @@ function render() {
           button.disabled ||= !info.key_mask || info.key_validation !== 'verified';
           break;
         case 'update_key':
-          button.disabled ||= !info.key_mask || !key.value.trim();
+          button.disabled ||= !info.key_mask || !hasKey;
           break;
         case 'confirm_import':
           button.hidden = info.configuration_state !== 'import_pending';
@@ -77,7 +87,7 @@ function render() {
           button.hidden = info.configuration_state !== 'restore_confirmation';
           break;
         case 'prepare_installer':
-          button.disabled ||= !sandbox.hidden || !(info.key_mask || key.value.trim()) || install?.phase === 'waiting';
+          button.disabled ||= !sandbox.hidden || !(info.key_mask || hasKey) || install?.phase === 'waiting';
           break;
         case 'launch_installer':
           button.hidden = install?.phase !== 'ready';
@@ -114,7 +124,7 @@ async function refresh() {
   render();
 }
 
-async function installerAction(client, action) {
+async function installerAction(client, action, key) {
   let progressTimer;
   try {
     let result;
@@ -133,7 +143,7 @@ async function installerAction(client, action) {
           // The command result remains the source of truth for the operation.
         }
       }, 350);
-      result = await invoke(action, { client, key: key.value.trim() || null });
+      result = await invoke(action, { client, key: key.trim() || null });
     } else if (action === 'launch_installer') {
       result = await invoke(action, { client });
     } else {
@@ -147,12 +157,63 @@ async function installerAction(client, action) {
   }
 }
 
+async function updateAction(action) {
+  if (action === 'install_update') {
+    if (!updateVersion) return;
+    const nextStep = navigator.userAgent.includes('Windows')
+      ? '工具将退出，安装完成后请从快捷方式重新打开。'
+      : '安装完成后工具会自动重新打开。';
+    if (!window.confirm(`安装 v${updateVersion}？${nextStep}`)) return;
+  }
+  busy = true;
+  delete updateStatus.dataset.error;
+  render();
+  try {
+    if (action === 'check_update') {
+      updateVersion = undefined;
+      updateStatus.textContent = '正在检查更新…';
+      const result = await invoke('check_update');
+      if (result.state === 'available') updateVersion = result.version;
+      updateStatus.textContent = result.message;
+    } else {
+      const progress = new window.__TAURI__.core.Channel(event => {
+        if (event.phase === 'installing') {
+          updateStatus.textContent = '正在安装更新…';
+        } else {
+          const percent = event.total ? ` ${Math.min(100, Math.floor(event.downloaded * 100 / event.total))}%` : '';
+          updateStatus.textContent = `正在下载更新…${percent}`;
+        }
+      });
+      updateStatus.textContent = '正在下载更新…';
+      await invoke('install_update', { version: updateVersion, progress });
+      updateVersion = undefined;
+    }
+  } catch (error) {
+    updateStatus.textContent = String(error);
+    updateStatus.dataset.error = '';
+  } finally {
+    busy = false;
+    render();
+  }
+}
+
 async function handle(event) {
   const button = event.target.closest('button[data-action]');
-  if (!button || busy || !invoke) return;
+  if (!button || !invoke) return;
+  const action = button.dataset.action;
+  if (action === 'open_website') {
+    try {
+      await invoke(action);
+    } catch (error) {
+      globalStatus.textContent = String(error);
+    }
+    return;
+  }
+  if (busy) return;
+  if (action === 'check_update' || action === 'install_update') return updateAction(action);
   const card = button.closest('[data-client]');
   const client = card.dataset.client;
-  const action = button.dataset.action;
+  const key = card.querySelector('[data-key]');
   const message = card.querySelector('[data-message]');
   const info = clients.find(entry => entry.client === client);
   const reboot = action === 'restart' || (info?.automatic && ['apply', 'restore'].includes(action));
@@ -169,13 +230,14 @@ async function handle(event) {
     if (action === 'download') {
       await invoke('open_download', { client });
     } else if (action.endsWith('_installer')) {
-      await installerAction(client, action);
+      await installerAction(client, action, key.value);
     } else {
       message.textContent = '正在处理…';
       const usesKey = action === 'apply' || action === 'update_key';
-      const result = await invoke('operate', { action, client, key: usesKey ? key.value : null });
+      const submittedKey = usesKey ? key.value : null;
+      const result = await invoke('operate', { action, client, key: submittedKey });
       message.textContent = result.message;
-      if (usesKey) key.value = '';
+      if (usesKey && key.value === submittedKey) key.value = '';
       if (info && result.state === 'restart_pending') info.restart_state = 'pending';
       if (info && result.state === 'restarted') info.restart_state = 'completed';
       render();
@@ -192,10 +254,13 @@ async function handle(event) {
   }
 }
 
-key.addEventListener('input', render);
+for (const field of document.querySelectorAll('[data-key]')) field.addEventListener('input', render);
 document.addEventListener('click', handle);
 if (invoke) {
   refresh();
+  if (version) invoke('app_version').then(value => { version.textContent = `v${value}`; }).catch(error => {
+    globalStatus.textContent = String(error);
+  });
 } else {
   globalStatus.textContent = '请从 Korvexor Gateway 桌面应用打开。';
 }

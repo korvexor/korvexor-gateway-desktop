@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <UI Id="GatewayDesktopUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+      <Property Id="WixUI_Mode" Value="Minimal" />
+      <Property Id="ARPNOMODIFY" Value="1" />
+
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="GatewayInstallDlg">NOT Installed</Publish>
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Order="2">Installed AND PATCH</Publish>
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg">1</Publish>
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg">1</Publish>
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" Order="2">1</Publish>
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="DoAction" Value="CheckGatewayData" Order="2">1</Publish>
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="GatewayRemoveDlg" Order="3">1</Publish>
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg">NOT PATCH</Publish>
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2">PATCH</Publish>
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return">1</Publish>
+
+      <Dialog Id="GatewayInstallDlg" Width="370" Height="270" Title="[ProductName] Setup" TrackDiskSpace="yes">
+        <Control Id="Install" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="&amp;Install">
+          <Publish Event="SpawnDialog" Value="OutOfDiskDlg">OutOfDiskSpace = 1</Publish>
+          <Publish Event="EndDialog" Value="Return">OutOfDiskSpace &lt;&gt; 1</Publish>
+        </Control>
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="&lt; &amp;Back">
+          <Publish Event="NewDialog" Value="WelcomeDlg">1</Publish>
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg">1</Publish>
+        </Control>
+        <Control Id="Title" Type="Text" X="20" Y="21" Width="330" Height="20"
+                 Text="{\WixUI_Font_Bigger}Ready to install" />
+        <Control Id="Scope" Type="Text" X="20" Y="59" Width="330" Height="22"
+                 Text="[ProductName] will be installed for your Windows account." />
+        <Control Id="InstallPath" Type="Text" X="20" Y="89" Width="330" Height="45" NoPrefix="yes"
+                 Text="[INSTALLDIR]" />
+        <Control Id="Shortcuts" Type="Text" X="20" Y="139" Width="330" Height="36"
+                 Text="Setup adds shortcuts to your desktop and Start menu." />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+      </Dialog>
+
+      <Dialog Id="GatewayRemoveDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="Remove" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="&amp;Remove">
+          <Publish Property="GATEWAY_REMOVE_DATA" Value="{}">1</Publish>
+          <Publish Property="GATEWAY_REMOVE_DATA" Value="1">GatewayCleanupChoice = "1" AND GatewayDataCanBeRemoved = "1"</Publish>
+          <Publish Property="GatewayRemovalConfirmed" Value="1">1</Publish>
+          <Publish Event="Remove" Value="All">1</Publish>
+          <Publish Event="EndDialog" Value="Return">1</Publish>
+        </Control>
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="&lt; &amp;Back">
+          <Condition Action="hide">REMOVE = "ALL"</Condition>
+          <Publish Property="GatewayCleanupChoice" Value="{}">1</Publish>
+          <Publish Event="NewDialog" Value="MaintenanceTypeDlg">1</Publish>
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg">1</Publish>
+        </Control>
+        <Control Id="Title" Type="Text" X="20" Y="21" Width="330" Height="20"
+                 Text="{\WixUI_Font_Bigger}Remove [ProductName]" />
+        <Control Id="Description" Type="Text" X="20" Y="58" Width="330" Height="26"
+                 Text="Setup removes the application and its shortcuts. It keeps your Gateway Desktop data by default." />
+        <Control Id="Cleanup" Type="CheckBox" X="20" Y="94" Width="330" Height="19"
+                 Property="GatewayCleanupChoice" CheckBoxValue="1" Text="&amp;Delete Gateway Desktop local data">
+          <Condition Action="disable">GatewayDataCanBeRemoved &lt;&gt; "1"</Condition>
+        </Control>
+        <Control Id="CleanupExplanation" Type="Text" X="32" Y="119" Width="318" Height="40"
+                 Text="This clears Gateway Desktop settings and its WebView data. Codex and Claude settings and saved credentials are kept." />
+        <Control Id="CleanupUnavailable" Type="Text" X="32" Y="168" Width="318" Height="46" Hidden="yes"
+                 Text="Setup could not verify that local data can be deleted safely. If a client uses Gateway, restore its original configuration in Gateway Desktop before removing the app.">
+          <Condition Action="show">GatewayDataCanBeRemoved &lt;&gt; "1"</Condition>
+        </Control>
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+      </Dialog>
+
+      <InstallUISequence>
+        <Show Dialog="MaintenanceWelcomeDlg" Before="ProgressDlg">Installed AND NOT RESUME AND NOT Preselected AND NOT PATCH AND REMOVE &lt;&gt; "ALL"</Show>
+        <Show Dialog="ResumeDlg" Before="ProgressDlg">Installed AND (RESUME OR Preselected) AND NOT GatewayRemovalConfirmed</Show>
+        <Custom Action="CheckGatewayData" Before="GatewayRemoveDlg">Installed AND REMOVE = "ALL" AND NOT GatewayRemovalConfirmed</Custom>
+        <Show Dialog="GatewayRemoveDlg" Before="MaintenanceWelcomeDlg">Installed AND REMOVE = "ALL" AND NOT GatewayRemovalConfirmed AND NOT RESUME</Show>
+      </InstallUISequence>
+    </UI>
+    <UIRef Id="WixUI_Common" />
+  </Fragment>
+</Wix>

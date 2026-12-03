@@ -46,34 +46,7 @@ jobs:
         shell: bash
         env:
           DESKTOP_PREVIEW_UPLOAD: ${{ secrets.DESKTOP_PREVIEW_UPLOAD }}
-        run: |
-          set -euo pipefail
-          umask 077
-          mkdir -m 700 "$RUNNER_TEMP/desktop-preview-upload"
-          python3 - <<'PY'
-          import json, os, re
-          from pathlib import Path
-
-          config = json.loads(os.environ['DESKTOP_PREVIEW_UPLOAD'])
-          if not re.fullmatch(r'[a-zA-Z0-9.-]+', config['host']) or not re.fullmatch(r'[a-z][a-z0-9-]+', config['user']):
-              raise ValueError('Invalid preview intake address')
-          if not re.fullmatch(r'ssh-ed25519 [A-Za-z0-9+/=]+', config['hostKey']):
-              raise ValueError('Invalid preview intake host key')
-          folder = Path(os.environ['RUNNER_TEMP']) / 'desktop-preview-upload'
-          (folder / 'key').write_text(config['key'])
-          (folder / 'known_hosts').write_text(f"{config['host']} {config['hostKey']}\n")
-          (folder / 'config').write_text(f"""Host desktop-preview-intake
-            HostName {config['host']}
-            User {config['user']}
-            IdentityFile \"{folder / 'key'}\"
-            UserKnownHostsFile \"{folder / 'known_hosts'}\"
-            StrictHostKeyChecking yes
-            IdentitiesOnly yes
-            BatchMode yes
-            ConnectTimeout 10
-          """)
-          PY
-          ssh -F "$RUNNER_TEMP/desktop-preview-upload/config" desktop-preview-intake probe
+        run: python3 -B scripts/desktop-preview-upload.py
       - name: Install Rust
         run: |
           rustup update stable --no-self-update
@@ -115,16 +88,10 @@ jobs:
       - name: Transfer preview DMG directly to release intake
         if: inputs.deliver_preview
         shell: bash
+        env:
+          DESKTOP_PREVIEW_UPLOAD: ${{ secrets.DESKTOP_PREVIEW_UPLOAD }}
         run: |
           set -euo pipefail
           set -- "target/$TARGET/release/bundle/dmg"/*.dmg
           test "$#" -eq 1
-          digest=$(shasum -a 256 "$1" | cut -d ' ' -f 1)
-          ssh -F "$RUNNER_TEMP/desktop-preview-upload/config" desktop-preview-intake "upload $ARCH $digest" < "$1"
-      - name: Remove worker transfer credentials
-        if: always() && inputs.deliver_preview
-        shell: bash
-        run: |
-          folder="$RUNNER_TEMP/desktop-preview-upload"
-          rm -f -- "$folder/key" "$folder/known_hosts" "$folder/config"
-          if [ -d "$folder" ]; then rmdir -- "$folder"; fi
+          python3 -B scripts/desktop-preview-upload.py "$ARCH" "$1"

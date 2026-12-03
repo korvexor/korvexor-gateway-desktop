@@ -1,0 +1,72 @@
+name: macOS package validation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: macOS ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            arch: arm64
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            arch: x86_64
+    env:
+      TARGET: ${{ matrix.target }}
+      ARCH: ${{ matrix.arch }}
+      APPLE_SIGNING_IDENTITY: "-"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add "$TARGET"
+      - name: Test desktop
+        run: |
+          cargo test --locked --features live --all-targets
+          node --test tests/ui.mjs
+      - name: Build app and DMG
+        run: npx --yes --package @tauri-apps/cli@2.13.0 tauri build --features live --target "$TARGET" --bundles app,dmg --ci -- --locked
+      - name: Verify mounted app
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p 'JSON.parse(require("node:fs").readFileSync("tauri.conf.json")).version')
+          bundle="target/$TARGET/release/bundle"
+          set -- "$bundle"/dmg/*.dmg
+          test "$#" -eq 1
+          image="$1"
+          hdiutil verify "$image"
+          mount=$(mktemp -d)
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$image"
+          trap 'hdiutil detach "$mount"; rmdir "$mount"' EXIT
+          app="$mount/Korvexor Gateway.app"
+          plist="$app/Contents/Info.plist"
+          binary=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$plist")
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$plist")" = com.korvexor.gateway-desktop
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$plist")" = "$version"
+          test "$(/usr/libexec/PlistBuddy -c 'Print LSMinimumSystemVersion' "$plist")" = 14.0
+          test "$(lipo -archs "$app/Contents/MacOS/$binary")" = "$ARCH"
+          codesign --verify --deep --strict "$app"
+          set +e
+          "$app/Contents/MacOS/$binary" --credential invalid
+          rc=$?
+          set -e
+          test "$rc" -eq 2
+          shasum -a 256 "$image"

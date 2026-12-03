@@ -35,7 +35,7 @@ try {
     $source = Join-Path $repo 'packaging/windows/gateway-desktop.wxs'
     $object = Join-Path $output 'gateway-desktop.wixobj'
     $package = Join-Path $output "korvexor-gateway-desktop-$version-windows-x64.msi"
-    $icon = Join-Path $repo 'icons/icon.ico'
+    $icon = Join-Path $repo 'icons/gateway-logo.ico'
     & (Join-Path $wix 'candle.exe') -nologo -arch x64 "-dProductVersion=$version" "-dApplicationExe=$application" "-dWebView2Bootstrapper=$bootstrapper" "-dIconFile=$icon" -out $object $source
     if ($LASTEXITCODE -ne 0) { throw 'WiX compilation failed.' }
     & (Join-Path $wix 'light.exe') -nologo -out $package $object

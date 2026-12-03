@@ -10,7 +10,15 @@
 
 Windows 安装包为未签名验证版。macOS 安装包待构建与验收。
 
-### Windows 安装向导提示文件写入失败
+## macOS 使用方式
+
+基础版要求 macOS 14 或更新版本。打开对应架构的 DMG，将 `Korvexor Gateway.app` 拖入「应用程序」，再从「应用程序」启动。
+
+- Codex 支持应用 Gateway 配置、正常重启和恢复原配置。Codex Desktop 和 CLI 可读取同一份用户配置。
+- Claude Desktop 通过官方 3P 配置导入。点击「准备导入」生成配置，去 Claude Desktop 导入并重启。清理前先在 Claude Desktop 切回原配置或官方登录方式。
+- Gateway API Key 保存于系统钥匙串。请在独立测试账号或测试机上联调实际客户端。
+
+## Windows 安装向导提示文件写入失败
 
 如果 0.1.0 安装向导提示写入失败，请退出向导后安装 0.1.1 MSI，再打开新建的「Korvexor Gateway Desktop」快捷方式。MSI 安装到当前用户目录 `%LOCALAPPDATA%\Programs\Korvexor Gateway`，由 Windows Installer 管理安装失败回滚。系统缺少 Microsoft Edge WebView2 Runtime 时，安装包会尝试通过微软的引导程序安装运行时。
 
@@ -43,13 +51,13 @@ cargo run --locked --features desktop
 
 ```powershell
 ./scripts/build-windows-msi.ps1
-./scripts/test-windows-msi.ps1 -Msi ./target/windows-msi/korvexor-gateway-desktop-0.1.1-windows-x64.msi
+./scripts/test-windows-msi.ps1 -Msi ./target/windows-msi/korvexor-gateway-desktop-0.1.2-windows-x64.msi
 ```
 
 在 macOS 上构建验证应用包。
 
 ```sh
-npx --yes --package @tauri-apps/cli@2 tauri build --features live --bundles app --ci
+APPLE_SIGNING_IDENTITY=- npx --yes --package @tauri-apps/cli@2.13.0 tauri build --features live --bundles app,dmg --ci -- --locked
 ```
 
 macOS 版本使用系统钥匙串。Codex 走配置和重启。Claude 当前走官方 3P 导入，生成的 JSON 只有凭据助手引用。清理前先通过 Claude Desktop 切回原配置。macOS 构建、签名、公证和客户端端到端验收需要 macOS 环境。

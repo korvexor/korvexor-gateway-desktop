@@ -69,7 +69,7 @@ $version = (Get-Content -Raw tauri.conf.json | ConvertFrom-Json).version
 ./scripts/test-windows-msi.ps1 -Msi "./target/windows-msi/korvexor-gateway-desktop-$version-windows-x64.msi"
 ```
 
-新构建的 MSI 提供安装和维护向导。需要在卸载时清理本地数据，可从开始菜单打开「Uninstall Korvexor Gateway Desktop」，再勾选「Delete Gateway Desktop local data」。清理选项默认关闭。若恢复尚未完成，请先在客户端卡片的「更多操作」中恢复原配置。
+新构建的 MSI 提供安装和维护向导。需要在卸载时清理本地数据，可从开始菜单打开「Uninstall Korvexor Gateway Desktop」，再勾选「Delete Gateway Desktop local data」。清理选项默认关闭。若恢复尚未完成，请先在客户端卡片点击「恢复原配置」。
 
 在 macOS 上构建验证应用包。
 
@@ -79,13 +79,13 @@ APPLE_SIGNING_IDENTITY=- npx --yes --package @tauri-apps/cli@2.13.0 tauri build 
 
 macOS 版本使用系统钥匙串。Codex 走配置和重启。Claude 当前走官方 3P 导入，生成的 JSON 只有凭据助手引用。清理前先通过 Claude Desktop 切回原配置。macOS 构建、签名、公证和客户端端到端验收需要 macOS 环境。
 
-## Gateway 桌面工具在线升级
+## Gateway 桌面工具在线更新
 
-从工具底部的「检查更新」可查看并安装已发布的新版本。该功能需要使用启用签名渠道的安装包。默认验证包会显示渠道尚未启用。发布步骤及 Windows 和 macOS 验收方式见 [在线升级文档](docs/desktop-updates.md)。
+工具启动后会检查更新。发现新版本时，官网链接和版本号旁会出现「更新」。点击版本号可以手动复查。在线更新需要使用启用签名渠道的安装包。发布步骤及 Windows 和 macOS 验收方式见 [在线更新文档](docs/desktop-updates.md)。
 
 ## Gateway 下载入口
 
-在相应的客户端卡片输入 Gateway API Key。卡片显示保存的 Key 掩码和最近验证结果。「验证 Key」检查 Gateway 鉴权与模型目录，「更新 Key」保留原配置并先验证新 Key。可在「更多操作」中检查重启状态、重试或恢复原配置。
+在相应的客户端卡片点击「配置 Gateway」或「修改 Key」，再输入对应的 Gateway API Key。卡片显示保存的 Key 掩码和验证结果。「验证 Key」检查 Gateway 鉴权与模型目录。重启和恢复操作可直接在卡片中使用。
 
 「下载安装包」使用 Gateway 下载授权和 [独立下载服务](installer-download/README.md)。完整性和厂商签名验证通过后，工具打开系统安装流程，再按预期版本检查结果。独立下载服务及厂商目录待生产部署和验收。当前可使用「官方下载」打开厂商入口。
 

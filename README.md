@@ -65,7 +65,8 @@ Codex 和 Claude Desktop 的 Gateway API Key 各自保存在 Windows 凭据管�
 
 ```powershell
 ./scripts/build-windows-msi.ps1
-./scripts/test-windows-msi.ps1 -Msi ./target/windows-msi/korvexor-gateway-desktop-0.1.4-windows-x64.msi
+$version = (Get-Content -Raw tauri.conf.json | ConvertFrom-Json).version
+./scripts/test-windows-msi.ps1 -Msi "./target/windows-msi/korvexor-gateway-desktop-$version-windows-x64.msi"
 ```
 
 新构建的 MSI 提供安装和维护向导。需要在卸载时清理本地数据，可从开始菜单打开「Uninstall Korvexor Gateway Desktop」，再勾选「Delete Gateway Desktop local data」。清理选项默认关闭。若恢复尚未完成，请先在客户端卡片的「更多操作」中恢复原配置。

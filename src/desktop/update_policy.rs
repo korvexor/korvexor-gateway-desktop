@@ -45,9 +45,41 @@ mod tests {
         }
         assert_eq!(platform_artifact("windows", "aarch64"), None);
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_msi_registration_accepts_the_running_executable() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("Korvexor Gateway");
+        std::fs::create_dir(&directory).unwrap();
+        let executable = directory.join("korvexor-gateway-desktop.exe");
+        std::fs::write(&executable, []).unwrap();
+
+        assert!(super::matches_registered_msi(&executable, &directory));
+        assert!(super::matches_registered_msi(
+            &executable,
+            &directory.canonicalize().unwrap(),
+        ));
+        assert!(!super::matches_registered_msi(
+            &executable,
+            temporary.path()
+        ));
+    }
 }
 
 use url::Url;
+
+#[cfg(windows)]
+pub(super) fn matches_registered_msi(
+    executable: &std::path::Path,
+    registered: &std::path::Path,
+) -> bool {
+    let (Ok(executable), Ok(registered)) = (executable.canonicalize(), registered.canonicalize())
+    else {
+        return false;
+    };
+    executable.parent() == Some(registered.as_path())
+}
 
 pub(super) fn is_manifest(url: &Url) -> bool {
     is_https_resource(url) && url.path() == "/v1/desktop-updates/latest.json"

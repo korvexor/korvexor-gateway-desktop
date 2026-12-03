@@ -271,8 +271,7 @@ mod live {
                 )
                 .ok()?;
             let registered: String = product.get_value("InstallPath").ok()?;
-            let installed = PathBuf::from(registered).canonicalize().ok()?;
-            if Some(installed.as_path()) != executable.parent() {
+            if !policy::matches_registered_msi(&executable, std::path::Path::new(&registered)) {
                 return None;
             }
         }

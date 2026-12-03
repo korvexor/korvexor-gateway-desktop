@@ -1,14 +1,14 @@
 [package]
 name = "korvexor-gateway-desktop"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 
 [lib]
 name = "gateway_desktop"
 
 [features]
-desktop = ["dep:tauri", "dep:tauri-build", "dep:open"]
-live = ["desktop", "dep:keyring", "dep:plist", "dep:reqwest", "dep:winreg"]
+desktop = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-single-instance", "dep:open"]
+live = ["desktop", "dep:keyring", "dep:plist", "dep:reqwest", "dep:reqwest-updater", "dep:tauri-plugin-updater", "dep:winreg"]
 
 [dependencies]
 fs2 = "0.4"
@@ -31,6 +31,9 @@ winreg = { version = "0.56", optional = true }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"], optional = true }
+reqwest-updater = { package = "reqwest", version = "0.13", default-features = false, optional = true }
+tauri-plugin-single-instance = { version = "2", optional = true }
+tauri-plugin-updater = { version = "~2.14.1", default-features = false, features = ["rustls-tls", "zip"], optional = true }
 
 [build-dependencies]
 tauri-build = { version = "2", optional = true , features = [] }

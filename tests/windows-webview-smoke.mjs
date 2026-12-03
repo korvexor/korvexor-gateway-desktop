@@ -44,6 +44,22 @@ try {
     socket.addEventListener('error', fail, { once: true });
   });
 
+  const duplicate = spawn(program, {
+    env: { ...process.env, WEBVIEW2_USER_DATA_FOLDER: join(webviewData, 'duplicate') },
+    stdio: 'ignore',
+    windowsHide: true,
+  });
+  try {
+    const [code] = await Promise.race([
+      once(duplicate, 'exit'),
+      delay(8_000, [null], { ref: false }),
+    ]);
+    assert.equal(code, 0, 'a second launch must exit after notifying the running app');
+    assert.equal(child.exitCode, null, 'the first process must stay open');
+  } finally {
+    if (duplicate.exitCode === null) duplicate.kill();
+  }
+
   let sequence = 0;
   async function evaluate(expression) {
     const id = ++sequence;
@@ -83,7 +99,9 @@ try {
     const sandbox = await window.__TAURI__.core.invoke('status');
     if (!sandbox.sandbox) throw Error('expected a development build outside the install directory');
     const codex = document.querySelector('[data-client="codex"]');
-    const key = document.querySelector('#key');
+    const claude = document.querySelector('[data-client="claude"]');
+    const key = codex.querySelector('[data-key]');
+    const claudeKey = claude.querySelector('[data-key]');
     async function click(card, action, isDone) {
       const button = card.querySelector('[data-action="' + action + '"]');
       const message = card.querySelector('[data-message]');
@@ -94,9 +112,11 @@ try {
       if (message.hasAttribute('data-error')) throw Error(action + ' failed: ' + message.textContent);
     }
     key.value = 'synthetic-fixture-key';
+    claudeKey.value = 'synthetic-claude-key';
     key.dispatchEvent(new Event('input'));
     await click(codex, 'apply', () => codex.querySelector('[data-status]').textContent === '已配置');
     const applied = codex.querySelector('[data-status]').textContent;
+    if (key.value || claudeKey.value !== 'synthetic-claude-key') throw Error('Key fields were not isolated');
     const credential = () => codex.querySelector('[data-credential]').textContent;
     if (!credential().includes('••••-key') || credential().includes('synthetic-fixture-key')) {
       throw Error('The credential readback was not masked');
@@ -111,10 +131,14 @@ try {
     await click(codex, 'restore', () => codex.querySelector('[data-status]').textContent === '已安装');
     const restored = codex.querySelector('[data-status]').textContent;
     if (credential() !== '未保存 Korvexor Key') throw Error('The restored credential is still shown as saved');
-    const claude = document.querySelector('[data-client="claude"]');
-    key.value = 'synthetic-fixture-key';
-    key.dispatchEvent(new Event('input'));
     await click(claude, 'apply', () => !claude.querySelector('[data-profile]').hidden);
+    const version = await window.__TAURI__.core.invoke('app_version');
+    if (document.querySelector('#app-version').textContent !== 'v' + version) throw Error('Version readback failed');
+    const updates = document.querySelector('#update-status');
+    const updateButton = document.querySelector('[data-action="check_update"]');
+    await waitFor(() => !updateButton.disabled, () => 'Update check is disabled');
+    updateButton.click();
+    await waitFor(() => updates.textContent.includes('暂未启用'), () => 'Expected disabled update channel: ' + updates.textContent);
     return { applied, restored, claudeProfile: claude.querySelector('#profile-path').value };
   })()`);
   assert.equal(result.applied, '已配置');

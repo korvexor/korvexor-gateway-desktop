@@ -4,6 +4,10 @@
 
 ## 下载
 
+0.1.4 为源码预览版。Windows 与 macOS 安装包的下载地址将随外部分发渠道公布。[0.1.4 版本说明](https://github.com/korvexor/korvexor-gateway-desktop/releases/tag/v0.1.4)
+
+### 历史安装包
+
 [Windows x64 0.1.3 MSI 安装包](https://github.com/korvexor/korvexor-gateway-desktop/releases/download/v0.1.3/korvexor-gateway-desktop-0.1.3-windows-x64.msi) · [SHA-256](https://github.com/korvexor/korvexor-gateway-desktop/releases/download/v0.1.3/korvexor-gateway-desktop-0.1.3-windows-x64.msi.sha256)
 
 [macOS 0.1.3 Apple Silicon DMG](https://github.com/korvexor/korvexor-gateway-desktop/releases/download/v0.1.3/korvexor-gateway-desktop-0.1.3-macos-arm64.dmg) · [SHA-256](https://github.com/korvexor/korvexor-gateway-desktop/releases/download/v0.1.3/korvexor-gateway-desktop-0.1.3-macos-arm64.dmg.sha256)
@@ -51,14 +55,20 @@ cargo run --locked --features desktop
 
 默认开发版使用临时目录、模拟 Gateway 模型目录和模拟客户端重启。即使编译带 `live` 特性的二进制，Windows 仍需安装到上面的默认目录，macOS 需从实际应用包启动。
 
+### 本地数据
+
+Codex 和 Claude Desktop 的 Gateway API Key 各自保存在 Windows 凭据管理器或 macOS 钥匙串。客户端状态、验证结果和恢复所需的元数据按客户端保存为加锁并原子写入的本地文件。现有文件结构能覆盖这几项固定状态，无需引入 SQLite。
+
 ## 客户端验证包
 
-需要 Rust 和 Tauri 系统依赖。在 Windows x64 上使用 PowerShell 和 WiX Toolset 3.14 构建 MSI，验证脚本另需 Node.js。脚本默认查找 Tauri 的 WiX 工具缓存，也可用 `-WixDirectory` 提供 WiX 安装目录。
+需要 Rust 和 Tauri 系统依赖。在 Windows x64 上使用 PowerShell、包含 SDK 的 WiX Toolset 3.14 和 .NET Framework 4.x 编译器构建 MSI，验证脚本另需 Node.js。脚本默认查找 Tauri 的 WiX 工具缓存，也可用 `-WixDirectory` 提供 `candle.exe` 所在目录。
 
 ```powershell
 ./scripts/build-windows-msi.ps1
-./scripts/test-windows-msi.ps1 -Msi ./target/windows-msi/korvexor-gateway-desktop-0.1.3-windows-x64.msi
+./scripts/test-windows-msi.ps1 -Msi ./target/windows-msi/korvexor-gateway-desktop-0.1.4-windows-x64.msi
 ```
+
+新构建的 MSI 提供安装和维护向导。需要在卸载时清理本地数据，可从开始菜单打开「Uninstall Korvexor Gateway Desktop」，再勾选「Delete Gateway Desktop local data」。清理选项默认关闭。若恢复尚未完成，请先在客户端卡片的「更多操作」中恢复原配置。
 
 在 macOS 上构建验证应用包。
 
@@ -68,9 +78,13 @@ APPLE_SIGNING_IDENTITY=- npx --yes --package @tauri-apps/cli@2.13.0 tauri build 
 
 macOS 版本使用系统钥匙串。Codex 走配置和重启。Claude 当前走官方 3P 导入，生成的 JSON 只有凭据助手引用。清理前先通过 Claude Desktop 切回原配置。macOS 构建、签名、公证和客户端端到端验收需要 macOS 环境。
 
+## Gateway 桌面工具在线升级
+
+从工具底部的「检查更新」可查看并安装已发布的新版本。该功能需要使用启用签名渠道的安装包。默认验证包会显示渠道尚未启用。发布步骤及 Windows 和 macOS 验收方式见 [在线升级文档](docs/desktop-updates.md)。
+
 ## Gateway 下载入口
 
-每张客户端卡片显示保存的 Key 掩码、最近验证结果和重启状态。「验证当前 Key」检查 Gateway 鉴权与模型目录，「更新 Key」保留原配置并先验证新 Key。客户端仍运行或重启失败时，可以从卡片重试。
+在相应的客户端卡片输入 Gateway API Key。卡片显示保存的 Key 掩码和最近验证结果。「验证 Key」检查 Gateway 鉴权与模型目录，「更新 Key」保留原配置并先验证新 Key。可在「更多操作」中检查重启状态、重试或恢复原配置。
 
 「下载安装包」使用 Gateway 下载授权和 [独立下载服务](installer-download/README.md)。完整性和厂商签名验证通过后，工具打开系统安装流程，再按预期版本检查结果。独立下载服务及厂商目录待生产部署和验收。当前可使用「官方下载」打开厂商入口。
 

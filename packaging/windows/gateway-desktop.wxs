@@ -8,6 +8,8 @@
     <MediaTemplate EmbedCab="yes" />
     <MajorUpgrade Schedule="afterInstallInitialize"
                   DowngradeErrorMessage="A newer version of Korvexor Gateway Desktop is already installed." />
+    <UIRef Id="GatewayDesktopUI" />
+    <Property Id="GATEWAY_REMOVE_DATA" Secure="yes" />
 
     <Icon Id="GatewayIcon" SourceFile="$(var.IconFile)" />
     <Property Id="ARPPRODUCTICON" Value="GatewayIcon" />
@@ -33,12 +35,23 @@
                       Name="pv" Type="raw" Win64="no" />
     </Property>
     <Binary Id="WebView2Bootstrapper" SourceFile="$(var.WebView2Bootstrapper)" />
+    <Binary Id="GatewayDataActions" SourceFile="$(var.GatewayDataActions)" />
+    <CustomAction Id="CheckGatewayData" BinaryKey="GatewayDataActions" DllEntry="CheckGatewayData"
+                  Execute="immediate" Return="ignore" />
+    <CustomAction Id="RemoveGatewayData" BinaryKey="GatewayDataActions" DllEntry="RemoveGatewayData"
+                  Execute="commit" Impersonate="yes" Return="ignore" />
+    <SetProperty Id="RemoveGatewayData" Value="UserSid=[UserSID]" Before="RemoveGatewayData" Sequence="execute">
+      Installed AND REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE AND UILevel = 5 AND GATEWAY_REMOVE_DATA = "1"
+    </SetProperty>
     <CustomAction Id="InstallWebView2" BinaryKey="WebView2Bootstrapper"
                   ExeCommand="/silent /install" Execute="immediate" Return="check" />
     <InstallExecuteSequence>
       <Custom Action="InstallWebView2" Before="InstallInitialize">
         NOT Installed AND NOT (WEBVIEW2_MACHINE AND WEBVIEW2_MACHINE &lt;&gt; "0.0.0.0")
         AND NOT (WEBVIEW2_USER AND WEBVIEW2_USER &lt;&gt; "0.0.0.0")
+      </Custom>
+      <Custom Action="RemoveGatewayData" Before="InstallFinalize">
+        Installed AND REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE AND UILevel = 5 AND GATEWAY_REMOVE_DATA = "1"
       </Custom>
     </InstallExecuteSequence>
 
@@ -50,6 +63,7 @@
       </Directory>
       <Directory Id="DesktopFolder" />
       <Directory Id="ProgramMenuFolder" />
+      <Directory Id="System64Folder" />
     </Directory>
 
     <DirectoryRef Id="INSTALLDIR">
@@ -63,6 +77,9 @@
                   Directory="DesktopFolder" Target="[#GatewayDesktopExe]" WorkingDirectory="INSTALLDIR" />
         <Shortcut Id="GatewayStartMenuShortcut" Name="Korvexor Gateway Desktop"
                   Directory="ProgramMenuFolder" Target="[#GatewayDesktopExe]" WorkingDirectory="INSTALLDIR" />
+        <Shortcut Id="GatewayUninstallShortcut" Name="Uninstall Korvexor Gateway Desktop"
+                  Directory="ProgramMenuFolder" Target="[System64Folder]msiexec.exe"
+                  Arguments="/x [ProductCode] /qf" Icon="GatewayIcon" />
       </Component>
     </DirectoryRef>
     <Feature Id="GatewayDesktop" Title="Korvexor Gateway Desktop" Level="1">

@@ -11,75 +11,90 @@
   <main>
     <header>
       <img class="mark" src="assets/gateway-logo.png" width="42" height="42" alt="">
-      <div><p class="brand">KORVEXOR</p><h1>Gateway 客户端接入</h1></div>
+      <h1>Korvexor Gateway</h1>
+      <button class="link" data-action="open_website">官网 <span aria-hidden="true">↗</span></button>
     </header>
-    <p id="sandbox" class="sandbox" hidden>隔离开发模式 · 配置和重启均在测试环境模拟</p>
-    <section class="credentials" aria-labelledby="credential-label">
-      <label id="credential-label" for="key">Gateway API Key</label>
-      <input type="password" id="key" autocomplete="off" placeholder="输入 Gateway API Key" spellcheck="false">
-    </section>
+    <p id="sandbox" class="sandbox" hidden>隔离开发模式</p>
     <section aria-label="官方客户端">
       <article data-client="codex">
         <div class="client-heading">
-          <div><h2>Codex</h2><p>ChatGPT 桌面版</p></div>
+          <h2>Codex</h2>
           <span class="badge" data-status>正在检测</span>
         </div>
         <div class="details">
-          <p data-version></p><p data-credential></p><p data-verification></p>
-          <p data-restart></p><p data-diagnostic></p>
+          <p data-credential></p><p data-verification></p><p data-diagnostic></p>
         </div>
+        <input type="password" data-key aria-label="Codex Gateway API Key" autocomplete="off" placeholder="Gateway API Key" spellcheck="false">
         <div class="actions">
           <button class="primary" data-action="apply" disabled>配置并重启</button>
-          <button data-action="restore" disabled>恢复原配置</button>
-          <button data-action="restart" disabled>重启</button>
-          <button data-action="test_key" disabled>验证当前 Key</button>
-          <button data-action="test_inference" disabled>测试推理</button>
+          <button data-action="test_key" disabled>验证 Key</button>
           <button data-action="update_key" disabled>更新 Key</button>
-        </div>
-        <div class="actions">
           <button data-action="prepare_installer" disabled>下载安装包</button>
+        </div>
+        <div class="actions continuation">
           <button data-action="launch_installer" hidden>打开系统安装</button>
           <button data-action="check_installer" hidden>检查安装</button>
           <button data-action="cancel_installer" hidden>结束任务</button>
-          <button class="link" data-action="download">官方下载</button>
         </div>
         <p data-install class="message" role="status"></p>
         <p data-message class="message" role="status"></p>
+        <details>
+          <summary>更多操作</summary>
+          <div class="actions">
+            <button data-action="restore" disabled>恢复原配置</button>
+            <button data-action="restart" disabled>重启</button>
+            <button data-action="test_inference" disabled>测试推理</button>
+            <button data-action="download">官方下载 ↗</button>
+          </div>
+          <p data-version class="message"></p><p data-restart class="message"></p>
+        </details>
       </article>
       <article data-client="claude">
         <div class="client-heading">
-          <div><h2>Claude Desktop</h2><p>第三方推理配置</p></div>
+          <h2>Claude Desktop</h2>
           <span class="badge" data-status>正在检测</span>
         </div>
         <div class="details">
-          <p data-version></p><p data-credential></p><p data-verification></p>
-          <p data-restart></p><p data-diagnostic></p>
+          <p data-credential></p><p data-verification></p><p data-diagnostic></p>
         </div>
+        <input type="password" data-key aria-label="Claude Desktop Gateway API Key" autocomplete="off" placeholder="Gateway API Key" spellcheck="false">
         <div class="actions">
           <button class="primary" data-action="apply" disabled>准备导入</button>
-          <button data-action="restore" disabled>清理接入凭据</button>
-          <button data-action="restart" disabled>重启</button>
-          <button data-action="test_key" disabled>验证当前 Key</button>
-          <button data-action="test_inference" disabled>测试推理</button>
+          <button data-action="test_key" disabled>验证 Key</button>
           <button data-action="update_key" disabled>更新 Key</button>
+          <button data-action="prepare_installer" disabled>下载安装包</button>
+        </div>
+        <div class="actions continuation">
           <button data-action="confirm_import" hidden>确认已导入并重新打开</button>
           <button data-action="confirm_restore" hidden>确认已切回原配置</button>
-        </div>
-        <div class="actions">
-          <button data-action="prepare_installer" disabled>下载安装包</button>
           <button data-action="launch_installer" hidden>打开系统安装</button>
           <button data-action="check_installer" hidden>检查安装</button>
           <button data-action="cancel_installer" hidden>结束任务</button>
-          <button class="link" data-action="download">官方下载</button>
         </div>
         <p data-install class="message" role="status"></p>
         <p data-message class="message" role="status"></p>
         <div class="profile" data-profile hidden>
-          <label for="profile-path">在 Claude Desktop 中选择「导入配置」并打开这个文件</label>
+          <label for="profile-path">在 Claude Desktop 中导入此文件</label>
           <input id="profile-path" readonly aria-label="Claude 配置文件路径">
         </div>
+        <details>
+          <summary>更多操作</summary>
+          <div class="actions">
+            <button data-action="restore" disabled>准备恢复原配置</button>
+            <button data-action="restart" disabled>重启</button>
+            <button data-action="test_inference" disabled>测试推理</button>
+            <button data-action="download">官方下载 ↗</button>
+          </div>
+          <p data-version class="message"></p><p data-restart class="message"></p>
+        </details>
       </article>
     </section>
+    <footer>
+      <span id="app-version" aria-label="应用版本"></span>
+      <p id="update-status" class="message" role="status"></p>
+      <button data-action="install_update" hidden>安装更新</button>
+      <button data-action="check_update">检查更新</button>
+    </footer>
     <p id="global-status" class="message" role="alert"></p>
   </main>
 </body>

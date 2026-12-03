@@ -5,6 +5,19 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $wix = (Resolve-Path -LiteralPath $WixDirectory).Path
+$sdk = Join-Path $wix 'sdk'
+if (!(Test-Path -LiteralPath $sdk -PathType Container)) {
+    $sdk = Join-Path (Split-Path -Parent $wix) 'sdk'
+}
+$csc = Join-Path $env:SystemRoot 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+$dtf = Join-Path $sdk 'Microsoft.Deployment.WindowsInstaller.dll'
+$makeSfx = Join-Path $sdk 'MakeSfxCA.exe'
+$sfx = Join-Path $sdk 'x64/sfxca.dll'
+foreach ($tool in @($csc, $dtf, $makeSfx, $sfx)) {
+    if (!(Test-Path -LiteralPath $tool -PathType Leaf)) {
+        throw 'The full WiX 3.14 SDK and .NET Framework 4.x compiler are required to build the uninstall action.'
+    }
+}
 Push-Location -LiteralPath $repo
 try {
     $rustHost = rustc -vV | Where-Object { $_ -like 'host: *' }
@@ -32,13 +45,24 @@ try {
     }
 
     $version = (Get-Content -Raw -LiteralPath 'tauri.conf.json' | ConvertFrom-Json).version
-    $source = Join-Path $repo 'packaging/windows/gateway-desktop.wxs'
+    $windowsSources = Join-Path $repo 'packaging/windows'
+    $source = Join-Path $windowsSources 'gateway-desktop.wxs'
+    $ui = Join-Path $windowsSources 'gateway-desktop-ui.wxs'
     $object = Join-Path $output 'gateway-desktop.wixobj'
+    $uiObject = Join-Path $output 'gateway-desktop-ui.wixobj'
     $package = Join-Path $output "korvexor-gateway-desktop-$version-windows-x64.msi"
     $icon = Join-Path $repo 'icons/gateway-logo.ico'
-    & (Join-Path $wix 'candle.exe') -nologo -arch x64 "-dProductVersion=$version" "-dApplicationExe=$application" "-dWebView2Bootstrapper=$bootstrapper" "-dIconFile=$icon" -out $object $source
+    $actionsAssembly = Join-Path $output 'GatewayDataActions.dll'
+    $actions = Join-Path $output 'GatewayDataActions.CA.dll'
+    & $csc /nologo /target:library /optimize+ "/out:$actionsAssembly" "/reference:$dtf" /reference:System.Web.Extensions.dll (Join-Path $windowsSources 'gateway-data-actions.cs')
+    if ($LASTEXITCODE -ne 0) { throw 'Gateway Desktop MSI custom action compilation failed.' }
+    & $makeSfx $actions $sfx $actionsAssembly $dtf (Join-Path $windowsSources 'CustomAction.config')
+    if ($LASTEXITCODE -ne 0) { throw 'Gateway Desktop MSI custom action packaging failed.' }
+    & (Join-Path $wix 'candle.exe') -nologo -arch x64 "-dProductVersion=$version" "-dApplicationExe=$application" "-dWebView2Bootstrapper=$bootstrapper" "-dIconFile=$icon" "-dGatewayDataActions=$actions" -out $object $source
     if ($LASTEXITCODE -ne 0) { throw 'WiX compilation failed.' }
-    & (Join-Path $wix 'light.exe') -nologo -out $package $object
+    & (Join-Path $wix 'candle.exe') -nologo -arch x64 -out $uiObject $ui
+    if ($LASTEXITCODE -ne 0) { throw 'WiX wizard compilation failed.' }
+    & (Join-Path $wix 'light.exe') -nologo -ext (Join-Path $wix 'WixUIExtension.dll') -cultures:en-us -out $package $object $uiObject
     if ($LASTEXITCODE -ne 0) { throw 'WiX packaging failed.' }
 
     $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $package).Hash.ToLowerInvariant()

@@ -1,4 +1,4 @@
-use super::Shared;
+use super::{AppActivity, Shared};
 use gateway_desktop::desktop::Client;
 use gateway_desktop::installers::{PreparedInstaller, download_installer};
 use serde::Serialize;
@@ -35,6 +35,16 @@ struct Job {
 #[derive(Default)]
 pub(super) struct InstallerState(Jobs);
 
+impl InstallerState {
+    pub(super) fn ensure_update_safe(&self) -> Result<(), String> {
+        let jobs = self.0.lock().map_err(|_| "无法读取安装进度")?;
+        if jobs.values().any(|job| job.progress.phase == "waiting") {
+            return Err("请先完成或结束客户端安装任务".into());
+        }
+        Ok(())
+    }
+}
+
 #[tauri::command]
 pub(super) fn installer_progress(
     installers: State<'_, InstallerState>,
@@ -52,12 +62,15 @@ pub(super) fn installer_progress(
 pub(super) async fn prepare_installer(
     desktop: State<'_, Shared>,
     installers: State<'_, InstallerState>,
+    activity: State<'_, AppActivity>,
     client: Client,
     key: Option<String>,
 ) -> Result<InstallProgress, String> {
+    let guard = activity.begin()?;
     let desktop = Arc::clone(desktop.inner());
     let jobs = Arc::clone(&installers.0);
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
         let key = {
             let desktop = desktop.lock().map_err(|_| "桌面服务不可用")?;
             if desktop.is_sandbox() {
@@ -117,10 +130,13 @@ pub(super) async fn prepare_installer(
 #[tauri::command]
 pub(super) async fn launch_installer(
     installers: State<'_, InstallerState>,
+    activity: State<'_, AppActivity>,
     client: Client,
 ) -> Result<InstallProgress, String> {
+    let guard = activity.begin()?;
     let jobs = Arc::clone(&installers.0);
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
         let package = {
             let mut pending = jobs.lock().map_err(|_| "无法记录安装进度")?;
             let job = pending.get_mut(client.id()).ok_or("请先准备安装包")?;
@@ -156,12 +172,15 @@ pub(super) async fn launch_installer(
 pub(super) async fn check_installer(
     desktop: State<'_, Shared>,
     installers: State<'_, InstallerState>,
+    activity: State<'_, AppActivity>,
     client: Client,
     cancel: Option<bool>,
 ) -> Result<InstallProgress, String> {
+    let guard = activity.begin()?;
     let desktop = Arc::clone(desktop.inner());
     let jobs = Arc::clone(&installers.0);
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
         let detected = desktop
             .lock()
             .map_err(|_| "桌面服务不可用")?

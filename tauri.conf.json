@@ -13,10 +13,13 @@
       {
         "label": "main",
         "title": "Korvexor Gateway",
-        "width": 740,
-        "height": 700,
-        "minWidth": 540,
-        "minHeight": 600
+        "width": 760,
+        "height": 570,
+        "minWidth": 560,
+        "minHeight": 500,
+        "decorations": false,
+        "maximizable": false,
+        "shadow": false
       }
     ],
     "security": {

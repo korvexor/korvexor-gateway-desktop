@@ -2,7 +2,7 @@ use super::AppActivity;
 use serde::Serialize;
 use tauri::{AppHandle, State, ipc::Channel};
 
-const UNAVAILABLE: &str = "此版本或安装方式暂未启用在线升级";
+const UNAVAILABLE: &str = "此版本或安装方式暂未启用在线更新";
 
 #[derive(Serialize)]
 pub(super) struct UpdateStatus {
@@ -40,7 +40,7 @@ pub(super) async fn check_update(app: AppHandle) -> Result<UpdateStatus, String>
         return Ok(match live::check(&updater).await? {
             Some(update) => UpdateStatus {
                 state: "available",
-                message: format!("可升级到 {}", update.version),
+                message: format!("可更新到 {}", update.version),
                 version: update.version,
             },
             None => UpdateStatus {
@@ -228,7 +228,7 @@ mod live {
                 | Error::Base64(_)
                 | Error::SignatureUtf8(_)
                 | Error::SignedVersionMismatch { .. }
-                | Error::MissingSignedVersion => "更新包签名校验失败，已停止升级",
+                | Error::MissingSignedVersion => "更新包签名校验失败，已停止更新",
                 _ => "无法下载桌面工具更新包，请稍后重试",
             })?;
         let _ = progress.send(UpdateProgress {
@@ -238,10 +238,10 @@ mod live {
         });
         tauri::async_runtime::spawn_blocking(move || update.install(bytes))
             .await
-            .map_err(|_| "升级任务异常结束")?
+            .map_err(|_| "更新任务异常结束")?
             .map_err(|error| match error {
                 Error::PreviousAppNotRestored(previous) => {
-                    format!("升级未完成，上一版本保存在 {}", previous.display())
+                    format!("更新未完成，上一版本保存在 {}", previous.display())
                 }
                 _ => "无法安装桌面工具更新，请关闭其他实例后重试".into(),
             })?;

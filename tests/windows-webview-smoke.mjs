@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { mkdtemp } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -44,22 +44,6 @@ try {
     socket.addEventListener('error', fail, { once: true });
   });
 
-  const duplicate = spawn(program, {
-    env: { ...process.env, WEBVIEW2_USER_DATA_FOLDER: join(webviewData, 'duplicate') },
-    stdio: 'ignore',
-    windowsHide: true,
-  });
-  try {
-    const [code] = await Promise.race([
-      once(duplicate, 'exit'),
-      delay(8_000, [null], { ref: false }),
-    ]);
-    assert.equal(code, 0, 'a second launch must exit after notifying the running app');
-    assert.equal(child.exitCode, null, 'the first process must stay open');
-  } finally {
-    if (duplicate.exitCode === null) duplicate.kill();
-  }
-
   let sequence = 0;
   async function evaluate(expression) {
     const id = ++sequence;
@@ -86,6 +70,65 @@ try {
     });
   }
 
+  function windowState(handle = 0) {
+    const state = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `
+      Add-Type -TypeDefinition @'
+      using System;
+      using System.Runtime.InteropServices;
+      public static class WindowSmoke {
+        public struct Point { public int X, Y; }
+        public struct Rect { public int Left, Top, Right, Bottom; }
+        [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr window);
+        [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr window, int index);
+        [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out Rect rect);
+        [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr window, ref Point point);
+      }
+'@
+      $handle = if (${handle} -eq 0) { (Get-Process -Id ${child.pid}).MainWindowHandle } else { [IntPtr]::new([long]${handle}) }
+      if ($handle -eq [IntPtr]::Zero) { throw 'No native window for the desktop app' }
+      $style = [WindowSmoke]::GetWindowLong($handle, -16)
+      $bounds = [WindowSmoke+Rect]::new()
+      $client = [WindowSmoke+Point]::new()
+      if (![WindowSmoke]::GetWindowRect($handle, [ref]$bounds) -or ![WindowSmoke]::ClientToScreen($handle, [ref]$client)) {
+        throw 'Could not inspect native window bounds'
+      }
+      @{ handle = $handle.ToInt64(); minimized = [WindowSmoke]::IsIconic($handle); caption = ($client.Y - $bounds.Top) -gt 1;
+         maximizable = ($style -band 0x00010000) -ne 0 } | ConvertTo-Json -Compress
+    `], { encoding: 'utf8', windowsHide: true });
+    return JSON.parse(state);
+  }
+
+  const { handle, ...initialState } = windowState();
+  assert.deepEqual(initialState, { minimized: false, caption: false, maximizable: false });
+  await evaluate(`document.querySelector('[data-action="minimize_window"]').click(); true`);
+  let minimized = false;
+  for (let attempt = 0; attempt < 5 && !minimized; attempt += 1) {
+    minimized = windowState(handle).minimized;
+    if (!minimized) await delay(120);
+  }
+  if (!minimized) {
+    const details = await evaluate(`({ status: document.querySelector('#global-status').textContent,
+      version: document.querySelector('#app-version').textContent, native: typeof window.__TAURI__?.window?.getCurrentWindow })`);
+    assert.fail('the window bar button must minimize the real window: ' + JSON.stringify(details));
+  }
+
+  const duplicate = spawn(program, {
+    env: { ...process.env, WEBVIEW2_USER_DATA_FOLDER: join(webviewData, 'duplicate') },
+    stdio: 'ignore',
+    windowsHide: true,
+  });
+  try {
+    const [code] = await Promise.race([
+      once(duplicate, 'exit'),
+      delay(8_000, [null], { ref: false }),
+    ]);
+    assert.equal(code, 0, 'a second launch must exit after notifying the running app');
+    assert.equal(child.exitCode, null, 'the first process must stay open');
+    assert.equal(windowState(handle).minimized, false, 'second launch must bring the first window back');
+  } finally {
+    if (duplicate.exitCode === null) duplicate.kill();
+  }
+
   const result = await evaluate(`(async () => {
     async function waitFor(predicate, describe) {
       const deadline = Date.now() + 7_000;
@@ -102,6 +145,8 @@ try {
     const claude = document.querySelector('[data-client="claude"]');
     const key = codex.querySelector('[data-key]');
     const claudeKey = claude.querySelector('[data-key]');
+    const codexEditor = codex.querySelector('[data-key-editor]');
+    const claudeEditor = claude.querySelector('[data-key-editor]');
     async function click(card, action, isDone) {
       const button = card.querySelector('[data-action="' + action + '"]');
       const message = card.querySelector('[data-message]');
@@ -111,10 +156,21 @@ try {
         () => action + ' did not complete: ' + message.textContent);
       if (message.hasAttribute('data-error')) throw Error(action + ' failed: ' + message.textContent);
     }
+    async function submit(editor, message, finished) {
+      await waitFor(() => !editor.querySelector('[data-key-submit]').disabled, () => 'Key submit is disabled');
+      editor.requestSubmit();
+      await waitFor(() => finished() || message.hasAttribute('data-error'), () => 'Key action did not complete: ' + message.textContent);
+      if (message.hasAttribute('data-error')) throw Error(message.textContent);
+    }
+    if (!codexEditor.hidden || !claudeEditor.hidden) throw Error('Key editors should start hidden');
+    await click(codex, 'apply', () => !codexEditor.hidden);
+    if (!claudeEditor.hidden || document.activeElement !== key) throw Error('The edit action did not focus only the selected card');
     key.value = 'synthetic-fixture-key';
+    await click(claude, 'apply', () => !claudeEditor.hidden);
     claudeKey.value = 'synthetic-claude-key';
     key.dispatchEvent(new Event('input'));
-    await click(codex, 'apply', () => codex.querySelector('[data-status]').textContent === '已配置');
+    await submit(codexEditor, codex.querySelector('[data-message]'),
+      () => codexEditor.hidden && codex.querySelector('[data-status]').textContent === '已配置');
     const applied = codex.querySelector('[data-status]').textContent;
     if (key.value || claudeKey.value !== 'synthetic-claude-key') throw Error('Key fields were not isolated');
     const credential = () => codex.querySelector('[data-credential]').textContent;
@@ -123,20 +179,25 @@ try {
     }
     await click(codex, 'test_key', () => codex.querySelector('[data-message]').textContent.includes('验证通过'));
     await click(codex, 'test_inference', () => codex.querySelector('[data-message]').textContent.includes('模拟推理验证'));
+    await click(codex, 'update_key', () => !codexEditor.hidden);
     key.value = 'synthetic-rotated-key-2026';
     key.dispatchEvent(new Event('input'));
-    await click(codex, 'update_key', () =>
-      credential().includes('••••2026') && codex.querySelector('[data-status]').textContent === '待重启');
+    await submit(codexEditor, codex.querySelector('[data-message]'), () =>
+      codexEditor.hidden && credential().includes('••••2026') && codex.querySelector('[data-status]').textContent === '待重启');
     await click(codex, 'restart', () => codex.querySelector('[data-status]').textContent === '已配置');
     await click(codex, 'restore', () => codex.querySelector('[data-status]').textContent === '已安装');
     const restored = codex.querySelector('[data-status]').textContent;
     if (credential() !== '未保存 Korvexor Key') throw Error('The restored credential is still shown as saved');
-    await click(claude, 'apply', () => !claude.querySelector('[data-profile]').hidden);
+    await submit(claudeEditor, claude.querySelector('[data-message]'),
+      () => claudeEditor.hidden && !claude.querySelector('[data-profile]').hidden);
     const version = await window.__TAURI__.core.invoke('app_version');
     if (document.querySelector('#app-version').textContent !== 'v' + version) throw Error('Version readback failed');
     const updates = document.querySelector('#update-status');
     const updateButton = document.querySelector('[data-action="check_update"]');
     await waitFor(() => !updateButton.disabled, () => 'Update check is disabled');
+    if (updates.textContent || !document.querySelector('[data-action="install_update"]').hidden) {
+      throw Error('Startup without an upgrade should stay quiet');
+    }
     updateButton.click();
     await waitFor(() => updates.textContent.includes('暂未启用'), () => 'Expected disabled update channel: ' + updates.textContent);
     return { applied, restored, claudeProfile: claude.querySelector('#profile-path').value };
@@ -144,8 +205,12 @@ try {
   assert.equal(result.applied, '已配置');
   assert.equal(result.restored, '已安装');
   assert.match(result.claudeProfile, /Korvexor-Claude-3P\.json$/);
-  process.stdout.write('Windows WebView smoke check passed in the isolated desktop mode.\n');
+  const closed = once(child, 'exit');
+  await evaluate(`setTimeout(() => document.querySelector('[data-action="close_window"]').click(), 50); true`);
+  const [code] = await Promise.race([closed, delay(8_000, [null], { ref: false })]);
+  assert.equal(code, 0, 'the window bar close button must exit the app');
+  process.stdout.write('Frameless Windows controls, client actions and update checks passed in isolated WebView mode.\n');
 } finally {
-  socket?.close();
-  child.kill();
+  if (socket?.readyState === WebSocket.OPEN) socket.close();
+  if (child.exitCode === null) child.kill();
 }

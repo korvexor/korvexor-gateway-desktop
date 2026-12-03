@@ -8,94 +8,107 @@
   <script src="app.js" defer></script>
 </head>
 <body>
-  <main>
-    <header>
-      <img class="mark" src="assets/gateway-logo.png" width="42" height="42" alt="">
+  <header class="window-bar">
+    <div class="identity">
+      <img class="mark" src="assets/gateway-logo.png" width="32" height="32" alt="" draggable="false">
       <h1>Korvexor Gateway</h1>
-      <button class="link" data-action="open_website">官网 <span aria-hidden="true">↗</span></button>
-    </header>
+    </div>
+    <div class="release-actions" role="group" aria-label="官网和版本">
+      <button class="quiet" data-action="open_website">官网 <span aria-hidden="true">↗</span></button>
+      <button id="app-version" class="quiet version" data-action="check_update" title="检查更新" disabled></button>
+      <button class="upgrade" data-action="install_update" hidden>更新</button>
+    </div>
+    <div class="window-controls" role="group" aria-label="窗口控制">
+      <button class="window-button minimize" data-action="minimize_window" aria-label="最小化" title="最小化"></button>
+      <button class="window-button close" data-action="close_window" aria-label="关闭" title="关闭"></button>
+    </div>
+  </header>
+
+  <main>
+    <p id="update-status" class="message update-status" role="status"></p>
+    <p id="global-status" class="message" role="alert"></p>
     <p id="sandbox" class="sandbox" hidden>隔离开发模式</p>
-    <section aria-label="官方客户端">
+    <section class="clients" aria-label="官方客户端">
       <article data-client="codex">
         <div class="client-heading">
-          <h2>Codex</h2>
+          <h2>Codex <span class="client-version" data-version></span></h2>
           <span class="badge" data-status>正在检测</span>
         </div>
-        <div class="details">
-          <p data-credential></p><p data-verification></p><p data-diagnostic></p>
+        <div class="client-status">
+          <p data-credential></p><p data-verification></p><p data-restart></p>
         </div>
-        <input type="password" data-key aria-label="Codex Gateway API Key" autocomplete="off" placeholder="Gateway API Key" spellcheck="false">
-        <div class="actions">
-          <button class="primary" data-action="apply" disabled>配置并重启</button>
+        <p data-diagnostic class="message diagnostic"></p>
+        <div class="actions" role="group" aria-label="Codex 配置操作">
+          <button class="primary" data-action="apply" aria-controls="codex-key-editor" aria-expanded="false" disabled>配置 Gateway</button>
+          <button data-action="update_key" aria-controls="codex-key-editor" aria-expanded="false" disabled>修改 Key</button>
           <button data-action="test_key" disabled>验证 Key</button>
-          <button data-action="update_key" disabled>更新 Key</button>
-          <button data-action="prepare_installer" disabled>下载安装包</button>
+          <button data-action="test_inference" disabled>测试推理</button>
+          <button data-action="restart" disabled>重启</button>
+          <button data-action="restore" disabled>恢复原配置</button>
         </div>
-        <div class="actions continuation">
+        <form id="codex-key-editor" class="key-editor" data-key-editor hidden>
+          <label for="codex-key" data-key-label>Gateway API Key</label>
+          <div class="key-fields">
+            <input id="codex-key" type="password" data-key required autocomplete="off" spellcheck="false">
+            <button type="submit" class="primary" data-key-submit disabled>确认</button>
+            <button type="button" class="quiet" data-action="cancel_key_edit">取消</button>
+          </div>
+        </form>
+        <div class="actions downloads" role="group" aria-label="Codex 安装操作">
+          <button data-action="prepare_installer" aria-controls="codex-key-editor" aria-expanded="false" disabled>下载安装包</button>
+          <button class="quiet" data-action="download">官方下载 <span aria-hidden="true">↗</span></button>
           <button data-action="launch_installer" hidden>打开系统安装</button>
           <button data-action="check_installer" hidden>检查安装</button>
           <button data-action="cancel_installer" hidden>结束任务</button>
         </div>
         <p data-install class="message" role="status"></p>
         <p data-message class="message" role="status"></p>
-        <details>
-          <summary>更多操作</summary>
-          <div class="actions">
-            <button data-action="restore" disabled>恢复原配置</button>
-            <button data-action="restart" disabled>重启</button>
-            <button data-action="test_inference" disabled>测试推理</button>
-            <button data-action="download">官方下载 ↗</button>
-          </div>
-          <p data-version class="message"></p><p data-restart class="message"></p>
-        </details>
       </article>
+
       <article data-client="claude">
         <div class="client-heading">
-          <h2>Claude Desktop</h2>
+          <h2>Claude Desktop <span class="client-version" data-version></span></h2>
           <span class="badge" data-status>正在检测</span>
         </div>
-        <div class="details">
-          <p data-credential></p><p data-verification></p><p data-diagnostic></p>
+        <div class="client-status">
+          <p data-credential></p><p data-verification></p><p data-restart></p>
         </div>
-        <input type="password" data-key aria-label="Claude Desktop Gateway API Key" autocomplete="off" placeholder="Gateway API Key" spellcheck="false">
-        <div class="actions">
-          <button class="primary" data-action="apply" disabled>准备导入</button>
+        <p data-diagnostic class="message diagnostic"></p>
+        <div class="actions" role="group" aria-label="Claude Desktop 配置操作">
+          <button class="primary" data-action="apply" aria-controls="claude-key-editor" aria-expanded="false" disabled>配置 Gateway</button>
+          <button data-action="update_key" aria-controls="claude-key-editor" aria-expanded="false" disabled>修改 Key</button>
           <button data-action="test_key" disabled>验证 Key</button>
-          <button data-action="update_key" disabled>更新 Key</button>
-          <button data-action="prepare_installer" disabled>下载安装包</button>
+          <button data-action="test_inference" disabled>测试推理</button>
+          <button data-action="restart" disabled>重启</button>
+          <button data-action="restore" disabled>准备恢复原配置</button>
         </div>
-        <div class="actions continuation">
-          <button data-action="confirm_import" hidden>确认已导入并重新打开</button>
-          <button data-action="confirm_restore" hidden>确认已切回原配置</button>
-          <button data-action="launch_installer" hidden>打开系统安装</button>
-          <button data-action="check_installer" hidden>检查安装</button>
-          <button data-action="cancel_installer" hidden>结束任务</button>
-        </div>
-        <p data-install class="message" role="status"></p>
-        <p data-message class="message" role="status"></p>
+        <form id="claude-key-editor" class="key-editor" data-key-editor hidden>
+          <label for="claude-key" data-key-label>Gateway API Key</label>
+          <div class="key-fields">
+            <input id="claude-key" type="password" data-key required autocomplete="off" spellcheck="false">
+            <button type="submit" class="primary" data-key-submit disabled>确认</button>
+            <button type="button" class="quiet" data-action="cancel_key_edit">取消</button>
+          </div>
+        </form>
         <div class="profile" data-profile hidden>
           <label for="profile-path">在 Claude Desktop 中导入此文件</label>
           <input id="profile-path" readonly aria-label="Claude 配置文件路径">
         </div>
-        <details>
-          <summary>更多操作</summary>
-          <div class="actions">
-            <button data-action="restore" disabled>准备恢复原配置</button>
-            <button data-action="restart" disabled>重启</button>
-            <button data-action="test_inference" disabled>测试推理</button>
-            <button data-action="download">官方下载 ↗</button>
-          </div>
-          <p data-version class="message"></p><p data-restart class="message"></p>
-        </details>
+        <div class="actions continuation">
+          <button data-action="confirm_import" hidden>确认已导入并重新打开</button>
+          <button data-action="confirm_restore" hidden>确认已切回原配置</button>
+        </div>
+        <div class="actions downloads" role="group" aria-label="Claude Desktop 安装操作">
+          <button data-action="prepare_installer" aria-controls="claude-key-editor" aria-expanded="false" disabled>下载安装包</button>
+          <button class="quiet" data-action="download">官方下载 <span aria-hidden="true">↗</span></button>
+          <button data-action="launch_installer" hidden>打开系统安装</button>
+          <button data-action="check_installer" hidden>检查安装</button>
+          <button data-action="cancel_installer" hidden>结束任务</button>
+        </div>
+        <p data-install class="message" role="status"></p>
+        <p data-message class="message" role="status"></p>
       </article>
     </section>
-    <footer>
-      <span id="app-version" aria-label="应用版本"></span>
-      <p id="update-status" class="message" role="status"></p>
-      <button data-action="install_update" hidden>安装更新</button>
-      <button data-action="check_update">检查更新</button>
-    </footer>
-    <p id="global-status" class="message" role="alert"></p>
   </main>
 </body>
 </html>

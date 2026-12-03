@@ -24,12 +24,26 @@
           <div><h2>Codex</h2><p>ChatGPT 桌面版</p></div>
           <span class="badge" data-status>正在检测</span>
         </div>
+        <div class="details">
+          <p data-version></p><p data-credential></p><p data-verification></p>
+          <p data-restart></p><p data-diagnostic></p>
+        </div>
         <div class="actions">
           <button class="primary" data-action="apply" disabled>配置并重启</button>
           <button data-action="restore" disabled>恢复原配置</button>
           <button data-action="restart" disabled>重启</button>
+          <button data-action="test_key" disabled>验证当前 Key</button>
+          <button data-action="test_inference" disabled>测试推理</button>
+          <button data-action="update_key" disabled>更新 Key</button>
+        </div>
+        <div class="actions">
+          <button data-action="prepare_installer" disabled>下载安装包</button>
+          <button data-action="launch_installer" hidden>打开系统安装</button>
+          <button data-action="check_installer" hidden>检查安装</button>
+          <button data-action="cancel_installer" hidden>结束任务</button>
           <button class="link" data-action="download">官方下载</button>
         </div>
+        <p data-install class="message" role="status"></p>
         <p data-message class="message" role="status"></p>
       </article>
       <article data-client="claude">
@@ -37,12 +51,28 @@
           <div><h2>Claude Desktop</h2><p>第三方推理配置</p></div>
           <span class="badge" data-status>正在检测</span>
         </div>
+        <div class="details">
+          <p data-version></p><p data-credential></p><p data-verification></p>
+          <p data-restart></p><p data-diagnostic></p>
+        </div>
         <div class="actions">
           <button class="primary" data-action="apply" disabled>准备导入</button>
           <button data-action="restore" disabled>清理接入凭据</button>
           <button data-action="restart" disabled>重启</button>
+          <button data-action="test_key" disabled>验证当前 Key</button>
+          <button data-action="test_inference" disabled>测试推理</button>
+          <button data-action="update_key" disabled>更新 Key</button>
+          <button data-action="confirm_import" hidden>确认已导入并重新打开</button>
+          <button data-action="confirm_restore" hidden>确认已切回原配置</button>
+        </div>
+        <div class="actions">
+          <button data-action="prepare_installer" disabled>下载安装包</button>
+          <button data-action="launch_installer" hidden>打开系统安装</button>
+          <button data-action="check_installer" hidden>检查安装</button>
+          <button data-action="cancel_installer" hidden>结束任务</button>
           <button class="link" data-action="download">官方下载</button>
         </div>
+        <p data-install class="message" role="status"></p>
         <p data-message class="message" role="status"></p>
         <div class="profile" data-profile hidden>
           <label for="profile-path">在 Claude Desktop 中选择「导入配置」并打开这个文件</label>

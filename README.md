@@ -64,7 +64,9 @@ macOS 版本使用系统钥匙串。Codex 走配置和重启。Claude 当前走�
 
 ## Gateway 下载入口
 
-工具内的「官方下载」打开厂商入口。Gateway 控制台统一下载页、安装包托管与按需的服务端兼容性调整，需要单独决策。
+每张客户端卡片显示保存的 Key 掩码、最近验证结果和重启状态。「验证当前 Key」检查 Gateway 鉴权与模型目录，「更新 Key」保留原配置并先验证新 Key。客户端仍运行或重启失败时，可以从卡片重试。
+
+「下载安装包」使用 Gateway 下载授权和 [独立下载服务](installer-download/README.md)。完整性和厂商签名验证通过后，工具打开系统安装流程，再按预期版本检查结果。上线路径需要独立服务的 HTTPS 地址、服务端代理和经审核的厂商目录。对于仅通过商店分发或暂未登记的版本，「官方下载」打开厂商入口。
 
 - [ChatGPT 桌面版下载](https://chatgpt.com/download/)
 - [Claude Desktop 下载](https://claude.com/download)

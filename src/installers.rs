@@ -1,0 +1,154 @@
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::io::Read;
+use url::Url;
+
+const MAX_INSTALLER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallerGrant {
+    pub download_url: String,
+    pub download_token: String,
+    pub filename: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub installer_type: String,
+    pub signer: String,
+    pub version: String,
+    pub bundle_id: Option<String>,
+}
+
+impl InstallerGrant {
+    pub fn validate(&self, product: &str, platform: &str, arch: &str) -> Result<(), String> {
+        if !matches!(product, "codex" | "claude") || !matches!(arch, "x64" | "arm64") {
+            return Err("不支持该客户端或架构".into());
+        }
+        self.validate_metadata(platform)?;
+        let url = Url::parse(&self.download_url).map_err(|_| "下载地址格式不正确")?;
+        let path = format!("/v1/installers/{product}/{platform}/{arch}/{}", self.sha256);
+        if url.scheme() != "https"
+            || url.host_str().is_none()
+            || url.port_or_known_default() != Some(443)
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || url.path() != path
+        {
+            return Err("下载地址与授权的安装包不匹配".into());
+        }
+        Ok(())
+    }
+
+    fn validate_metadata(&self, platform: &str) -> Result<(), String> {
+        let valid_type = match platform {
+            "windows" => matches!(
+                self.installer_type.as_str(),
+                "msix" | "msixbundle" | "msi" | "exe"
+            ),
+            "macos" => matches!(self.installer_type.as_str(), "dmg" | "pkg"),
+            _ => false,
+        };
+        if !valid_type
+            || self.filename.is_empty()
+            || self.filename.len() > 120
+            || !self
+                .filename
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b" ._-".contains(&byte))
+            || !self
+                .filename
+                .to_ascii_lowercase()
+                .ends_with(&format!(".{}", self.installer_type))
+            || !valid_digest(&self.sha256)
+            || self.size_bytes == 0
+            || self.size_bytes > MAX_INSTALLER_BYTES
+            || self.download_token.is_empty()
+            || self.download_token.len() > 4096
+            || !self
+                .download_token
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+            || self.version.is_empty()
+            || self.version.len() > 64
+            || !self
+                .version
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b".+-_".contains(&byte))
+        {
+            return Err("安装包授权信息不符合安全要求".into());
+        }
+        match platform {
+            "windows" if valid_digest(&self.signer) => {}
+            "macos"
+                if self.signer.len() == 10
+                    && self
+                        .signer
+                        .bytes()
+                        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit()) =>
+            {
+                if self.installer_type == "dmg"
+                    && !self.bundle_id.as_deref().is_some_and(valid_bundle_id)
+                {
+                    return Err("DMG 缺少受信任的应用标识".into());
+                }
+            }
+            _ => return Err("安装包缺少受信任的厂商签名标识".into()),
+        }
+        Ok(())
+    }
+}
+
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn valid_bundle_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b".-".contains(&byte))
+}
+
+pub fn verify_installer_bytes(reader: impl Read, grant: &InstallerGrant) -> Result<(), String> {
+    let mut hash = Sha256::new();
+    let mut reader = reader.take(grant.size_bytes.saturating_add(1));
+    let mut buffer = [0; 64 * 1024];
+    let mut length = 0;
+    loop {
+        let count = reader
+            .read(&mut buffer)
+            .map_err(|_| "无法读取安装包以进行完整性检查")?;
+        if count == 0 {
+            break;
+        }
+        length += count as u64;
+        hash.update(&buffer[..count]);
+    }
+    let hex = b"0123456789abcdef";
+    let digest: Vec<u8> = hash
+        .finalize()
+        .iter()
+        .flat_map(|byte| [hex[(byte >> 4) as usize], hex[(byte & 15) as usize]])
+        .collect();
+    if length != grant.size_bytes || !digest.eq_ignore_ascii_case(grant.sha256.as_bytes()) {
+        return Err("安装包的长度或 SHA-256 不匹配".into());
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "live",
+    any(windows, target_os = "macos"),
+    not(debug_assertions)
+))]
+mod live;
+
+#[cfg(all(
+    feature = "live",
+    any(windows, target_os = "macos"),
+    not(debug_assertions)
+))]
+pub use live::{PreparedInstaller, download_installer};

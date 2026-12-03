@@ -1,0 +1,10 @@
+{
+  "name": "korvexor-installer-download",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "start": "node src/main.js",
+    "test": "node --test --test-timeout=20000"
+  }
+}

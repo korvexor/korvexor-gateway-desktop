@@ -1,10 +1,13 @@
 use crate::configuration::{
-    apply_codex, atomic_write, checked_path, claude_profile, codex_is_configured, restore_codex,
+    apply_codex, atomic_write, checked_path, claude_profile, codex_configured_model,
+    codex_credential_referenced, durable_remove, operation_lock, read, restore_codex,
 };
-use crate::gateway::{GATEWAY_ROOT, Protocol, choose_model, validate_key};
+use crate::gateway::{GATEWAY_ROOT, KeyCheck, Protocol, evaluate_model_catalog, validate_key};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(all(
     feature = "live",
@@ -22,6 +25,8 @@ mod platform;
 mod windows_policy;
 
 const CLAUDE_PROFILE: &str = "Korvexor-Claude-3P.json";
+const TRANSACTION_LOCK: &str = "desktop-operation.lock";
+const SANDBOX_CATALOG: &[u8] = br#"{"data":[{"id":"gpt-5.4"},{"id":"claude-sonnet-4-6"}]}"#;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -51,6 +56,13 @@ impl Client {
             Self::Claude => Protocol::Messages,
         }
     }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Codex => 0,
+            Self::Claude => 1,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -58,6 +70,16 @@ pub struct Action {
     pub state: &'static str,
     pub message: String,
     pub profile_path: Option<String>,
+}
+
+impl Action {
+    fn new(state: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            state,
+            message: message.into(),
+            profile_path: None,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -68,6 +90,15 @@ pub struct ClientState {
     pub automatic: bool,
     pub profile_path: Option<String>,
     pub error: Option<String>,
+    pub version: Option<String>,
+    pub configuration_state: &'static str,
+    pub restart_state: &'static str,
+    pub key_mask: Option<String>,
+    pub key_validation: String,
+    pub key_verified_at: Option<u64>,
+    pub model: Option<String>,
+    pub authentication: String,
+    pub validation_message: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -76,34 +107,116 @@ pub struct Status {
     pub clients: Vec<ClientState>,
 }
 
+#[derive(Clone, Copy)]
+enum KeySlot {
+    Active,
+    Backup,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    #[default]
+    Idle,
+    SavingBackup,
+    Applying {
+        revert_configuration: bool,
+    },
+    Publishing {
+        revert_configuration: bool,
+        had_key: bool,
+    },
+    CleaningBackup,
+    RestoreConfiguration,
+    RestoreRestart,
+    RestoreCredential,
+    ManualRestore,
+    ManualRestoreConfirmed,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Restart {
+    #[default]
+    NotRequired,
+    Pending,
+    Completed,
+}
+
+impl Restart {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NotRequired => "not_required",
+            Self::Pending => "pending",
+            Self::Completed => "completed",
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+struct Verification {
+    at: u64,
+    result: KeyCheck,
+}
+
+#[derive(Clone, Default, Deserialize, PartialEq, Eq, Serialize)]
+struct Record {
+    phase: Phase,
+    restart: Restart,
+    manual_import_confirmed: bool,
+    verification: Option<Verification>,
+}
+
+#[derive(Default)]
+struct SandboxVault {
+    active: [Option<String>; 2],
+    backup: [Option<String>; 2],
+}
+
+impl SandboxVault {
+    fn keys(&mut self, slot: KeySlot) -> &mut [Option<String>; 2] {
+        match slot {
+            KeySlot::Active => &mut self.active,
+            KeySlot::Backup => &mut self.backup,
+        }
+    }
+}
+
 enum Location {
-    Sandbox(tempfile::TempDir),
+    Sandbox {
+        directory: tempfile::TempDir,
+        vault: RefCell<SandboxVault>,
+    },
     #[cfg(all(
         feature = "live",
         any(windows, target_os = "macos"),
         not(debug_assertions)
     ))]
-    Live {
-        home: PathBuf,
-        data: PathBuf,
-    },
+    Live { home: PathBuf, data: PathBuf },
 }
 
 pub struct Desktop {
     location: Location,
     helper: PathBuf,
+    #[cfg(test)]
+    faults: RefCell<TestFaults>,
 }
 
 impl Desktop {
     pub fn sandbox() -> Result<Self, String> {
-        let dir = tempfile::Builder::new()
+        let directory = tempfile::Builder::new()
             .prefix("korvexor-desktop-test-")
             .tempdir()
             .map_err(|_| "无法创建隔离开发目录")?;
-        let helper = dir.path().join("credential-helper");
+        let helper = directory.path().join("credential-helper");
         Ok(Self {
-            location: Location::Sandbox(dir),
+            location: Location::Sandbox {
+                directory,
+                vault: RefCell::default(),
+            },
             helper,
+            #[cfg(test)]
+            faults: RefCell::default(),
         })
     }
 
@@ -117,32 +230,56 @@ impl Desktop {
         Ok(Self {
             location: Location::Live { home, data },
             helper,
+            #[cfg(test)]
+            faults: RefCell::default(),
         })
     }
 
+    pub fn is_sandbox(&self) -> bool {
+        matches!(self.location, Location::Sandbox { .. })
+    }
+
+    pub fn installed_version(&self, _client: Client) -> Result<String, String> {
+        match &self.location {
+            Location::Sandbox { .. } => Err("隔离环境不读取已安装版本".into()),
+            #[cfg(all(
+                feature = "live",
+                any(windows, target_os = "macos"),
+                not(debug_assertions)
+            ))]
+            Location::Live { home, .. } => platform::installed_version(home, _client),
+        }
+    }
+
     pub fn status(&self) -> Status {
+        let lock = operation_lock(self.data(), TRANSACTION_LOCK);
         let clients = [Client::Codex, Client::Claude]
             .into_iter()
             .map(|client| {
-                let installed = self.require_installed(client).is_ok();
+                let version = self.installed_version(client).ok();
                 let mut state = ClientState {
                     client,
-                    installed,
+                    installed: self.is_sandbox() || version.is_some(),
                     configured: false,
-                    automatic: matches!(client, Client::Codex),
+                    automatic: self.automatic(client),
                     profile_path: None,
                     error: None,
+                    version,
+                    configuration_state: "unconfigured",
+                    restart_state: "not_required",
+                    key_mask: None,
+                    key_validation: "unchecked".into(),
+                    key_verified_at: None,
+                    model: None,
+                    authentication: "unchecked".into(),
+                    validation_message: None,
                 };
-                let result = match client {
-                    Client::Codex => self.codex_directory(false).and_then(|path| {
-                        if path.exists() {
-                            state.configured = codex_is_configured(&path)?;
-                        }
-                        Ok(())
-                    }),
-                    Client::Claude => self.claude_status(&mut state),
-                };
-                state.error = result.err();
+                if let Err(error) = &lock {
+                    state.configuration_state = "configuration_pending";
+                    state.error = Some(error.clone());
+                } else if let Err(error) = self.read_status(client, &mut state) {
+                    state.error = Some(error);
+                }
                 state
             })
             .collect();
@@ -155,113 +292,524 @@ impl Desktop {
     pub fn apply(&mut self, client: Client, key: &str) -> Result<Action, String> {
         let key = key.trim();
         validate_key(key)?;
+        let _lock = operation_lock(self.data(), TRANSACTION_LOCK)?;
+        let record = self.idle_record(client)?;
         self.require_installed(client)?;
-        let model = self.probe(client, key)?;
-        match client {
-            Client::Codex => {
-                let config = self.codex_directory(true)?;
-                self.with_key(client, key, || {
-                    apply_codex(&config, GATEWAY_ROOT, &model, &self.helper)
-                })?;
-                Ok(self.after_restart(client, "Codex 配置已应用"))
-            }
-            Client::Claude => {
-                #[cfg(all(feature = "live", windows, not(debug_assertions)))]
-                if let Location::Live { ref data, .. } = self.location {
-                    self.with_key(client, key, || windows_policy::apply(data, &self.helper))?;
-                    return Ok(self.after_restart(client, "Claude Desktop 配置已应用"));
-                }
-                let path = self.profile_path()?;
-                let profile = claude_profile(GATEWAY_ROOT, &self.helper);
-                self.with_key(client, key, || atomic_write(&path, profile.as_bytes()))?;
-                Ok(Action {
-                    state: "import",
-                    message: format!(
-                        "已检查模型 {model}。请在 Claude Desktop 导入配置，并选择「应用更改」与「保存并重启」。"
-                    ),
-                    profile_path: Some(path.to_string_lossy().into_owned()),
-                })
-            }
+        let existing = self.configured_model(client)?;
+        let configured = self.configuration_written(client)?;
+        let check = self.probe(client, key, existing.as_deref());
+        let model = check
+            .model
+            .as_deref()
+            .ok_or_else(|| check.message.clone())?;
+
+        let mut committed = record.clone();
+        committed.verification = Some(verification(check.clone()));
+        if self.automatic(client) {
+            committed.restart = Restart::Pending;
+        } else if !configured {
+            committed.manual_import_confirmed = false;
+            committed.restart = Restart::NotRequired;
+        }
+        self.change_key(client, record, committed, key, !configured, || {
+            self.apply_configuration(client, model)
+        })?;
+        if self.automatic(client) {
+            self.restart_locked(client, "客户端配置已应用")
+        } else {
+            let mut action = Action::new(
+                "import",
+                "在 Claude Desktop 启用开发者模式，打开「配置第三方推理」，从右上角导入 JSON，然后应用更改并重新启动。",
+            );
+            action.profile_path = Some(self.profile_path()?.to_string_lossy().into_owned());
+            Ok(action)
         }
     }
 
-    pub fn restart(&self, client: Client) -> Action {
-        self.after_restart(client, "客户端")
+    pub fn test_key(&mut self, client: Client) -> Result<Action, String> {
+        let _lock = operation_lock(self.data(), TRANSACTION_LOCK)?;
+        let mut record = self.idle_record(client)?;
+        let key = self
+            .read_key(client, KeySlot::Active)?
+            .ok_or("未保存 Gateway API Key")?;
+        let model = self.configured_model(client).unwrap_or(None);
+        let check = self.probe(client, &key, model.as_deref());
+        let message = check.message.clone();
+        let state = match check.state.as_str() {
+            "verified" => "verified",
+            "model_unavailable" => "model_unavailable",
+            "rejected" => "rejected",
+            _ => "error",
+        };
+        record.verification = Some(verification(check));
+        self.write_record(client, &record)?;
+        Ok(Action::new(state, message))
+    }
+
+    pub fn test_inference(&mut self, client: Client) -> Result<Action, String> {
+        let _lock = operation_lock(self.data(), TRANSACTION_LOCK)?;
+        self.idle_record(client)?;
+        let key = self
+            .read_key(client, KeySlot::Active)?
+            .ok_or("未保存 Gateway API Key")?;
+        let required = self.configured_model(client)?;
+        let result = self.probe(client, &key, required.as_deref());
+        let _model = result.model.as_deref().ok_or(result.message)?;
+        if self.is_sandbox() {
+            return Ok(Action::new("simulated", "隔离开发模式已模拟推理验证。"));
+        }
+        #[cfg(all(
+            feature = "live",
+            any(windows, target_os = "macos"),
+            not(debug_assertions)
+        ))]
+        {
+            crate::gateway::test_inference(client.protocol(), &key, _model)?;
+            Ok(Action::new(
+                "inference_verified",
+                "Gateway 已返回模型文本，推理请求成功。",
+            ))
+        }
+        #[cfg(not(all(
+            feature = "live",
+            any(windows, target_os = "macos"),
+            not(debug_assertions)
+        )))]
+        Err("实际推理验证仅在安装版可用".into())
+    }
+
+    pub fn update_key(&mut self, client: Client, key: &str) -> Result<Action, String> {
+        let key = key.trim();
+        validate_key(key)?;
+        let _lock = operation_lock(self.data(), TRANSACTION_LOCK)?;
+        let record = self.idle_record(client)?;
+        if self.read_key(client, KeySlot::Active)?.is_none() {
+            return Err("请先为客户端应用配置并保存 Gateway Key".into());
+        }
+        let existing = self.configured_model(client)?;
+        let check = self.probe(client, key, existing.as_deref());
+        if check.model.is_none() {
+            return Err(check.message);
+        }
+        let mut committed = record.clone();
+        committed.verification = Some(verification(check));
+        let restart_needed = record.manual_import_confirmed
+            || (self.automatic(client) && self.configuration_written(client)?);
+        if restart_needed {
+            committed.restart = Restart::Pending;
+        }
+        self.change_key(client, record, committed, key, false, || Ok(()))?;
+        Ok(Action::new(
+            "key_updated",
+            if restart_needed {
+                "Gateway Key 已验证并更新。请重启客户端以重新读取凭据。"
+            } else {
+                "Gateway Key 已验证并更新。"
+            },
+        ))
+    }
+
+    pub fn download_key(&self, client: Client, supplied: Option<&str>) -> Result<String, String> {
+        if let Some(key) = supplied.map(str::trim).filter(|key| !key.is_empty()) {
+            validate_key(key)?;
+            return Ok(key.to_owned());
+        }
+        let _lock = operation_lock(self.data(), TRANSACTION_LOCK)?;
+        self.recover(client)?;
+        let key = self
+            .read_key(client, KeySlot::Active)?
+            .ok_or("请输入 Gateway API Key")?;
+        validate_key(&key)?;
+        Ok(key)
+    }
+
+    pub fn restart(&mut self, client: Client) -> Action {
+        let result = operation_lock(self.data(), TRANSACTION_LOCK)
+            .and_then(|_lock| self.restart_locked(client, "客户端"));
+        result.unwrap_or_else(|error| Action::new("restart_pending", error))
     }
 
     pub fn restore(&mut self, client: Client) -> Result<Action, String> {
-        match client {
-            Client::Codex => {
-                let dir = self.codex_directory(false)?;
-                if dir.exists() {
-                    restore_codex(&dir)?;
+        let _lock = operation_lock(self.data(), TRANSACTION_LOCK)?;
+        let mut record = self.recover(client)?;
+        if !self.automatic(client) {
+            if record.phase == Phase::ManualRestore
+                || self.profile_source()?.is_some()
+                || self.read_key(client, KeySlot::Active)?.is_some()
+            {
+                record.phase = Phase::ManualRestore;
+                self.write_record(client, &record)?;
+                return Ok(Action::new(
+                    "restore_confirmation",
+                    "请在 Claude Desktop 的第三方推理配置中切回此前使用的配置或 Claude 登录，应用更改并重启。确认后会清理本工具生成的文件及保存在系统中的 Gateway Key。",
+                ));
+            }
+            return Ok(Action::new("restored", "Claude Desktop 恢复已完成。"));
+        }
+        if record.phase != Phase::RestoreRestart {
+            let needs_restart = record.restart == Restart::Pending
+                || self.configuration_written(client).unwrap_or(true)
+                || self.read_key(client, KeySlot::Active)?.is_some();
+            if !needs_restart && !self.configuration_record_exists(client)? {
+                return Ok(Action::new("restored", "客户端原配置已恢复。"));
+            }
+            record.phase = Phase::RestoreConfiguration;
+            record.restart = if needs_restart {
+                Restart::Pending
+            } else {
+                Restart::NotRequired
+            };
+            self.write_record(client, &record)?;
+            record = self.recover(client)?;
+        }
+        if record.phase == Phase::RestoreRestart {
+            return self.restart_locked(client, "客户端原配置已恢复");
+        }
+        Ok(Action::new("restored", "客户端原配置已恢复。"))
+    }
+
+    pub fn confirm_manual_import(&mut self, client: Client) -> Result<Action, String> {
+        let _lock = operation_lock(self.data(), TRANSACTION_LOCK)?;
+        let mut record = self.idle_record(client)?;
+        if self.automatic(client) || !self.configuration_written(client)? {
+            return Err("没有可确认的 Claude 手动导入".into());
+        }
+        if self.read_key(client, KeySlot::Active)?.is_none() {
+            return Err("未保存 Gateway API Key，请先重新应用配置".into());
+        }
+        record.manual_import_confirmed = true;
+        record.restart = Restart::Completed;
+        self.write_record(client, &record)?;
+        Ok(Action::new("configured", "已记录 Claude 导入和重启确认。"))
+    }
+
+    pub fn confirm_manual_restore(&mut self, client: Client) -> Result<Action, String> {
+        let _lock = operation_lock(self.data(), TRANSACTION_LOCK)?;
+        let mut record = self.read_record(client)?;
+        if self.automatic(client)
+            || !matches!(
+                record.phase,
+                Phase::ManualRestore | Phase::ManualRestoreConfirmed
+            )
+        {
+            return Err("没有等待确认的 Claude 手动恢复".into());
+        }
+        if record.phase == Phase::ManualRestore {
+            record.phase = Phase::ManualRestoreConfirmed;
+            self.write_record(client, &record)?;
+        }
+        self.recover(client)?;
+        Ok(Action::new(
+            "restored",
+            "已清理 Claude 导入文件和对应的 Gateway Key。",
+        ))
+    }
+
+    fn idle_record(&self, client: Client) -> Result<Record, String> {
+        let record = self.recover(client)?;
+        if record.phase != Phase::Idle {
+            return Err("客户端配置恢复仍在进行，请先完成恢复".into());
+        }
+        Ok(record)
+    }
+
+    fn change_key(
+        &self,
+        client: Client,
+        mut prior: Record,
+        mut committed: Record,
+        candidate: &str,
+        revert_configuration: bool,
+        configure: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let original = self.read_key(client, KeySlot::Active)?;
+        let result = (|| {
+            prior.phase = Phase::SavingBackup;
+            self.write_record(client, &prior)?;
+            self.write_key(client, KeySlot::Backup, original.as_deref())?;
+            prior.phase = Phase::Applying {
+                revert_configuration,
+            };
+            self.write_record(client, &prior)?;
+            configure()?;
+            prior.phase = Phase::Publishing {
+                revert_configuration,
+                had_key: original.is_some(),
+            };
+            self.write_record(client, &prior)?;
+            self.write_key(client, KeySlot::Active, Some(candidate))?;
+            committed.phase = Phase::CleaningBackup;
+            self.write_record(client, &committed)
+        })();
+        if let Err(error) = result {
+            return match self.recover(client) {
+                Ok(_) => Err(error),
+                Err(recovery) => Err(format!("{error}。待恢复事务已保留。{recovery}")),
+            };
+        }
+        // The active key and committed record are verified. Backup cleanup is retryable.
+        let _ = self.recover(client);
+        Ok(())
+    }
+
+    fn recover(&self, client: Client) -> Result<Record, String> {
+        let mut record = self.read_record(client)?;
+        match record.phase {
+            Phase::Publishing {
+                revert_configuration,
+                had_key,
+            } => {
+                let backup = self.read_key(client, KeySlot::Backup)?;
+                if backup.is_some() != had_key {
+                    return Err("系统凭据库中的事务备份无法核对".into());
                 }
-                self.set_key(client, None)?;
-                let action = self.after_restart(client, "Codex 原配置已恢复");
-                Ok(Action {
-                    state: if action.state == "restart_pending" {
-                        action.state
+                if !had_key
+                    && revert_configuration
+                    && self.read_key(client, KeySlot::Active)?.is_some()
+                {
+                    if self.automatic(client) {
+                        self.restore_configuration(client)?;
+                        record.phase = Phase::RestoreRestart;
+                        record.restart = Restart::Pending;
                     } else {
-                        "restored"
-                    },
-                    ..action
-                })
-            }
-            Client::Claude => {
-                #[cfg(all(feature = "live", windows, not(debug_assertions)))]
-                if let Location::Live { ref data, .. } = self.location {
-                    windows_policy::restore(data)?;
-                    self.set_key(client, None)?;
-                    return Ok(self.after_restart(client, "Claude Desktop 原配置已恢复"));
+                        record.phase = Phase::ManualRestore;
+                    }
+                    self.write_record(client, &record)?;
+                    return Ok(record);
                 }
-                let path = self.profile_path()?;
-                if path.exists() {
-                    fs::remove_file(path).map_err(|_| "无法移除 Claude 导入文件")?;
+                self.write_key(client, KeySlot::Active, backup.as_deref())?;
+                if revert_configuration {
+                    self.restore_configuration(client)?;
                 }
-                self.set_key(client, None)?;
-                Ok(Action {
-                    state: "restored",
-                    message: "已移除工具生成的 Claude 导入文件和对应凭据。".into(),
-                    profile_path: None,
-                })
+                record.phase = Phase::CleaningBackup;
+                self.write_record(client, &record)?;
             }
+            Phase::Applying {
+                revert_configuration,
+            } => {
+                if revert_configuration {
+                    self.restore_configuration(client)?;
+                }
+                record.phase = Phase::CleaningBackup;
+                self.write_record(client, &record)?;
+            }
+            Phase::SavingBackup => {
+                record.phase = Phase::CleaningBackup;
+                self.write_record(client, &record)?;
+            }
+            Phase::RestoreConfiguration => {
+                self.restore_configuration(client)?;
+                record.phase = if record.restart == Restart::Pending {
+                    Phase::RestoreRestart
+                } else {
+                    Phase::RestoreCredential
+                };
+                self.write_record(client, &record)?;
+            }
+            _ => {}
         }
+
+        match record.phase {
+            Phase::CleaningBackup => {
+                self.write_key(client, KeySlot::Backup, None)?;
+                record.phase = Phase::Idle;
+                self.write_record(client, &record)?;
+            }
+            Phase::RestoreCredential | Phase::ManualRestoreConfirmed => {
+                if record.phase == Phase::ManualRestoreConfirmed {
+                    self.remove_profile()?;
+                } else if self.credential_referenced(client)? {
+                    return Err("客户端配置仍引用 Gateway 凭据，暂时保留已保存的 Key".into());
+                }
+                self.write_key(client, KeySlot::Active, None)?;
+                self.write_key(client, KeySlot::Backup, None)?;
+                record.phase = Phase::Idle;
+                record.manual_import_confirmed = false;
+                record.verification = None;
+                self.write_record(client, &record)?;
+            }
+            _ => {}
+        }
+        Ok(record)
     }
 
-    fn is_sandbox(&self) -> bool {
-        matches!(self.location, Location::Sandbox(_))
+    fn read_status(&self, client: Client, state: &mut ClientState) -> Result<(), String> {
+        let recovery = self.recover(client);
+        let current;
+        let record = match &recovery {
+            Ok(record) => record,
+            Err(_) => {
+                state.configuration_state = "configuration_pending";
+                current = self.read_record(client)?;
+                &current
+            }
+        };
+        state.restart_state = record.restart.label();
+        state.configuration_state = match record.phase {
+            Phase::ManualRestore | Phase::ManualRestoreConfirmed => "restore_confirmation",
+            Phase::RestoreConfiguration | Phase::RestoreRestart | Phase::RestoreCredential => {
+                "restore_pending"
+            }
+            Phase::Idle | Phase::CleaningBackup => "unconfigured",
+            _ => "configuration_pending",
+        };
+        let configuration = self.read_configuration_status(client, state, record);
+        let read_key = self.read_key(client, KeySlot::Active);
+        if let Ok(Some(key)) = &read_key {
+            state.key_mask = Some(mask_key(key));
+        }
+        if let Some(verification) = record.verification.as_ref().filter(|_| {
+            state.key_mask.is_some() && !matches!(record.phase, Phase::Publishing { .. })
+        }) {
+            let result = &verification.result;
+            state.key_validation = result.state.clone();
+            state.key_verified_at = Some(verification.at);
+            state.model = result.model.clone();
+            state.authentication = result.authentication.clone();
+            state.validation_message = Some(result.message.clone());
+        }
+        if let Err(error) = &read_key {
+            state.key_validation = "error".into();
+            state.authentication = "unknown".into();
+            state.validation_message = Some(error.clone());
+        }
+        recovery.and(configuration).and(read_key).map(|_| ())
     }
 
-    fn claude_status(&self, state: &mut ClientState) -> Result<(), String> {
-        #[cfg(all(feature = "live", windows, not(debug_assertions)))]
-        if let Location::Live { ref data, .. } = self.location {
-            state.automatic = true;
-            state.configured = windows_policy::is_configured(data)?;
-            return Ok(());
+    fn read_configuration_status(
+        &self,
+        client: Client,
+        state: &mut ClientState,
+        record: &Record,
+    ) -> Result<(), String> {
+        if !state.automatic && self.profile_source()?.is_some() {
+            state.profile_path = Some(self.profile_path()?.to_string_lossy().into_owned());
         }
-        let path = self.profile_path()?;
-        if path.is_file() {
-            state.profile_path = Some(path.to_string_lossy().into_owned());
+        if record.phase == Phase::Idle || record.phase == Phase::CleaningBackup {
+            match self.configuration_written(client) {
+                Ok(true) if state.automatic || record.manual_import_confirmed => {
+                    state.configuration_state = "configured";
+                    state.configured = true;
+                }
+                Ok(true) => state.configuration_state = "import_pending",
+                Ok(false) => {}
+                Err(error) => {
+                    state.configuration_state = "conflict";
+                    return Err(error);
+                }
+            }
         }
         Ok(())
     }
 
-    fn profile_path(&self) -> Result<PathBuf, String> {
-        let directory = match &self.location {
-            Location::Sandbox(dir) => dir.path(),
+    fn restart_locked(&self, client: Client, context: &str) -> Result<Action, String> {
+        let completing_restore = self.read_record(client)?.phase == Phase::RestoreCredential;
+        let mut record = self.recover(client)?;
+        if completing_restore {
+            return Ok(Action::new(
+                "restored",
+                "客户端原配置已恢复，Gateway Key 已清理。",
+            ));
+        }
+        if record.phase == Phase::ManualRestore {
+            return Ok(Action::new(
+                "restore_confirmation",
+                "请在 Claude Desktop 恢复原配置并重启，然后确认清理。",
+            ));
+        }
+        if !self.automatic(client)
+            && self.configuration_written(client)?
+            && !record.manual_import_confirmed
+        {
+            return Ok(Action::new(
+                "import",
+                "请在 Claude Desktop 导入配置，应用更改并重新启动。",
+            ));
+        }
+        let restoring = record.phase == Phase::RestoreRestart;
+        if !restoring && !matches!(record.phase, Phase::Idle | Phase::CleaningBackup) {
+            return Err("当前配置事务等待恢复".into());
+        }
+        if restoring && self.credential_referenced(client)? {
+            return Err("客户端重新引用了 Gateway 凭据，请核对当前设置".into());
+        }
+        record.restart = Restart::Pending;
+        self.write_record(client, &record)?;
+        if let Err(error) = self.reopen(client) {
+            return Ok(Action::new(
+                "restart_pending",
+                format!("{context}。{error}"),
+            ));
+        }
+        record.restart = Restart::Completed;
+        if restoring {
+            record.phase = Phase::RestoreCredential;
+        }
+        self.write_record(client, &record)?;
+        if restoring {
+            self.recover(client)?;
+            return Ok(Action::new(
+                "restored",
+                "客户端原配置已恢复，重启已确认，Gateway Key 已清理。",
+            ));
+        }
+        Ok(if self.is_sandbox() {
+            Action::new("simulated", format!("{context}。已模拟重启。"))
+        } else {
+            Action::new(
+                "restarted",
+                format!("{context}。已确认客户端重启，请开启新会话验证运行效果。"),
+            )
+        })
+    }
+
+    fn data(&self) -> &Path {
+        match &self.location {
+            Location::Sandbox { directory, .. } => directory.path(),
             #[cfg(all(
                 feature = "live",
                 any(windows, target_os = "macos"),
                 not(debug_assertions)
             ))]
-            Location::Live { data, .. } => data.as_path(),
-        };
-        checked_path(directory, CLAUDE_PROFILE)
+            Location::Live { data, .. } => data,
+        }
+    }
+
+    fn automatic(&self, client: Client) -> bool {
+        matches!(client, Client::Codex) || (cfg!(windows) && !self.is_sandbox())
+    }
+
+    fn require_installed(&self, client: Client) -> Result<(), String> {
+        if self.is_sandbox() {
+            return Ok(());
+        }
+        self.installed_version(client).map(|_| ())
+    }
+
+    fn record_path(&self, client: Client) -> Result<PathBuf, String> {
+        checked_path(self.data(), &format!("{}-lifecycle.json", client.id()))
+    }
+
+    fn read_record(&self, client: Client) -> Result<Record, String> {
+        read(&self.record_path(client)?)?
+            .map(|source| {
+                serde_json::from_str(&source).map_err(|_| "客户端事务记录无法解析".into())
+            })
+            .unwrap_or_else(|| Ok(Record::default()))
+    }
+
+    fn write_record(&self, client: Client, record: &Record) -> Result<(), String> {
+        let encoded = serde_json::to_vec(record).map_err(|_| "无法编码客户端事务状态")?;
+        atomic_write(&self.record_path(client)?, &encoded)?;
+        if self.read_record(client)? != *record {
+            return Err("客户端事务状态写入后读回不一致".into());
+        }
+        Ok(())
     }
 
     fn codex_directory(&self, create: bool) -> Result<PathBuf, String> {
-        let path = match &self.location {
-            Location::Sandbox(dir) => dir.path().join("codex"),
+        let dir = match &self.location {
+            Location::Sandbox { directory, .. } => directory.path().join("codex"),
             #[cfg(all(
                 feature = "live",
                 any(windows, target_os = "macos"),
@@ -269,103 +817,242 @@ impl Desktop {
             ))]
             Location::Live { home, .. } => home.join(".codex"),
         };
-        if create && !path.exists() {
-            fs::create_dir(&path).map_err(|_| "无法创建 Codex 配置目录")?;
+        if create {
+            match fs::create_dir(&dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => return Err("无法创建 Codex 配置目录".into()),
+            }
         }
-        Ok(path)
+        Ok(dir)
     }
 
-    fn require_installed(&self, _client: Client) -> Result<(), String> {
-        match &self.location {
-            Location::Sandbox(_) => Ok(()),
-            #[cfg(all(
-                feature = "live",
-                any(windows, target_os = "macos"),
-                not(debug_assertions)
-            ))]
-            Location::Live { home, .. } => platform::detect(home, _client),
+    fn configured_model(&self, client: Client) -> Result<Option<String>, String> {
+        if matches!(client, Client::Codex) {
+            let dir = self.codex_directory(false)?;
+            if dir.try_exists().map_err(|_| "无法读取 Codex 配置目录")? {
+                return codex_configured_model(&dir);
+            }
+        }
+        Ok(None)
+    }
+
+    fn configuration_written(&self, client: Client) -> Result<bool, String> {
+        if matches!(client, Client::Codex) {
+            return self.configured_model(client).map(|model| model.is_some());
+        }
+        #[cfg(all(feature = "live", windows, not(debug_assertions)))]
+        if !self.is_sandbox() {
+            return windows_policy::is_configured(self.data());
+        }
+        self.profile_matches()
+    }
+
+    fn configuration_record_exists(&self, client: Client) -> Result<bool, String> {
+        if matches!(client, Client::Codex) {
+            let dir = self.codex_directory(false)?;
+            if dir.try_exists().map_err(|_| "无法读取 Codex 配置目录")? {
+                return crate::configuration::codex_record_exists(&dir);
+            }
+            return Ok(false);
+        }
+        #[cfg(all(feature = "live", windows, not(debug_assertions)))]
+        if !self.is_sandbox() {
+            return windows_policy::record_exists(self.data());
+        }
+        Ok(false)
+    }
+
+    fn apply_configuration(&self, client: Client, model: &str) -> Result<(), String> {
+        match client {
+            Client::Codex => apply_codex(
+                &self.codex_directory(true)?,
+                GATEWAY_ROOT,
+                model,
+                &self.helper,
+            )?,
+            Client::Claude => {
+                #[cfg(all(feature = "live", windows, not(debug_assertions)))]
+                if !self.is_sandbox() {
+                    windows_policy::apply(self.data(), &self.helper)?;
+                    return self.verify_configuration_written(client);
+                }
+                if !self.profile_matches()? {
+                    let profile = claude_profile(GATEWAY_ROOT, &self.helper);
+                    atomic_write(&self.profile_path()?, profile.as_bytes())?;
+                }
+            }
+        }
+        self.verify_configuration_written(client)
+    }
+
+    fn verify_configuration_written(&self, client: Client) -> Result<(), String> {
+        #[cfg(test)]
+        if self
+            .faults
+            .borrow_mut()
+            .fail_config_readback
+            .take()
+            .is_some()
+        {
+            return Err("客户端配置写入后读回不一致".into());
+        }
+        if !self.configuration_written(client)? {
+            return Err("客户端配置写入后读回不一致".into());
+        }
+        Ok(())
+    }
+
+    fn restore_configuration(&self, client: Client) -> Result<(), String> {
+        match client {
+            Client::Codex => {
+                let dir = self.codex_directory(false)?;
+                if dir.try_exists().map_err(|_| "无法读取 Codex 配置目录")? {
+                    restore_codex(&dir)?;
+                }
+                Ok(())
+            }
+            Client::Claude => {
+                #[cfg(all(feature = "live", windows, not(debug_assertions)))]
+                if !self.is_sandbox() {
+                    return windows_policy::restore(self.data());
+                }
+                self.remove_profile()
+            }
         }
     }
 
-    fn probe(&self, client: Client, _key: &str) -> Result<String, String> {
+    fn credential_referenced(&self, client: Client) -> Result<bool, String> {
+        match client {
+            Client::Codex => {
+                let dir = self.codex_directory(false)?;
+                if dir.try_exists().map_err(|_| "无法读取 Codex 配置目录")? {
+                    return codex_credential_referenced(&dir);
+                }
+                Ok(false)
+            }
+            Client::Claude => {
+                #[cfg(all(feature = "live", windows, not(debug_assertions)))]
+                if !self.is_sandbox() {
+                    return windows_policy::credential_referenced(&self.helper);
+                }
+                self.profile_matches()
+            }
+        }
+    }
+
+    fn profile_path(&self) -> Result<PathBuf, String> {
+        checked_path(self.data(), CLAUDE_PROFILE)
+    }
+
+    fn profile_source(&self) -> Result<Option<String>, String> {
+        read(&self.profile_path()?)
+    }
+
+    fn profile_matches(&self) -> Result<bool, String> {
+        let Some(source) = self.profile_source()? else {
+            return Ok(false);
+        };
+        let expected = claude_profile(GATEWAY_ROOT, &self.helper);
+        let actual = serde_json::from_str::<serde_json::Value>(&source).ok();
+        if actual.is_some() && actual == serde_json::from_str(&expected).ok() {
+            return Ok(true);
+        }
+        Err("Claude 导入文件存在外部改动，当前文件已保留".into())
+    }
+
+    fn remove_profile(&self) -> Result<(), String> {
+        if self.profile_matches()? {
+            durable_remove(&self.profile_path()?)?;
+        }
+        if self.profile_source()?.is_some() {
+            return Err("Claude 导入文件清理后读回不一致".into());
+        }
+        Ok(())
+    }
+
+    fn probe(&self, client: Client, _key: &str, required: Option<&str>) -> KeyCheck {
         match &self.location {
-            Location::Sandbox(_) => {
-                choose_model(client.protocol(), &["gpt-5.4", "claude-sonnet-4-6"])
+            Location::Sandbox { .. } => {
+                evaluate_model_catalog(client.protocol(), required, 200, SANDBOX_CATALOG)
             }
             #[cfg(all(
                 feature = "live",
                 any(windows, target_os = "macos"),
                 not(debug_assertions)
             ))]
-            Location::Live { .. } => crate::gateway::probe(client.protocol(), _key),
+            Location::Live { .. } => crate::gateway::probe(client.protocol(), _key, required),
         }
     }
 
-    fn after_restart(&self, _client: Client, message: &str) -> Action {
+    fn reopen(&self, _client: Client) -> Result<(), String> {
+        #[cfg(test)]
+        if self.faults.borrow().quit_timeout {
+            return Err("客户端仍在运行，请结束当前任务后重试重启".into());
+        }
         match &self.location {
-            Location::Sandbox(_) => Action {
-                state: "simulated",
-                message: format!("{message}。已模拟重启。"),
-                profile_path: None,
-            },
+            Location::Sandbox { .. } => Ok(()),
             #[cfg(all(
                 feature = "live",
                 any(windows, target_os = "macos"),
                 not(debug_assertions)
             ))]
-            Location::Live { home, .. } => match platform::reopen(home, _client) {
-                Ok(()) => Action {
-                    state: "restarted",
-                    message: format!("{message}，已发起重新打开。请在客户端发起一次新会话确认。"),
-                    profile_path: None,
-                },
-                Err(error) => Action {
-                    state: "restart_pending",
-                    message: format!("{message}。{error}"),
-                    profile_path: None,
-                },
-            },
+            Location::Live { home, .. } => platform::reopen(home, _client),
         }
     }
 
-    fn with_key(
-        &self,
-        client: Client,
-        key: &str,
-        operation: impl FnOnce() -> Result<(), String>,
-    ) -> Result<(), String> {
-        let original = self.read_key(client)?;
-        self.set_key(client, Some(key))?;
-        if let Err(error) = operation() {
-            self.set_key(client, original.as_deref())?;
-            return Err(error);
+    fn read_key(&self, client: Client, slot: KeySlot) -> Result<Option<String>, String> {
+        match &self.location {
+            Location::Sandbox { vault, .. } => {
+                Ok(vault.borrow_mut().keys(slot)[client.index()].clone())
+            }
+            #[cfg(all(
+                feature = "live",
+                any(windows, target_os = "macos"),
+                not(debug_assertions)
+            ))]
+            Location::Live { .. } => credentials::read_key(client, slot),
+        }
+    }
+
+    fn write_key(&self, client: Client, slot: KeySlot, key: Option<&str>) -> Result<(), String> {
+        match &self.location {
+            Location::Sandbox { vault, .. } => {
+                vault.borrow_mut().keys(slot)[client.index()] = key.map(str::to_owned);
+            }
+            #[cfg(all(
+                feature = "live",
+                any(windows, target_os = "macos"),
+                not(debug_assertions)
+            ))]
+            Location::Live { .. } => credentials::set_key(client, slot, key)?,
+        }
+        #[cfg(test)]
+        if matches!(slot, KeySlot::Active)
+            && self.faults.borrow_mut().fail_key_readback.take().is_some()
+        {
+            return Err("系统凭据库写入后读回不一致".into());
+        }
+        if self.read_key(client, slot)?.as_deref() != key {
+            return Err("系统凭据库写入后读回不一致".into());
         }
         Ok(())
     }
+}
 
-    fn read_key(&self, _client: Client) -> Result<Option<String>, String> {
-        match self.location {
-            Location::Sandbox(_) => Ok(None),
-            #[cfg(all(
-                feature = "live",
-                any(windows, target_os = "macos"),
-                not(debug_assertions)
-            ))]
-            Location::Live { .. } => credentials::read_key(_client),
-        }
-    }
+fn verification(result: KeyCheck) -> Verification {
+    let at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    Verification { at, result }
+}
 
-    fn set_key(&self, _client: Client, _key: Option<&str>) -> Result<(), String> {
-        match self.location {
-            Location::Sandbox(_) => Ok(()),
-            #[cfg(all(
-                feature = "live",
-                any(windows, target_os = "macos"),
-                not(debug_assertions)
-            ))]
-            Location::Live { .. } => credentials::set_key(_client, _key),
-        }
+fn mask_key(key: &str) -> String {
+    if key.len() <= 8 || !key.is_ascii() {
+        return "••••".into();
     }
+    format!("••••{}", &key[key.len() - 4..])
 }
 
 #[cfg(all(
@@ -374,8 +1061,181 @@ impl Desktop {
     not(debug_assertions)
 ))]
 pub fn emit_credential(client: Client) -> Result<(), String> {
-    let key = credentials::read_key(client)?.ok_or("未配置 Gateway API Key")?;
+    let key = credentials::read_key(client, KeySlot::Active)?.ok_or("未配置 Gateway API Key")?;
     validate_key(&key)?;
     println!("{key}");
     Ok(())
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestFaults {
+    fail_config_readback: Option<()>,
+    fail_key_readback: Option<()>,
+    quit_timeout: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_configuration_readback_restores_original_config_and_leaves_no_key() {
+        let mut desktop = Desktop::sandbox().unwrap();
+        let client = Client::Codex;
+        let config = desktop.codex_directory(true).unwrap().join("config.toml");
+        let original = "model = \"original\"\n";
+        fs::write(&config, original).unwrap();
+        desktop.faults.borrow_mut().fail_config_readback = Some(());
+
+        assert!(desktop.apply(client, "test-candidate-key").is_err());
+        assert_eq!(fs::read_to_string(config).unwrap(), original);
+        assert!(desktop.read_key(client, KeySlot::Active).unwrap().is_none());
+        assert!(desktop.read_record(client).unwrap().phase == Phase::Idle);
+    }
+
+    #[test]
+    fn failed_rotation_readback_preserves_previous_credential_and_validation() {
+        let mut desktop = Desktop::sandbox().unwrap();
+        let client = Client::Codex;
+        desktop.apply(client, "test-original-key-1283").unwrap();
+        let record = desktop.read_record(client).unwrap();
+        desktop.faults.borrow_mut().fail_key_readback = Some(());
+
+        assert!(
+            desktop
+                .update_key(client, "test-replacement-key-9876")
+                .is_err()
+        );
+        assert_eq!(
+            desktop.download_key(client, None).unwrap(),
+            "test-original-key-1283"
+        );
+        assert!(desktop.read_record(client).unwrap() == record);
+        assert!(desktop.read_key(client, KeySlot::Backup).unwrap().is_none());
+        assert!(desktop.configuration_written(client).unwrap());
+    }
+
+    #[test]
+    fn failed_first_key_publication_restores_config_before_awaiting_restart() {
+        let mut desktop = Desktop::sandbox().unwrap();
+        let client = Client::Codex;
+        desktop.faults.borrow_mut().fail_key_readback = Some(());
+
+        assert!(desktop.apply(client, "test-candidate-key").is_err());
+        assert!(!desktop.configuration_written(client).unwrap());
+        assert_eq!(
+            desktop.status().clients[0].configuration_state,
+            "restore_pending"
+        );
+        assert!(desktop.read_key(client, KeySlot::Active).unwrap().is_some());
+
+        assert_eq!(desktop.restart(client).state, "restored");
+        assert!(desktop.read_key(client, KeySlot::Active).unwrap().is_none());
+    }
+
+    #[test]
+    fn interrupted_publication_recovers_previous_key_before_releasing_backup() {
+        let mut desktop = Desktop::sandbox().unwrap();
+        let client = Client::Codex;
+        desktop.apply(client, "test-original-key").unwrap();
+        let original = desktop.read_record(client).unwrap();
+        desktop
+            .write_key(client, KeySlot::Backup, Some("test-original-key"))
+            .unwrap();
+        desktop
+            .write_record(
+                client,
+                &Record {
+                    phase: Phase::Publishing {
+                        revert_configuration: false,
+                        had_key: true,
+                    },
+                    ..original.clone()
+                },
+            )
+            .unwrap();
+        desktop
+            .write_key(client, KeySlot::Active, Some("test-interrupted-key"))
+            .unwrap();
+
+        assert_eq!(
+            desktop.download_key(client, None).unwrap(),
+            "test-original-key"
+        );
+        assert!(desktop.read_record(client).unwrap() == original);
+        assert!(desktop.read_key(client, KeySlot::Backup).unwrap().is_none());
+    }
+
+    #[test]
+    fn restore_keeps_key_when_old_process_does_not_exit() {
+        let mut desktop = Desktop::sandbox().unwrap();
+        let client = Client::Codex;
+        desktop.apply(client, "test-original-key").unwrap();
+        desktop.faults.borrow_mut().quit_timeout = true;
+
+        assert_eq!(desktop.restore(client).unwrap().state, "restart_pending");
+        assert_eq!(
+            desktop.download_key(client, None).unwrap(),
+            "test-original-key"
+        );
+        let status = desktop.status();
+        assert_eq!(status.clients[0].configuration_state, "restore_pending");
+        assert_eq!(status.clients[0].restart_state, "pending");
+        assert!(!desktop.configuration_written(client).unwrap());
+
+        desktop.faults.borrow_mut().quit_timeout = false;
+        assert_eq!(desktop.restart(client).state, "restored");
+        assert!(desktop.download_key(client, None).is_err());
+    }
+
+    #[test]
+    fn manual_restore_confirmation_retries_after_vault_readback_fails() {
+        let mut desktop = Desktop::sandbox().unwrap();
+        let client = Client::Claude;
+        desktop.apply(client, "test-original-key").unwrap();
+        desktop.restore(client).unwrap();
+        desktop.faults.borrow_mut().fail_key_readback = Some(());
+
+        assert!(desktop.confirm_manual_restore(client).is_err());
+        assert_eq!(
+            desktop.confirm_manual_restore(client).unwrap().state,
+            "restored"
+        );
+        assert!(desktop.download_key(client, None).is_err());
+    }
+
+    #[test]
+    fn restore_conflict_preserves_manual_edit_and_stored_credential() {
+        let mut desktop = Desktop::sandbox().unwrap();
+        let client = Client::Codex;
+        desktop.apply(client, "test-original-key").unwrap();
+        let path = desktop.codex_directory(false).unwrap().join("config.toml");
+        let manual = fs::read_to_string(&path)
+            .unwrap()
+            .replace("gpt-5.4", "my-model");
+        fs::write(&path, &manual).unwrap();
+
+        assert!(desktop.restore(client).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), manual);
+        assert_eq!(
+            desktop
+                .read_key(client, KeySlot::Active)
+                .unwrap()
+                .as_deref(),
+            Some("test-original-key")
+        );
+    }
+
+    #[test]
+    fn held_operation_lock_rejects_other_mutations_without_touching_the_vault() {
+        let mut desktop = Desktop::sandbox().unwrap();
+        let client = Client::Codex;
+        let held = operation_lock(desktop.data(), TRANSACTION_LOCK).unwrap();
+
+        assert!(desktop.apply(client, "test-key").is_err());
+        assert!(desktop.read_key(client, KeySlot::Active).unwrap().is_none());
+        drop(held);
+        assert!(desktop.apply(client, "test-key").is_ok());
+    }
 }

@@ -6,6 +6,14 @@ use tauri::State;
 
 type Shared = Arc<Mutex<Desktop>>;
 
+#[cfg(all(
+    feature = "live",
+    any(windows, target_os = "macos"),
+    not(debug_assertions)
+))]
+#[path = "gateway-desktop/install_commands.rs"]
+mod install_commands;
+
 #[tauri::command]
 async fn status(state: State<'_, Shared>) -> Result<Status, String> {
     let desktop = Arc::clone(state.inner());
@@ -30,6 +38,13 @@ async fn operate(
             "apply" => desktop.apply(client, key.as_deref().ok_or("请输入 Gateway API Key")?),
             "restore" => desktop.restore(client),
             "restart" => Ok(desktop.restart(client)),
+            "test_key" => desktop.test_key(client),
+            "test_inference" => desktop.test_inference(client),
+            "update_key" => {
+                desktop.update_key(client, key.as_deref().ok_or("请输入新的 Gateway API Key")?)
+            }
+            "confirm_import" => desktop.confirm_manual_import(client),
+            "confirm_restore" => desktop.confirm_manual_restore(client),
             _ => Err("不支持的操作".into()),
         }
     })
@@ -52,13 +67,34 @@ fn main() {
         std::process::exit(code);
     }
 
-    tauri::Builder::default()
-        .setup(|app| {
-            use tauri::Manager;
-            app.manage(Arc::new(Mutex::new(create_desktop(app)?)));
-            Ok(())
-        })
-        .invoke_handler(tauri::generate_handler![status, operate, open_download])
+    let builder = tauri::Builder::default().setup(|app| {
+        use tauri::Manager;
+        app.manage(Arc::new(Mutex::new(create_desktop(app)?)));
+        Ok(())
+    });
+    #[cfg(all(
+        feature = "live",
+        any(windows, target_os = "macos"),
+        not(debug_assertions)
+    ))]
+    let builder = builder
+        .manage(install_commands::InstallerState::default())
+        .invoke_handler(tauri::generate_handler![
+            status,
+            operate,
+            open_download,
+            install_commands::installer_progress,
+            install_commands::prepare_installer,
+            install_commands::launch_installer,
+            install_commands::check_installer
+        ]);
+    #[cfg(not(all(
+        feature = "live",
+        any(windows, target_os = "macos"),
+        not(debug_assertions)
+    )))]
+    let builder = builder.invoke_handler(tauri::generate_handler![status, operate, open_download]);
+    builder
         .run(tauri::generate_context!())
         .expect("无法启动 Korvexor Gateway");
 }
@@ -83,14 +119,25 @@ fn create_desktop(_app: &tauri::App) -> Result<Desktop, Box<dyn std::error::Erro
 #[cfg(all(feature = "live", target_os = "macos", not(debug_assertions)))]
 fn bundled_executable() -> Option<std::path::PathBuf> {
     use std::ffi::OsStr;
-    let executable = std::env::current_exe().ok()?;
+    let executable = std::env::current_exe().ok()?.canonicalize().ok()?;
     let macos = executable.parent()?;
     let contents = macos.parent()?;
     let bundle = contents.parent()?;
+    let install_dir = bundle.parent()?;
+    let system_apps = std::path::Path::new("/Applications").canonicalize().ok();
+    let user_apps = std::path::PathBuf::from(std::env::var_os("HOME")?)
+        .join("Applications")
+        .canonicalize()
+        .ok();
+    let installed = [system_apps, user_apps]
+        .into_iter()
+        .flatten()
+        .any(|path| path == install_dir);
     (macos.file_name()? == "MacOS"
         && contents.file_name()? == "Contents"
-        && bundle.extension() == Some(OsStr::new("app")))
-    .then_some(executable)
+        && bundle.extension() == Some(OsStr::new("app"))
+        && installed)
+        .then_some(executable)
 }
 
 #[cfg(all(feature = "live", windows, not(debug_assertions)))]

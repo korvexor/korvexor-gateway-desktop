@@ -20,6 +20,11 @@ article { background: #182522; border: 1px solid #2d413a; border-radius: 13px; p
 h2 { margin: 0; font-size: 17px; }
 .client-heading p { margin: 2px 0 0; color: #a0b6af; font-size: 13px; }
 .badge { font-size: 12px; border-radius: 20px; padding: 3px 10px; background: #263b34; color: #afe4d2; white-space: nowrap; }
+.details { margin-top: 9px; font-size: 13px; color: #b7cec6; }
+.details p { margin: 3px 0; }
+.details p:empty { display: none; }
+.details [data-credential] { color: #d1e9e0; }
+.details [data-diagnostic] { color: #ffbcb0; }
 .actions { display: flex; gap: 7px; flex-wrap: wrap; margin-top: 13px; }
 button { background: #233630; color: #e7f1ed; border: 1px solid #3c554c; border-radius: 7px; padding: 6px 10px; font: inherit; font-size: 13px; cursor: pointer; }
 button:hover:enabled { background: #36534a; }

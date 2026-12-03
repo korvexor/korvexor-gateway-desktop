@@ -14,8 +14,10 @@ live = ["desktop", "dep:keyring", "dep:plist", "dep:reqwest", "dep:winreg"]
 fs2 = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 tempfile = "3"
 toml_edit = "0.23"
+url = "2.5"
 open = { version = "5", optional = true }
 tauri = { version = "2", optional = true , features = [] }
 

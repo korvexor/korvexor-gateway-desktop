@@ -94,7 +94,11 @@ pub fn apply_codex(dir: &Path, root: &str, model: &str, helper: &Path) -> Result
         .insert(PROVIDER, Item::Table(provider));
 
     check_unchanged(&config, &source)?;
-    atomic_write(&config, doc.to_string().as_bytes())
+    atomic_write(&config, doc.to_string().as_bytes())?;
+    if !matches_applied(&parse(read(&config)?.as_deref())?, &journal.applied) {
+        return Err("Codex 配置写入后读回不一致".into());
+    }
+    Ok(())
 }
 
 pub fn restore_codex(dir: &Path) -> Result<(), String> {
@@ -126,29 +130,47 @@ pub fn restore_codex(dir: &Path) -> Result<(), String> {
         check_unchanged(&config, &source)?;
         let restored = doc.to_string();
         if !journal.had_file && restored.trim().is_empty() {
-            fs::remove_file(&config).map_err(io_error)?;
+            durable_remove(&config)?;
         } else {
             atomic_write(&config, restored.as_bytes())?;
         }
     }
-    fs::remove_file(journal_path).map_err(io_error)
+    if !matches_original(&parse(read(&config)?.as_deref())?, &journal)? {
+        return Err("Codex 原配置恢复后读回不一致".into());
+    }
+    durable_remove(&journal_path)
 }
 
 pub fn codex_is_configured(dir: &Path) -> Result<bool, String> {
+    codex_configured_model(dir).map(|model| model.is_some())
+}
+
+pub(crate) fn codex_record_exists(dir: &Path) -> Result<bool, String> {
+    Ok(read_journal(&checked_path(dir, JOURNAL)?)?.is_some())
+}
+
+pub(crate) fn codex_configured_model(dir: &Path) -> Result<Option<String>, String> {
     let journal_path = checked_path(dir, JOURNAL)?;
     let Some(journal) = read_journal(&journal_path)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let config = checked_path(dir, CONFIG)?;
     let source = read(&config)?;
     let doc = parse(source.as_deref())?;
     if matches_applied(&doc, &journal.applied) {
-        return Ok(true);
+        return Ok(Some(journal.applied.model));
     }
     if matches_original(&doc, &journal)? {
-        return Ok(false);
+        return Ok(None);
     }
     Err("Codex 配置存在外部改动".into())
+}
+
+pub(crate) fn codex_credential_referenced(dir: &Path) -> Result<bool, String> {
+    let path = checked_path(dir, CONFIG)?;
+    let source = read(&path)?;
+    let doc = parse(source.as_deref())?;
+    Ok(configured_provider(&doc)?.is_some())
 }
 
 pub fn claude_profile(root: &str, helper: &Path) -> String {
@@ -297,7 +319,11 @@ fn restore_item(doc: &mut DocumentMut, name: &str, original: Option<&str>) -> Re
 }
 
 fn lock(dir: &Path) -> Result<File, String> {
-    let path = checked_path(dir, ".korvexor-desktop.lock")?;
+    operation_lock(dir, ".korvexor-desktop.lock")
+}
+
+pub(crate) fn operation_lock(dir: &Path, name: &str) -> Result<File, String> {
+    let path = checked_path(dir, name)?;
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -335,7 +361,7 @@ fn is_link(metadata: &fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
-fn read(path: &Path) -> Result<Option<String>, String> {
+pub(crate) fn read(path: &Path) -> Result<Option<String>, String> {
     match fs::read_to_string(path) {
         Ok(data) => Ok(Some(data)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -364,8 +390,21 @@ pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
     staged
         .persist(path)
         .map_err(|error| io_error(error.error))?;
+    sync_directory(parent)
+}
+
+pub(crate) fn durable_remove(path: &Path) -> Result<(), String> {
+    let parent = path.parent().ok_or("配置路径缺少目录")?;
+    match fs::remove_file(path) {
+        Ok(()) => sync_directory(parent),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error(error)),
+    }
+}
+
+fn sync_directory(_parent: &Path) -> Result<(), String> {
     #[cfg(unix)]
-    File::open(parent)
+    File::open(_parent)
         .and_then(|dir| dir.sync_all())
         .map_err(io_error)?;
     Ok(())

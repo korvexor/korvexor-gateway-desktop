@@ -40,7 +40,7 @@ jobs:
       - name: Test desktop
         run: |
           cargo test --locked --features live --all-targets
-          node --test tests/ui.mjs
+          node --test tests/ui.mjs tests/key-state-ui.mjs
       - name: Build app and DMG
         run: npx --yes --package @tauri-apps/cli@2.13.0 tauri build --features live --target "$TARGET" --bundles app,dmg --ci -- --locked
       - name: Verify mounted app

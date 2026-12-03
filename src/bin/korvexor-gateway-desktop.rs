@@ -11,7 +11,7 @@ type Shared = Arc<Mutex<Desktop>>;
     any(windows, target_os = "macos"),
     not(debug_assertions)
 ))]
-#[path = "gateway-desktop/install_commands.rs"]
+#[path = "../desktop/install_commands.rs"]
 mod install_commands;
 
 #[tauri::command]

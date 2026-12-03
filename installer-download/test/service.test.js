@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { createServer, request } from 'node:http';
 import { createServer as createTlsServer } from 'node:https';
-import { connect } from 'node:net';
+import { connect, createServer as createTcpServer } from 'node:net';
 import { test } from 'node:test';
 import { createDownloadService } from '../src/service.js';
 
@@ -26,7 +26,7 @@ async function start(t, server, protocol = 'http') {
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(async () => {
-    server.closeAllConnections();
+    server.closeAllConnections?.();
     server.close();
     await serviceCleanup(server);
   });
@@ -442,6 +442,51 @@ test('validates TLS through the configured proxy and confines proxy credentials 
   assert.equal((await download(mismatched, wrongHost.downloadToken)).status, 502);
   assert.deepEqual(authorities, ['installer.vendor.test:443', 'installer.vendor.test:443', 'different.vendor.test:443']);
   assert.equal(verifiedRequests, 1);
+});
+
+test('using the same loopback SOCKS5 listener keeps vendor TLS and installer verification', async (t) => {
+  const cert = readFileSync(new URL('./fixtures/localhost-cert.pem', import.meta.url));
+  const key = readFileSync(new URL('./fixtures/localhost-key.pem', import.meta.url));
+  const vendor = await start(t, createTlsServer({ cert, key }, (req, res) => {
+    assert.equal(req.headers.host, 'installer.vendor.test');
+    assert.equal(req.headers.authorization, undefined);
+    res.end(installer);
+  }), 'https');
+  const proxy = createTcpServer(socket => {
+    socket.once('data', greeting => {
+      assert.deepEqual([...greeting], [5, 1, 0]);
+      socket.write(Buffer.from([5]));
+      setImmediate(() => socket.write(Buffer.from([0])));
+      socket.once('data', connectRequest => {
+        assert.deepEqual([...connectRequest.subarray(0, 4)], [5, 1, 0, 3]);
+        const hostLength = connectRequest[4];
+        assert.equal(connectRequest.subarray(5, 5 + hostLength).toString(), 'installer.vendor.test');
+        assert.equal(connectRequest.readUInt16BE(5 + hostLength), 443);
+        const upstream = connect(new URL(vendor).port, '127.0.0.1', () => {
+          socket.write(Buffer.from([5, 0, 0, 1, 127, 0, 0, 1, 0, 0]));
+          socket.pipe(upstream).pipe(socket);
+        });
+        socket.on('close', () => upstream.destroy());
+        upstream.on('close', () => socket.destroy());
+      });
+    });
+  });
+  const listening = await start(t, proxy, 'socks5h');
+  const service = await start(t, await createDownloadService({
+    publicOrigin: 'https://installers.korvexor.test', internalToken: password, proxy: { origin: listening },
+    upstreamCa: cert,
+    catalog: {
+      origins: { codex: ['https://installer.vendor.test'] },
+      assets: [{ ...selection, sourceUrl: 'https://installer.vendor.test/official/installer',
+        version:'1.2.3.4', filename:'Codex-x64.msix', sizeBytes:installer.length, sha256:digest,
+        installerType:'msix', signer:'a'.repeat(64) }],
+    },
+  }));
+  const authorization = await grant(service);
+  assert.deepEqual(Buffer.from(await (await download(service, authorization.downloadToken)).arrayBuffer()), installer);
+  await assert.rejects(createDownloadService({
+    publicOrigin: 'https://downloads.example.test', proxy: { origin: 'socks5h://proxy.example.test:2080' },
+  }), /must use HTTPS outside loopback/);
 });
 
 test('refuses production origins that use HTTP and assets from unapproved origins', async () => {

@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { addAbortSignal, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import * as tls from 'node:tls';
+import { openSocksTunnel } from './socks5.js';
 
 const redirects = new Set([301, 302, 303, 307, 308]);
 const requestHeaders = { 'accept-encoding': 'identity' };
@@ -17,12 +18,15 @@ const requestFailed = () => new Error('installer source unavailable');
 function proxySettings(proxy) {
   if (!proxy) return null;
   const url = new URL(proxy.origin);
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password
-    || url.href !== url.origin + '/' || !url.hostname) throw new Error('invalid proxy origin');
-  if (url.protocol === 'http:' && !['127.0.0.1', '[::1]'].includes(url.hostname)) {
+  if (!['http:', 'https:', 'socks5h:'].includes(url.protocol) || url.username || url.password
+    || url.search || url.hash || !['', '/'].includes(url.pathname) || !url.hostname) throw new Error('invalid proxy origin');
+  if (url.protocol !== 'https:' && !['127.0.0.1', '[::1]'].includes(url.hostname)) {
     throw new Error('proxy transport must use HTTPS outside loopback');
   }
   const { username, password } = proxy;
+  if (url.protocol === 'socks5h:' && (!url.port || username !== undefined || password !== undefined)) {
+    throw new Error('loopback SOCKS5 requires a port and no credentials');
+  }
   if ((username !== undefined || password !== undefined)
     && (typeof username !== 'string' || !username || username.includes(':')
       || typeof password !== 'string' || !password || username.length + password.length > 2048
@@ -57,7 +61,9 @@ async function sourceRequest(target, proxy, agents, signal, upstreamCa) {
   const headers = { ...requestHeaders, host: target.host };
   let socket;
   if (proxy) {
-    const tunnel = await openTunnel(target, proxy, agents, signal);
+    const tunnel = proxy.url.protocol === 'socks5h:'
+      ? await openSocksTunnel(target, proxy.url, signal)
+      : await openTunnel(target, proxy, agents, signal);
     const hostname = target.hostname.replace(/^\[|\]$/g, '');
     socket = tls.connect({
       socket: tunnel, ca: upstreamCa, rejectUnauthorized: true,

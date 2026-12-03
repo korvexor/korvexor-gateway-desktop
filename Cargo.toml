@@ -37,5 +37,5 @@ tauri-build = { version = "2", optional = true , features = [] }
 
 [[bin]]
 name = "korvexor-gateway-desktop"
-path = "src/bin/gateway-desktop.rs"
+path = "src/bin/korvexor-gateway-desktop.rs"
 required-features = ["desktop"]

@@ -4,11 +4,17 @@
 
 ## 下载
 
-[Windows x64 0.1.1 MSI 安装包](https://github.com/korvexor/korvexor-gateway-desktop/releases/download/v0.1.1/korvexor-gateway-desktop-0.1.1-windows-x64.msi) · [SHA-256](https://github.com/korvexor/korvexor-gateway-desktop/releases/download/v0.1.1/korvexor-gateway-desktop-0.1.1-windows-x64.msi.sha256) · [版本说明](https://github.com/korvexor/korvexor-gateway-desktop/releases/tag/v0.1.1)
+[Windows x64 0.1.3 MSI 安装包](https://github.com/korvexor/korvexor-gateway-desktop/releases/download/v0.1.3/korvexor-gateway-desktop-0.1.3-windows-x64.msi) · [SHA-256](https://github.com/korvexor/korvexor-gateway-desktop/releases/download/v0.1.3/korvexor-gateway-desktop-0.1.3-windows-x64.msi.sha256)
+
+[macOS 0.1.3 Apple Silicon DMG](https://github.com/korvexor/korvexor-gateway-desktop/releases/download/v0.1.3/korvexor-gateway-desktop-0.1.3-macos-arm64.dmg) · [SHA-256](https://github.com/korvexor/korvexor-gateway-desktop/releases/download/v0.1.3/korvexor-gateway-desktop-0.1.3-macos-arm64.dmg.sha256)
+
+[macOS 0.1.3 Intel DMG](https://github.com/korvexor/korvexor-gateway-desktop/releases/download/v0.1.3/korvexor-gateway-desktop-0.1.3-macos-x86_64.dmg) · [SHA-256](https://github.com/korvexor/korvexor-gateway-desktop/releases/download/v0.1.3/korvexor-gateway-desktop-0.1.3-macos-x86_64.dmg.sha256)
+
+[0.1.3 版本说明](https://github.com/korvexor/korvexor-gateway-desktop/releases/tag/v0.1.3) · [Windows x64 0.1.1 回退版本](https://github.com/korvexor/korvexor-gateway-desktop/releases/tag/v0.1.1)
 
 [Windows x64 0.1.0 ZIP 解压版](https://github.com/korvexor/korvexor-gateway-desktop/releases/download/v0.1.0/korvexor-gateway-desktop-0.1.0-windows-x64-zip.zip) · [ZIP SHA-256](https://github.com/korvexor/korvexor-gateway-desktop/releases/download/v0.1.0/korvexor-gateway-desktop-0.1.0-windows-x64-zip.zip.sha256)
 
-Windows 安装包为未签名验证版。macOS 基础版已通过 Apple Silicon 和 Intel 的原生构建验证，目前仅用于验证。
+Windows 安装包为未签名预览版。macOS 安装包使用临时签名，Apple 公证尚未完成。
 
 ## macOS 使用方式
 
@@ -20,7 +26,7 @@ Windows 安装包为未签名验证版。macOS 基础版已通过 Apple Silicon 
 
 ## Windows 安装向导提示文件写入失败
 
-如果 0.1.0 安装向导提示写入失败，请退出向导后安装 0.1.1 MSI，再打开新建的「Korvexor Gateway Desktop」快捷方式。MSI 安装到当前用户目录 `%LOCALAPPDATA%\Programs\Korvexor Gateway`，由 Windows Installer 管理安装失败回滚。系统缺少 Microsoft Edge WebView2 Runtime 时，安装包会尝试通过微软的引导程序安装运行时。
+如果 0.1.0 安装向导提示写入失败，请退出向导后安装上方的 MSI，再打开新建的「Korvexor Gateway Desktop」快捷方式。MSI 安装到当前用户目录 `%LOCALAPPDATA%\Programs\Korvexor Gateway`，由 Windows Installer 管理安装失败回滚。系统缺少 Microsoft Edge WebView2 Runtime 时，安装包会尝试通过微软的引导程序安装运行时。
 
 0.1.0 ZIP 若仍需使用，请把压缩包内的 `Korvexor Gateway` 文件夹解压到 `%LOCALAPPDATA%`，然后双击文件夹里的程序。
 
@@ -51,7 +57,7 @@ cargo run --locked --features desktop
 
 ```powershell
 ./scripts/build-windows-msi.ps1
-./scripts/test-windows-msi.ps1 -Msi ./target/windows-msi/korvexor-gateway-desktop-0.1.2-windows-x64.msi
+./scripts/test-windows-msi.ps1 -Msi ./target/windows-msi/korvexor-gateway-desktop-0.1.3-windows-x64.msi
 ```
 
 在 macOS 上构建验证应用包。
@@ -66,7 +72,7 @@ macOS 版本使用系统钥匙串。Codex 走配置和重启。Claude 当前走�
 
 每张客户端卡片显示保存的 Key 掩码、最近验证结果和重启状态。「验证当前 Key」检查 Gateway 鉴权与模型目录，「更新 Key」保留原配置并先验证新 Key。客户端仍运行或重启失败时，可以从卡片重试。
 
-「下载安装包」使用 Gateway 下载授权和 [独立下载服务](installer-download/README.md)。完整性和厂商签名验证通过后，工具打开系统安装流程，再按预期版本检查结果。上线路径需要独立服务的 HTTPS 地址、服务端代理和经审核的厂商目录。对于仅通过商店分发或暂未登记的版本，「官方下载」打开厂商入口。
+「下载安装包」使用 Gateway 下载授权和 [独立下载服务](installer-download/README.md)。完整性和厂商签名验证通过后，工具打开系统安装流程，再按预期版本检查结果。独立下载服务及厂商目录待生产部署和验收。当前可使用「官方下载」打开厂商入口。
 
 - [ChatGPT 桌面版下载](https://chatgpt.com/download/)
 - [Claude Desktop 下载](https://claude.com/download)

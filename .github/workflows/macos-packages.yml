@@ -2,6 +2,15 @@ name: macOS package validation
 
 on:
   workflow_dispatch:
+    inputs:
+      release_id:
+        description: "Authorized draft prerelease ID (leave empty for validation only)"
+        type: string
+        required: false
+
+concurrency:
+  group: macos-packages-${{ github.ref }}-${{ inputs.release_id }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -11,6 +20,8 @@ jobs:
     name: macOS ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -32,6 +43,21 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - name: Check release destination
+        if: inputs.release_id != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ inputs.release_id }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$RELEASE_ID" =~ ^[1-9][0-9]*$ ]]
+          version=$(node -p 'JSON.parse(require("node:fs").readFileSync("tauri.conf.json")).version')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" |
+            jq -e --arg tag "v$version" --arg sha "$GITHUB_SHA" \
+              '.draft and .prerelease and .tag_name == $tag and .target_commitish == $sha' >/dev/null
       - name: Install Rust
         run: |
           rustup update stable --no-self-update
@@ -44,6 +70,7 @@ jobs:
       - name: Build app and DMG
         run: npx --yes --package @tauri-apps/cli@2.13.0 tauri build --features live --target "$TARGET" --bundles app,dmg --ci -- --locked
       - name: Verify mounted app
+        id: verify
         shell: bash
         run: |
           set -euo pipefail
@@ -69,4 +96,36 @@ jobs:
           rc=$?
           set -e
           test "$rc" -eq 2
-          shasum -a 256 "$image"
+          asset="korvexor-gateway-desktop-$version-macos-$ARCH.dmg"
+          cp "$image" "$RUNNER_TEMP/$asset"
+          (cd "$RUNNER_TEMP" && shasum -a 256 "$asset" > "$asset.sha256")
+          cat "$RUNNER_TEMP/$asset.sha256"
+          printf 'asset=%s\nversion=%s\n' "$asset" "$version" >> "$GITHUB_OUTPUT"
+      - name: Attach verified DMG and checksum to the draft
+        if: inputs.release_id != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          ASSET: ${{ steps.verify.outputs.asset }}
+          VERSION: ${{ steps.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          release=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID")
+          jq -e --arg tag "v$VERSION" --arg sha "$GITHUB_SHA" \
+            '.draft and .prerelease and .tag_name == $tag and .target_commitish == $sha' <<< "$release" >/dev/null
+          cd "$RUNNER_TEMP"
+          shasum -a 256 -c "$ASSET.sha256"
+          for name in "$ASSET" "$ASSET.sha256"; do
+            digest="sha256:$(shasum -a 256 "$name" | cut -d ' ' -f 1)"
+            uploaded=$(jq -c --arg name "$name" '.assets[] | select(.name == $name)' <<< "$release")
+            if [[ -z "$uploaded" ]]; then
+              uploaded=$(curl --fail-with-body --silent --show-error \
+                -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' \
+                --data-binary "@$name" \
+                "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=$name")
+            fi
+            jq -e --arg name "$name" --arg digest "$digest" \
+              '.name == $name and .state == "uploaded" and .digest == $digest' <<< "$uploaded" >/dev/null
+            printf 'Verified draft attachment %s (%s)\n' "$name" "$digest"
+          done

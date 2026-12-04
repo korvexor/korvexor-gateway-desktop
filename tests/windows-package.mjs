@@ -9,7 +9,9 @@ test('Windows MSI uses the native Program Files directory and machine registrati
   assert.match(project, /<Directory Id="ProgramFiles64Folder">\s*<Directory Id="INSTALLDIR" Name="Korvexor Gateway"/);
   assert.match(project, /<RegistryValue Root="HKLM" Key="Software\\Korvexor\\GatewayDesktop\\Installer"\s*Name="InstallPath"/);
   assert.match(project, /<File Id="GatewayDesktopExe"/);
-  assert.match(project, /<Shortcut[^>]+Target="\[INSTALLDIR\]korvexor-gateway-desktop\.exe"/);
+  assert.match(project, /<Shortcut Id="GatewayDesktopShortcut"[^>]+Target="\[#GatewayDesktopExe\]"/);
+  assert.match(project, /<Shortcut Id="GatewayStartMenuShortcut"[^>]+Target="\[#GatewayDesktopExe\]"/);
+  assert.doesNotMatch(project, /Id="ARPSYSTEMCOMPONENT"|Id="InstalledAppsEntry"/);
   assert.match(project, /<Feature[\s\S]*<ComponentRef Id="ApplicationFiles"/);
 });
 
@@ -19,7 +21,8 @@ test('Windows MSI offers a directory picker on fresh installs and interactive re
     .catch(() => '');
   assert.match(project, /<UIRef Id="GatewayDesktopUI"/);
   assert.match(project, /Target="\[System64Folder\]msiexec\.exe"[^>]*Arguments="\/x \[ProductCode\] \/qf"/);
-  assert.match(project, /Name="UninstallString"[^>]*\/x \[ProductCode\] \/qf/);
+  assert.match(project, /Id="InstallWebView2"[^>]*Execute="deferred"[^>]*Impersonate="no"/);
+  assert.doesNotMatch(project, /Id="WEBVIEW2_USER"/);
   assert.match(wizard, /Dialog="WelcomeDlg" Control="Next"[^>]*Value="InstallDirDlg"[^>]*>NOT Installed AND NOT EXISTING_INSTALLDIR/);
   assert.match(wizard, /Dialog="InstallDirDlg" Control="ChangeFolder"[^>]*Value="BrowseDlg"/);
   assert.match(wizard, /\[INSTALLDIR\]/);

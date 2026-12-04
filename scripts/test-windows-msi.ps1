@@ -12,6 +12,7 @@ $previousPackage = if ($OlderMsi) { (Resolve-Path -LiteralPath $OlderMsi).Path }
 $legacyPackage = if ($LegacyMsi) { (Resolve-Path -LiteralPath $LegacyMsi).Path }
 $sameVersionPackage = if ($SameVersionMsi) { (Resolve-Path -LiteralPath $SameVersionMsi).Path }
 $activePackage = $package
+$defaultDirectory = Join-Path $env:ProgramFiles 'Korvexor Gateway'
 $repo = Split-Path -Parent $PSScriptRoot
 $markerKey = 'HKLM:\Software\Korvexor\GatewayDesktop\Installer'
 $legacyKey = 'HKCU:\Software\Korvexor\GatewayDesktop\Installer'
@@ -29,12 +30,14 @@ if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 if ((Test-Path -LiteralPath $markerKey) -or (Test-Path -LiteralPath $appsKey) -or
     (Get-ItemProperty -LiteralPath $legacyKey -ErrorAction SilentlyContinue).InstallPath -or
+    (Test-Path -LiteralPath $defaultDirectory) -or
     @($allLinks | Where-Object { Test-Path -LiteralPath $_ }).Count) {
     throw 'This verification needs a Windows account without the MSI edition installed.'
 }
 
 $testRoot = Join-Path $repo "target/msi-verification/$([Guid]::NewGuid())"
-$installed = Join-Path $env:ProgramFiles "Korvexor Gateway MSI test $([Guid]::NewGuid())"
+$customRoot = Join-Path $env:ProgramFiles "Korvexor Gateway MSI test $([Guid]::NewGuid())"
+$installed = if ($previousPackage) { $customRoot } else { Join-Path (Join-Path $customRoot 'Nested') 'Korvexor Gateway' }
 $blocker = Join-Path $testRoot 'blocked'
 $msiexec = Join-Path $env:SystemRoot 'System32/msiexec.exe'
 New-Item -ItemType Directory -Force -Path $testRoot | Out-Null
@@ -50,6 +53,31 @@ function Invoke-TestInstaller {
     }
     $process = Start-Process -FilePath $msiexec -ArgumentList $arguments -WindowStyle Hidden -PassThru -Wait
     $process.ExitCode
+}
+
+function Test-InstalledLinksAndRegistration([string] $directory) {
+    $exe = (Resolve-Path -LiteralPath (Join-Path $directory 'korvexor-gateway-desktop.exe')).Path
+    $shell = New-Object -ComObject WScript.Shell
+    foreach ($path in $links) {
+        if (!(Test-Path -LiteralPath $path -PathType Leaf) -or
+            $shell.CreateShortcut($path).TargetPath -ne $exe -or
+            $shell.CreateShortcut($path).WorkingDirectory.TrimEnd('\') -ne $directory) {
+            throw "Missing or invalid installed shortcut: $path"
+        }
+    }
+    $marker = Get-ItemProperty -LiteralPath $markerKey
+    $entry = Get-ItemProperty -LiteralPath "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$($marker.ProductCode)"
+    if ($marker.InstallPath.TrimEnd('\') -ne $directory -or $entry.WindowsInstaller -ne 1 -or
+        $entry.SystemComponent -eq 1 -or $entry.DisplayName -ne 'Korvexor Gateway Desktop' -or
+        $entry.InstallLocation.TrimEnd('\') -ne $directory -or (Test-Path -LiteralPath $appsKey)) {
+        throw 'The installed product must have one visible native MSI registration.'
+    }
+    $uninstall = $shell.CreateShortcut($uninstallLink)
+    if (!(Test-Path -LiteralPath $uninstallLink -PathType Leaf) -or $uninstall.TargetPath -ne $msiexec -or
+        $uninstall.Arguments -ne "/x $($marker.ProductCode) /qf") {
+        throw 'The Start menu does not provide the full removal wizard.'
+    }
+    return $exe
 }
 
 function Test-CleanupFixtures {
@@ -130,6 +158,13 @@ static class GatewayDataFixtures
 Push-Location -LiteralPath $repo
 try {
     Test-CleanupFixtures
+    $result = Invoke-TestInstaller '/i' (Join-Path $testRoot 'default-install.log')
+    if ($result -ne 0) { throw "Default MSI installation failed with $result. Logs are in $testRoot." }
+    $null = Test-InstalledLinksAndRegistration $defaultDirectory
+    $result = Invoke-TestInstaller '/x' (Join-Path $testRoot 'default-uninstall.log')
+    if ($result -ne 0 -or (Test-Path -LiteralPath $defaultDirectory)) {
+        throw "Default MSI uninstall failed with $result. Logs are in $testRoot."
+    }
     if ($legacyPackage) {
         $legacyDirectory = Join-Path $testRoot 'legacy-install'
         $result = Invoke-TestInstaller '/i' (Join-Path $testRoot 'legacy-install.log') $legacyDirectory $legacyPackage
@@ -164,7 +199,7 @@ try {
     $result = Invoke-TestInstaller '/i' $unsafeLog $writableProfile
     if ($result -ne 1603 -or (Test-Path -LiteralPath $writableProfile) -or
         (Test-Path -LiteralPath $markerKey) -or
-        !(Select-String -LiteralPath $unsafeLog -SimpleMatch 'Choose a dedicated folder on a local fixed drive' -Quiet)) {
+            !(Select-String -LiteralPath $unsafeLog -SimpleMatch 'Choose a dedicated folder on a local fixed drive' -Quiet)) {
         throw 'The MSI did not reject a path writable by ordinary users.'
     }
     $junction = Join-Path $env:ProgramFiles "Korvexor MSI junction $([Guid]::NewGuid())"
@@ -208,30 +243,7 @@ try {
             throw 'The upgrade changed the credential helper installation path.'
         }
     }
-    $exe = (Resolve-Path -LiteralPath (Join-Path $installed 'korvexor-gateway-desktop.exe')).Path
-    $shell = New-Object -ComObject WScript.Shell
-    foreach ($path in $links) {
-        if (!(Test-Path -LiteralPath $path -PathType Leaf)) {
-            throw "Missing shortcut: $path"
-        }
-        if ($shell.CreateShortcut($path).TargetPath -ne $exe) {
-            throw "Shortcut does not point at the installed application: $path"
-        }
-    }
-    $uninstall = $shell.CreateShortcut($uninstallLink)
-    if (!(Test-Path -LiteralPath $uninstallLink -PathType Leaf) -or
-        $uninstall.TargetPath -ne $msiexec -or
-        $uninstall.Arguments -notmatch '^/x \{[A-Fa-f0-9-]+\} /qf$') {
-        throw 'The Start menu does not provide the full removal wizard.'
-    }
-    $marker = Get-ItemProperty -LiteralPath $markerKey
-    $nativeMsi = Get-ItemProperty -LiteralPath "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$($marker.ProductCode)"
-    $appsEntry = Get-ItemProperty -LiteralPath $appsKey
-    if ($marker.InstallPath.TrimEnd('\') -ne $installed -or $nativeMsi.WindowsInstaller -ne 1 -or
-        $nativeMsi.InstallLocation.TrimEnd('\') -ne $installed -or
-        $appsEntry.UninstallString -ne ('"' + $msiexec + '" /x ' + $marker.ProductCode + ' /qf')) {
-        throw 'The machine MSI registration or Windows Settings uninstall command is incorrect.'
-    }
+    $exe = Test-InstalledLinksAndRegistration $installed
     # Run a copy outside the registered installation so Desktop never opens this Windows user's live configuration.
     $sandbox = Join-Path $testRoot 'sandbox/target/release'
     New-Item -ItemType Directory -Path $sandbox -Force | Out-Null
@@ -248,6 +260,14 @@ try {
         }
         if (Select-String -LiteralPath $uninstallLog -Pattern 'Action start .*: RemoveGatewayData\.' -Quiet) {
             throw 'Quiet removal unexpectedly ran the optional data cleanup action.'
+        }
+    }
+    # MSI removes the application directory. Remove only this run's empty test parents.
+    foreach ($directory in (Join-Path $customRoot 'Nested'), $customRoot) {
+        if ((Test-Path -LiteralPath $directory -PathType Container) -and
+            !(Get-Item -LiteralPath $directory -Force).Attributes.HasFlag([IO.FileAttributes]::ReparsePoint) -and
+            !(Get-ChildItem -LiteralPath $directory -Force | Select-Object -First 1)) {
+            [IO.Directory]::Delete($directory)
         }
     }
 }

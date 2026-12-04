@@ -17,6 +17,7 @@ let busy = false;
 let checkingUpdate = false;
 let clients = [];
 let updateVersion;
+let confirmedAction;
 
 function setText(card, selector, text) {
   const element = card.querySelector(selector);
@@ -104,6 +105,7 @@ function render() {
     credential.textContent = info.key_mask ?? '';
     credential.title = info.key_mask ? '已保存的 Key' : '';
     setText(card, '[data-version]', info.version ?? '');
+    setText(card, '[data-model]', info.configured && info.model === 'korvexor/auto' ? 'Auto' : '');
     const note = cardNote(info);
     setText(card, '[data-note]', note?.label ?? '');
     setButtonLabel(card, 'apply', info.key_mask ? '修改配置' : '配置网关');
@@ -154,6 +156,8 @@ function editKey(card, info, action) {
   setText(keyDialog, '#key-editor-title', isDownload ? `下载 ${card.dataset.name}` :
     `${card.dataset.name} · ${info.key_mask ? '修改配置' : '配置网关'}`);
   setText(keyDialog, '#key-submit', isDownload ? '开始下载' : info.automatic ? '保存并重启' : '生成配置');
+  setText(keyDialog, '#key-hint', !isDownload && info.automatic && sandbox.hidden
+    ? '保存后会重启客户端，请先保存工作。' : '');
   keyDialog.showModal();
   render();
   keyField.focus();
@@ -161,19 +165,31 @@ function editKey(card, info, action) {
 
 function showStatus(info, note = cardNote(info)) {
   if (!note?.detail) return;
-  statusDialog.dataset.client = info.client;
+  confirmedAction = undefined;
+  statusDialog.dataset.client = info?.client ?? '';
   setText(statusDialog, '#client-status-title', note.label);
   setText(statusDialog, '#client-status-detail', note.detail);
-  const importer = !note.officialDownload && info.configuration_state === 'import_pending' && Boolean(info.profile_path);
+  const importer = !note.officialDownload && info?.configuration_state === 'import_pending' && Boolean(info.profile_path);
   document.querySelector('#client-profile').hidden = !importer;
   document.querySelector('#profile-path').value = importer ? info.profile_path : '';
   const copy = statusDialog.querySelector('[data-action="copy_profile"]');
   copy.hidden = !importer;
   copy.textContent = '复制路径';
   statusDialog.querySelector('[data-action="confirm_import"]').hidden = !importer;
-  statusDialog.querySelector('[data-action="confirm_restore"]').hidden = note.officialDownload || info.configuration_state !== 'restore_confirmation';
+  statusDialog.querySelector('[data-action="confirm_restore"]').hidden = note.officialDownload || info?.configuration_state !== 'restore_confirmation';
   statusDialog.querySelector('[data-action="download"]').hidden = !note.officialDownload;
+  statusDialog.querySelector('[data-action="confirm_action"]').hidden = true;
+  statusDialog.querySelector('[data-action="close_status"]').textContent = '关闭';
   if (!statusDialog.open) statusDialog.showModal();
+}
+
+function confirmOperation(label, detail, run) {
+  showStatus(null, { label, detail });
+  confirmedAction = run;
+  const button = statusDialog.querySelector('[data-action="confirm_action"]');
+  button.textContent = label;
+  button.hidden = false;
+  statusDialog.querySelector('[data-action="close_status"]').textContent = '取消';
 }
 
 async function refresh() {
@@ -245,10 +261,6 @@ async function checkForUpdates(manual = false) {
 
 async function installAvailableUpdate() {
   if (!updateVersion || checkingUpdate) return;
-  const nextStep = navigator.userAgent.includes('Windows')
-    ? '工具将退出，安装完成后请从快捷方式重新打开。'
-    : '安装完成后工具会自动重新打开。';
-  if (!window.confirm(`安装 v${updateVersion}？${nextStep}`)) return;
   busy = true;
   delete updateStatus.dataset.error;
   render();
@@ -284,12 +296,6 @@ async function runWindowAction(action) {
 async function performClientAction(card, action, key = null, fromEditor = false) {
   const client = card.dataset.client;
   const info = clients.find(entry => entry.client === client);
-  const reboot = action === 'restart' || (info?.automatic && ['apply', 'restore'].includes(action));
-  if (reboot && sandbox.hidden && !window.confirm('请先保存工作。继续重新打开客户端？')) return;
-  if (action === 'confirm_import' && !window.confirm('确认你已在 Claude Desktop 导入配置并重新打开应用？')) return;
-  if (action === 'test_inference' && sandbox.hidden && !window.confirm('发送一条测试消息？这可能产生少量用量。')) return;
-  if (action === 'confirm_restore' && !window.confirm('确认你已在 Claude Desktop 切回原有配置或官方登录方式，并重新打开了应用？')) return;
-  if (action === 'cancel_installer' && !window.confirm('确认你已关闭系统安装界面？')) return;
   busy = true;
   notes.delete(client);
   if (fromEditor) keyError.textContent = '';
@@ -317,7 +323,6 @@ async function performClientAction(card, action, key = null, fromEditor = false)
       notes.set(client, note);
       if (needsRestart) {
         info.restart_state = 'pending';
-        details = note;
       }
       if (result.state === 'restarted' || result.state === 'restored') info.restart_state = 'completed';
     }
@@ -362,9 +367,21 @@ async function handle(event) {
   }
   if (busy) return;
   if (action === 'check_update') return checkForUpdates(true);
-  if (action === 'install_update') return installAvailableUpdate();
+  if (action === 'install_update' && updateVersion && !checkingUpdate) {
+    const nextStep = navigator.userAgent.includes('Windows')
+      ? '工具将退出，安装完成后请从快捷方式重新打开。'
+      : '安装完成后工具会自动重新打开。';
+    return confirmOperation(`安装 v${updateVersion}`, nextStep, installAvailableUpdate);
+  }
   if (action === 'cancel_key_edit') return keyDialog.close();
   if (action === 'close_status') return statusDialog.close();
+  if (action === 'confirm_action') {
+    const run = confirmedAction;
+    confirmedAction = undefined;
+    if (!statusDialog.open || !run) return;
+    statusDialog.close();
+    return run();
+  }
   if (action === 'copy_profile') {
     const path = document.querySelector('#profile-path');
     try {
@@ -392,6 +409,13 @@ async function handle(event) {
   }
   if (action === 'show_status') return showStatus(info);
   if (action === 'apply') return editKey(card, info, action);
+  if (sandbox.hidden && (action === 'restart' || (action === 'restore' && info.automatic))) {
+    return confirmOperation(action === 'restart' ? '重启应用' : '恢复并重启',
+      `请先保存 ${card.dataset.name} 中的工作。`, () => performClientAction(card, action));
+  }
+  if (action === 'cancel_installer') {
+    return confirmOperation('结束任务', '请先关闭系统安装界面。', () => performClientAction(card, action));
+  }
   if (action === 'prepare_installer') {
     const phase = installs.get(info.client)?.phase;
     if (phase === 'ready') return performClientAction(card, 'launch_installer');
@@ -426,6 +450,7 @@ keyDialog.addEventListener('close', () => {
   keyError.textContent = '';
 });
 keyDialog.addEventListener('cancel', event => { if (busy) event.preventDefault(); });
+statusDialog?.addEventListener('close', () => { confirmedAction = undefined; });
 document.addEventListener('click', handle);
 document.addEventListener('submit', submitKey);
 if (invoke) {

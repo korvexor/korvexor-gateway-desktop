@@ -1,5 +1,5 @@
 use crate::configuration::{
-    apply_codex, atomic_write, checked_path, claude_profile, claude_profile_settings,
+    apply_codex_with_catalog, atomic_write, checked_path, claude_profile, claude_profile_settings,
     codex_configured_model, codex_credential_referenced, durable_remove, operation_lock, read,
     restore_codex,
 };
@@ -332,6 +332,7 @@ impl Desktop {
         if check.model.is_none() {
             return Err(check.message);
         }
+        let codex_catalog = matches!(client, Client::Codex) && self.supports_codex_catalog(key);
 
         if configured && existing.as_deref() != Some(AUTO_MODEL) {
             // If the key transaction is interrupted, the client may still need to reload the new model.
@@ -351,7 +352,7 @@ impl Desktop {
         let already_imported = committed.manual_import_confirmed;
         let revert_configuration = !configured && !tracked;
         self.change_key(client, record, committed, key, revert_configuration, || {
-            self.apply_configuration(client, AUTO_MODEL)
+            self.apply_configuration(client, AUTO_MODEL, codex_catalog)
         })?;
         if self.automatic(client) {
             self.restart_locked(client, "客户端配置已应用")
@@ -930,13 +931,19 @@ impl Desktop {
         Ok(false)
     }
 
-    fn apply_configuration(&self, client: Client, model: &str) -> Result<(), String> {
+    fn apply_configuration(
+        &self,
+        client: Client,
+        model: &str,
+        codex_catalog: bool,
+    ) -> Result<(), String> {
         match client {
-            Client::Codex => apply_codex(
+            Client::Codex => apply_codex_with_catalog(
                 &self.codex_directory(true)?,
                 GATEWAY_ROOT,
                 model,
                 &self.helper,
+                codex_catalog,
             )?,
             Client::Claude => {
                 #[cfg(all(feature = "live", windows, not(debug_assertions)))]
@@ -1061,6 +1068,18 @@ impl Desktop {
         }
     }
 
+    fn supports_codex_catalog(&self, _key: &str) -> bool {
+        match &self.location {
+            Location::Sandbox { .. } => true,
+            #[cfg(all(
+                feature = "live",
+                any(windows, target_os = "macos"),
+                not(debug_assertions)
+            ))]
+            Location::Live { .. } => crate::gateway::supports_codex_auto_catalog(_key),
+        }
+    }
+
     fn reopen(&self, _client: Client) -> Result<(), String> {
         #[cfg(test)]
         if self.faults.borrow().quit_timeout {
@@ -1154,6 +1173,7 @@ struct TestFaults {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::configuration::apply_codex;
 
     #[test]
     fn failed_configuration_readback_restores_original_config_and_leaves_no_key() {

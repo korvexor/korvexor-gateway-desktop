@@ -36,12 +36,12 @@
     <section class="clients" aria-label="官方客户端">
       <article data-client="codex" data-name="Codex">
         <div class="client-heading">
-          <h2>Codex <span class="client-version" data-version></span> <span class="credential" data-credential></span></h2>
+          <h2>Codex <span class="client-version" data-version></span> <span class="model-label" data-model title="Korvexor 自动路由"></span> <span class="credential" data-credential></span></h2>
           <span class="badge" data-status>正在检测</span>
         </div>
         <div class="client-actions" role="group" aria-label="Codex 操作">
           <button class="primary" data-action="apply" disabled><svg aria-hidden="true"><use href="#icon-settings"/></svg><span>配置网关</span></button>
-          <button data-action="test_inference" disabled><svg aria-hidden="true"><use href="#icon-test"/></svg><span>连接测试</span></button>
+          <button data-action="test_inference" title="发送一条测试消息，可能产生少量用量" disabled><svg aria-hidden="true"><use href="#icon-test"/></svg><span>连接测试</span></button>
           <button data-action="restart" disabled><svg aria-hidden="true"><use href="#icon-restart"/></svg><span>重启应用</span></button>
           <button data-action="restore" disabled><svg aria-hidden="true"><use href="#icon-restore"/></svg><span>恢复配置</span></button>
         </div>
@@ -60,7 +60,7 @@
         </div>
         <div class="client-actions" role="group" aria-label="Claude Desktop 操作">
           <button class="primary" data-action="apply" disabled><svg aria-hidden="true"><use href="#icon-settings"/></svg><span>配置网关</span></button>
-          <button data-action="test_inference" disabled><svg aria-hidden="true"><use href="#icon-test"/></svg><span>连接测试</span></button>
+          <button data-action="test_inference" title="发送一条测试消息，可能产生少量用量" disabled><svg aria-hidden="true"><use href="#icon-test"/></svg><span>连接测试</span></button>
           <button data-action="restart" disabled><svg aria-hidden="true"><use href="#icon-restart"/></svg><span>重启应用</span></button>
           <button data-action="restore" disabled><svg aria-hidden="true"><use href="#icon-restore"/></svg><span>恢复配置</span></button>
         </div>
@@ -84,16 +84,17 @@
       <h2 id="key-editor-title"></h2>
       <label for="client-key">Gateway API Key</label>
       <input id="client-key" type="password" autocomplete="off" spellcheck="false">
+      <p id="key-hint" class="message"></p>
       <p id="key-error" class="message" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="quiet" data-action="download" hidden>官方下载</button>
         <button type="button" class="quiet" data-action="cancel_key_edit">取消</button>
-        <button type="submit" class="primary" id="key-submit">确认</button>
+        <button type="submit" class="primary" id="key-submit" aria-describedby="key-hint">确认</button>
       </div>
     </form>
   </dialog>
 
-  <dialog id="client-status" aria-labelledby="client-status-title">
+  <dialog id="client-status" aria-labelledby="client-status-title" aria-describedby="client-status-detail">
     <h2 id="client-status-title"></h2>
     <p id="client-status-detail" class="message"></p>
     <div id="client-profile" hidden>
@@ -104,6 +105,7 @@
       <button class="quiet" data-action="copy_profile" hidden>复制路径</button>
       <button class="primary" data-action="confirm_import" hidden>确认导入</button>
       <button class="primary" data-action="confirm_restore" hidden>确认恢复</button>
+      <button class="primary" data-action="confirm_action" hidden>确认</button>
       <button class="primary" data-action="download" hidden>官方下载</button>
       <button class="quiet" data-action="close_status">关闭</button>
     </div>

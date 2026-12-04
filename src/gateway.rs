@@ -2,6 +2,99 @@ use serde::{Deserialize, Serialize};
 
 pub const GATEWAY_ROOT: &str = "https://api.korvexor.cn";
 pub const AUTO_MODEL: &str = "korvexor/auto";
+pub(crate) const CODEX_CATALOG_PATH: &str = "/v1/codex-models";
+
+#[cfg(any(
+    test,
+    all(
+        feature = "live",
+        any(windows, target_os = "macos"),
+        not(debug_assertions)
+    )
+))]
+fn has_codex_auto_catalog(status: u16, body: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Model {
+        slug: String,
+        display_name: String,
+        supported_in_api: bool,
+        visibility: String,
+    }
+
+    #[derive(Deserialize)]
+    struct Catalog {
+        models: Vec<Model>,
+    }
+
+    status == 200
+        && serde_json::from_slice::<Catalog>(body).is_ok_and(|catalog| {
+            catalog.models.iter().any(|model| {
+                model.slug == AUTO_MODEL
+                    && model.display_name == "Auto"
+                    && model.supported_in_api
+                    && model.visibility == "list"
+            })
+        })
+}
+
+#[cfg(all(
+    feature = "live",
+    any(windows, target_os = "macos"),
+    not(debug_assertions)
+))]
+pub(crate) fn supports_codex_auto_catalog(key: &str) -> bool {
+    use std::io::Read;
+    use std::time::Duration;
+
+    const LIMIT: u64 = 262_144;
+    let Ok(http) = gateway_http(Duration::from_secs(5)) else {
+        return false;
+    };
+    let Ok(response) = http
+        .get(format!("{GATEWAY_ROOT}{CODEX_CATALOG_PATH}"))
+        .bearer_auth(key)
+        .send()
+    else {
+        return false;
+    };
+    let status = response.status().as_u16();
+    let mut body = Vec::new();
+    status == 200
+        && response.take(LIMIT + 1).read_to_end(&mut body).is_ok()
+        && body.len() as u64 <= LIMIT
+        && has_codex_auto_catalog(status, &body)
+}
+
+#[cfg(all(
+    feature = "live",
+    any(windows, target_os = "macos"),
+    not(debug_assertions)
+))]
+fn gateway_http(timeout: std::time::Duration) -> Result<reqwest::blocking::Client, reqwest::Error> {
+    reqwest::blocking::Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+
+    #[test]
+    fn native_catalog_requires_a_visible_auto_entry_for_api_use() {
+        let native = br#"{"models":[{"slug":"korvexor/auto","display_name":"Auto","supported_in_api":true,"visibility":"list"}]}"#;
+        assert!(has_codex_auto_catalog(200, native));
+        assert!(!has_codex_auto_catalog(404, native));
+        assert!(!has_codex_auto_catalog(
+            200,
+            br#"{"data":[{"id":"korvexor/auto"}]}"#
+        ));
+        assert!(!has_codex_auto_catalog(200, br#"{"models":[{"slug":"korvexor/auto","display_name":"Auto","supported_in_api":true,"visibility":"hide"}]}"#));
+    }
+}
 
 pub fn evaluate_inference(protocol: Protocol, status: u16, body: &[u8]) -> Result<(), String> {
     if status != 200 {
@@ -45,18 +138,11 @@ pub fn evaluate_inference(protocol: Protocol, status: u16, body: &[u8]) -> Resul
     not(debug_assertions)
 ))]
 pub(crate) fn test_inference(protocol: Protocol, key: &str, model: &str) -> Result<(), String> {
-    use reqwest::blocking::Client;
     use std::io::Read;
     use std::time::Duration;
 
     validate_key(key)?;
-    let http = Client::builder()
-        .https_only(true)
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|_| "无法初始化 Gateway 连接")?;
+    let http = gateway_http(Duration::from_secs(30)).map_err(|_| "无法初始化 Gateway 连接")?;
     let (path, body) = match protocol {
         Protocol::Responses => (
             "/v1/responses",
@@ -197,20 +283,13 @@ pub fn evaluate_model_catalog(
     not(debug_assertions)
 ))]
 pub(crate) fn probe(protocol: Protocol, key: &str, required: Option<&str>) -> KeyCheck {
-    use reqwest::blocking::Client;
     use std::io::Read;
     use std::time::Duration;
 
     if let Err(message) = validate_key(key) {
         return KeyCheck::new("unchecked", "rejected", None, &message);
     }
-    let Ok(http) = Client::builder()
-        .https_only(true)
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(12))
-        .build()
-    else {
+    let Ok(http) = gateway_http(Duration::from_secs(12)) else {
         return KeyCheck::new("unknown", "error", None, "无法初始化 Gateway 连接");
     };
     let mut request = http

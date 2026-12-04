@@ -43,7 +43,7 @@
 
       <Dialog Id="GatewayUnsafePathDlg" Width="300" Height="110" Title="[ProductName] Setup">
         <Control Id="Message" Type="Text" X="15" Y="13" Width="270" Height="53"
-                 Text="Choose an empty folder under Program Files or another local folder protected by Administrators. Setup cannot use a linked directory or one that ordinary users can write to." />
+                 Text="Choose a new or empty folder under Program Files or another local folder protected by Administrators. Setup creates missing folders in protected locations." />
         <Control Id="OK" Type="PushButton" X="122" Y="78" Width="56" Height="17" Default="yes" Cancel="yes" Text="OK">
           <Publish Event="EndDialog" Value="Return">1</Publish>
         </Control>

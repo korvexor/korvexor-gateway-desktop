@@ -16,8 +16,6 @@
     <Icon Id="GatewayIcon" SourceFile="$(var.IconFile)" />
     <Property Id="ARPPRODUCTICON" Value="GatewayIcon" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/korvexor/korvexor-gateway-desktop" />
-    <!-- The visible Installed Apps entry invokes the full wizard via UninstallString. -->
-    <Property Id="ARPSYSTEMCOMPONENT" Value="1" />
     <Property Id="EXISTING_INSTALLDIR" Secure="yes">
       <RegistrySearch Id="PreviousInstallPath" Root="HKLM"
                       Key="Software\Korvexor\GatewayDesktop\Installer"
@@ -47,11 +45,6 @@
                       Key="SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
                       Name="pv" Type="raw" Win64="no" />
     </Property>
-    <Property Id="WEBVIEW2_USER">
-      <RegistrySearch Id="WebView2User" Root="HKCU"
-                      Key="SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
-                      Name="pv" Type="raw" Win64="no" />
-    </Property>
     <Binary Id="WebView2Bootstrapper" SourceFile="$(var.WebView2Bootstrapper)" />
     <Binary Id="GatewayDataActions" SourceFile="$(var.GatewayDataActions)" />
     <CustomAction Id="CheckGatewayInstallDirectory" BinaryKey="GatewayDataActions" DllEntry="CheckGatewayInstallDirectory"
@@ -66,12 +59,11 @@
       Installed AND REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE AND UILevel = 5 AND GATEWAY_REMOVE_DATA = "1"
     </SetProperty>
     <CustomAction Id="InstallWebView2" BinaryKey="WebView2Bootstrapper"
-                  ExeCommand="/silent /install" Execute="immediate" Return="check" />
+                  ExeCommand="/silent /install" Execute="deferred" Impersonate="no" Return="check" />
     <InstallExecuteSequence>
       <Custom Action="ValidateGatewayInstallDirectory" After="CostFinalize">NOT Installed</Custom>
-      <Custom Action="InstallWebView2" Before="InstallInitialize">
+      <Custom Action="InstallWebView2" Before="InstallFiles">
         NOT Installed AND NOT (WEBVIEW2_MACHINE AND WEBVIEW2_MACHINE &lt;&gt; "0.0.0.0")
-        AND NOT (WEBVIEW2_USER AND WEBVIEW2_USER &lt;&gt; "0.0.0.0")
       </Custom>
       <Custom Action="RemoveGatewayData" Before="InstallFinalize">
         Installed AND REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE AND UILevel = 5 AND GATEWAY_REMOVE_DATA = "1"
@@ -96,9 +88,9 @@
         <RegistryValue Root="HKMU" Key="Software\Korvexor\GatewayDesktop\Shortcuts"
                        Name="Installed" Value="1" Type="integer" KeyPath="yes" />
         <Shortcut Id="GatewayDesktopShortcut" Name="Korvexor Gateway Desktop"
-                  Directory="DesktopFolder" Target="[INSTALLDIR]korvexor-gateway-desktop.exe" WorkingDirectory="INSTALLDIR" />
+                  Directory="DesktopFolder" Target="[#GatewayDesktopExe]" WorkingDirectory="INSTALLDIR" Icon="GatewayIcon" />
         <Shortcut Id="GatewayStartMenuShortcut" Name="Korvexor Gateway Desktop"
-                  Directory="ProgramMenuFolder" Target="[INSTALLDIR]korvexor-gateway-desktop.exe" WorkingDirectory="INSTALLDIR" />
+                  Directory="ProgramMenuFolder" Target="[#GatewayDesktopExe]" WorkingDirectory="INSTALLDIR" Icon="GatewayIcon" />
         <Shortcut Id="GatewayUninstallShortcut" Name="Uninstall Korvexor Gateway Desktop"
                   Directory="ProgramMenuFolder" Target="[System64Folder]msiexec.exe"
                   Arguments="/x [ProductCode] /qf" Icon="GatewayIcon" />
@@ -109,25 +101,11 @@
         <RegistryValue Root="HKLM" Key="Software\Korvexor\GatewayDesktop\Installer"
                        Name="ProductCode" Value="[ProductCode]" Type="string" />
       </Component>
-      <Component Id="InstalledAppsEntry" Guid="AB6C6053-DE9E-451B-9EAF-6890C62B77EF" Win64="yes">
-        <RegistryKey Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\KorvexorGatewayDesktop">
-          <RegistryValue Name="DisplayName" Value="[ProductName]" Type="string" KeyPath="yes" />
-          <RegistryValue Name="DisplayVersion" Value="[ProductVersion]" Type="string" />
-          <RegistryValue Name="Publisher" Value="[Manufacturer]" Type="string" />
-          <RegistryValue Name="InstallLocation" Value="[INSTALLDIR]" Type="string" />
-          <RegistryValue Name="DisplayIcon" Value="&quot;[INSTALLDIR]korvexor-gateway-desktop.exe&quot;,0" Type="string" />
-          <RegistryValue Name="UninstallString" Value="&quot;[System64Folder]msiexec.exe&quot; /x [ProductCode] /qf" Type="string" />
-          <RegistryValue Name="QuietUninstallString" Value="&quot;[System64Folder]msiexec.exe&quot; /x [ProductCode] /qn /norestart" Type="string" />
-          <RegistryValue Name="NoModify" Value="1" Type="integer" />
-          <RegistryValue Name="NoRepair" Value="1" Type="integer" />
-        </RegistryKey>
-      </Component>
     </DirectoryRef>
     <Feature Id="GatewayDesktop" Title="Korvexor Gateway Desktop" Level="1">
       <ComponentRef Id="ApplicationFiles" />
       <ComponentRef Id="ApplicationShortcuts" />
       <ComponentRef Id="MachineInstallation" />
-      <ComponentRef Id="InstalledAppsEntry" />
     </Feature>
   </Product>
 </Wix>

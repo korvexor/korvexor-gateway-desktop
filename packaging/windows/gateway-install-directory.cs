@@ -10,7 +10,7 @@ using FileAttributes = System.IO.FileAttributes;
 public static class GatewayInstallDirectory
 {
     private const string UnsafePathMessage =
-        "Choose a dedicated folder on a local fixed drive. Use an empty folder under Program Files or another existing folder protected by Administrators. Paths through links and folders writable by ordinary users are unavailable.";
+        "Choose a dedicated folder on a local fixed drive under Program Files or another folder protected by Administrators. Setup creates missing folders. Folders writable by ordinary users and directory links are unavailable.";
 
     private const FileSystemRights ModifyExistingDirectory =
         FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles |
@@ -56,20 +56,36 @@ public static class GatewayInstallDirectory
     internal static bool IsSafe(string path, bool upgrade)
     {
         var directory = new DirectoryInfo(Path.GetFullPath(path));
-        DirectoryInfo parent = directory.Parent;
-        if (parent == null || !IsFixedVolume(directory.Root.FullName)) return false;
+        if (directory.Parent == null || !IsFixedVolume(directory.Root.FullName)) return false;
 
-        bool directoryExists = directory.Exists;
-        if (!directoryExists && File.Exists(directory.FullName)) return false;
-        if (!parent.Exists || !Protected(parent, ModifyContents, !directoryExists)) return false;
+        // Windows Installer creates any missing directories. Verify the nearest existing
+        // ancestor and its inheritable permissions before allowing it to do so.
+        DirectoryInfo existing = directory;
+        FileAttributes? attributes;
+        while (!(attributes = ExistingAttributes(existing.FullName)).HasValue)
+        {
+            existing = existing.Parent;
+            if (existing == null) return false;
+        }
+        if ((attributes.Value & FileAttributes.Directory) == 0) return false;
+        bool creating = existing != directory;
+        DirectoryInfo parent = creating ? existing : directory.Parent;
+        if (!Protected(parent, ModifyContents, creating)) return false;
         for (DirectoryInfo part = parent.Parent; part != null; part = part.Parent)
         {
             if (!part.Exists || !Protected(part, ModifyExistingDirectory, false)) return false;
         }
-        if (!directoryExists) return true;
+        if (creating) return true;
         if (!Protected(directory, ModifyContents, false)) return false;
         if (upgrade) return true;
         using (var entries = directory.EnumerateFileSystemInfos().GetEnumerator()) return !entries.MoveNext();
+    }
+
+    private static FileAttributes? ExistingAttributes(string path)
+    {
+        try { return File.GetAttributes(path); }
+        catch (FileNotFoundException) { return null; }
+        catch (DirectoryNotFoundException) { return null; }
     }
 
     private static bool IsFixedVolume(string root)

@@ -47,16 +47,25 @@ function cardNote(info) {
   const note = notes.get(info.client);
   if (note) return note;
   const install = installs.get(info.client);
-  if (install) {
-    const labels = { authorizing: '准备下载', downloading: '正在下载', verifying: '检查文件',
-      ready: '安装包就绪', waiting: '等待安装', installed: '安装完成', failed: '下载或安装失败' };
-    const percent = install.phase === 'downloading' && install.total
-      ? ` ${Math.min(100, Math.floor(install.received * 100 / install.total))}%` : '';
-    return { label: (labels[install.phase] ?? '安装信息') + percent,
-      detail: install.message, error: install.phase === 'failed' };
-  }
+  if (install) return installerNote(install);
   if (info.error) return { label: '需要检查', detail: info.error, error: true };
   return null;
+}
+
+function installerNote(install) {
+  const labels = { authorizing: '准备下载', downloading: '正在下载', verifying: '检查文件',
+    ready: '安装包就绪', waiting: '等待安装', installed: '安装完成' };
+  const percent = install.phase === 'downloading' && install.total
+    ? ` ${Math.min(100, Math.floor(install.received * 100 / install.total))}%` : '';
+  const failed = install.phase === 'failed';
+  return { label: failed ? install.label : (labels[install.phase] ?? '安装信息') + percent,
+    detail: install.message, error: failed, officialDownload: failed };
+}
+
+function saveInstallerResult(client, action, result) {
+  if (result.phase === 'failed') result.label = action === 'prepare_installer' ? '下载未完成' : '安装未完成';
+  installs.set(client, result);
+  return result;
 }
 
 function setButtonLabel(card, action, text) {
@@ -79,6 +88,7 @@ function render() {
     keyField.disabled = busy;
     document.querySelector('#key-submit').disabled = busy || (keyField.required && !keyField.value.trim());
     keyDialog.querySelector('[data-action="cancel_key_edit"]').disabled = busy;
+    keyDialog.querySelector('[data-action="download"]').disabled = busy;
   }
   if (statusDialog?.open) {
     statusDialog.querySelectorAll('button').forEach(button => { button.disabled = busy; });
@@ -140,6 +150,7 @@ function editKey(card, info, action) {
   keyField.placeholder = info.key_mask ? '留空使用已保存的 Key' : '';
   keyError.textContent = '';
   const isDownload = action === 'prepare_installer';
+  keyDialog.querySelector('[data-action="download"]').hidden = !isDownload;
   setText(keyDialog, '#key-editor-title', isDownload ? `下载 ${card.dataset.name}` :
     `${card.dataset.name} · ${info.key_mask ? '修改配置' : '配置网关'}`);
   setText(keyDialog, '#key-submit', isDownload ? '开始下载' : info.automatic ? '保存并重启' : '生成配置');
@@ -148,20 +159,20 @@ function editKey(card, info, action) {
   keyField.focus();
 }
 
-function showStatus(info) {
-  const note = cardNote(info);
+function showStatus(info, note = cardNote(info)) {
   if (!note?.detail) return;
   statusDialog.dataset.client = info.client;
   setText(statusDialog, '#client-status-title', note.label);
   setText(statusDialog, '#client-status-detail', note.detail);
-  const importer = info.configuration_state === 'import_pending' && Boolean(info.profile_path);
+  const importer = !note.officialDownload && info.configuration_state === 'import_pending' && Boolean(info.profile_path);
   document.querySelector('#client-profile').hidden = !importer;
   document.querySelector('#profile-path').value = importer ? info.profile_path : '';
   const copy = statusDialog.querySelector('[data-action="copy_profile"]');
   copy.hidden = !importer;
   copy.textContent = '复制路径';
   statusDialog.querySelector('[data-action="confirm_import"]').hidden = !importer;
-  statusDialog.querySelector('[data-action="confirm_restore"]').hidden = info.configuration_state !== 'restore_confirmation';
+  statusDialog.querySelector('[data-action="confirm_restore"]').hidden = note.officialDownload || info.configuration_state !== 'restore_confirmation';
+  statusDialog.querySelector('[data-action="download"]').hidden = !note.officialDownload;
   if (!statusDialog.open) statusDialog.showModal();
 }
 
@@ -189,7 +200,7 @@ async function installerAction(client, action, key) {
         try {
           const progress = await invoke('installer_progress', { client });
           if (progress && progressTimer) {
-            installs.set(client, progress);
+            saveInstallerResult(client, action, progress);
             render();
           }
         } catch {
@@ -202,8 +213,7 @@ async function installerAction(client, action, key) {
     } else {
       result = await invoke('check_installer', { client, cancel: action === 'cancel_installer' });
     }
-    installs.set(client, result);
-    return result;
+    return saveInstallerResult(client, action, result);
   } finally {
     clearInterval(progressTimer);
     progressTimer = undefined;
@@ -286,34 +296,45 @@ async function performClientAction(card, action, key = null, fromEditor = false)
   render();
   try {
     let completed = true;
+    let details;
     if (action === 'download') {
       await invoke('open_download', { client });
     } else if (action.endsWith('_installer')) {
       const result = await installerAction(client, action, key);
       completed = result.phase !== 'failed';
       if (!completed && fromEditor) keyError.textContent = result.message;
+      if (!completed && !fromEditor && action !== 'cancel_installer') details = installerNote(result);
     } else {
       notes.set(client, { label: action === 'test_inference' ? '正在测试' : '正在处理' });
       render();
       const result = await invoke('operate', { action, client, key });
       const labels = { apply: '配置已保存', test_inference: '连接正常', restart: '应用已重启',
         restore: '配置已恢复', confirm_import: '已确认导入', confirm_restore: '已确认恢复' };
-      const label = result.state === 'restart_pending' ? '待重启' : labels[action];
-      notes.set(client, { label, detail: result.state === 'restart_pending' ? result.message : '' });
-      if (result.state === 'restart_pending') info.restart_state = 'pending';
-      if (result.state === 'restarted') info.restart_state = 'completed';
+      const needsRestart = result.state === 'restart_pending';
+      const label = { restored: '配置已恢复', import: '导入配置', restore_confirmation: '确认恢复',
+        restart_pending: '待重启' }[result.state] ?? labels[action];
+      const note = { label, detail: needsRestart ? result.message : '' };
+      notes.set(client, note);
+      if (needsRestart) {
+        info.restart_state = 'pending';
+        details = note;
+      }
+      if (result.state === 'restarted' || result.state === 'restored') info.restart_state = 'completed';
     }
     if (completed && fromEditor) keyDialog.close();
     render();
     if (action !== 'download') await refresh();
     const current = clients.find(entry => entry.client === client);
-    if (completed && (action === 'apply' || action === 'restore') &&
+    if (details) {
+      showStatus(current ?? info, details);
+    } else if (['apply', 'restore', 'restart'].includes(action) &&
         ['import_pending', 'restore_confirmation'].includes(current?.configuration_state)) {
       showStatus(current);
     }
   } catch (error) {
     if (action.endsWith('_installer')) {
-      installs.set(client, { phase: 'failed', message: String(error) });
+      const result = saveInstallerResult(client, action, { phase: 'failed', message: String(error) });
+      if (!fromEditor) showStatus(info, installerNote(result));
     } else {
       notes.set(client, { label: action === 'test_inference' ? '连接异常' : '操作未完成', detail: String(error), error: true });
       if (action !== 'download') await refresh();
@@ -354,10 +375,21 @@ async function handle(event) {
     }
     return;
   }
-  const dialogClient = button.closest('#client-status')?.dataset.client;
+  const dialog = button.closest('#client-status') ?? button.closest('#key-editor');
+  const dialogClient = dialog?.dataset.client;
   const card = dialogClient ? document.querySelector(`[data-client="${dialogClient}"]`) : button.closest('[data-client]');
   const info = clients.find(entry => entry.client === card?.dataset.client);
   if (!info) return;
+  if (action === 'download' && dialog) {
+    try {
+      await invoke('open_download', { client: info.client });
+      dialog.close();
+    } catch (error) {
+      const selector = dialog === keyDialog ? '#key-error' : '#client-status-detail';
+      document.querySelector(selector).textContent = String(error);
+    }
+    return;
+  }
   if (action === 'show_status') return showStatus(info);
   if (action === 'apply') return editKey(card, info, action);
   if (action === 'prepare_installer') {

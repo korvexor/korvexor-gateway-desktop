@@ -259,21 +259,8 @@ mod live {
     fn installed_executable() -> Option<PathBuf> {
         let executable = super::super::bundled_executable()?;
         #[cfg(windows)]
-        {
-            use winreg::{
-                RegKey,
-                enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WOW64_64KEY},
-            };
-            let product = RegKey::predef(HKEY_CURRENT_USER)
-                .open_subkey_with_flags(
-                    r"Software\Korvexor\GatewayDesktop\Installer",
-                    KEY_READ | KEY_WOW64_64KEY,
-                )
-                .ok()?;
-            let registered: String = product.get_value("InstallPath").ok()?;
-            if !policy::matches_registered_msi(&executable, std::path::Path::new(&registered)) {
-                return None;
-            }
+        if !policy::matches_registered_msi(&executable, &super::super::machine_msi_directory()?) {
+            return None;
         }
         Some(executable)
     }

@@ -170,6 +170,7 @@ try {
     if (JSON.stringify(dimensions()) !== JSON.stringify(original)) throw Error('Opening the dialog changed the layout');
     await submit('synthetic-fixture-key', () => !editor.open && codex.querySelector('[data-status]').textContent === '已配置');
     const applied = codex.querySelector('[data-status]').textContent;
+    if (codex.querySelector('[data-model]').textContent !== 'Auto') throw Error('The Gateway model was not labeled Auto');
     if (key.value || claude.querySelector('[data-credential]').textContent) throw Error('The configuration affected another card');
     const credential = () => codex.querySelector('[data-credential]').textContent;
     if (!credential().includes('••••-key') || credential().includes('synthetic-fixture-key')) {

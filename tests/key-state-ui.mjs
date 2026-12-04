@@ -11,11 +11,12 @@ function clientCard(client, name) {
   const status = element();
   const note = element();
   const credential = element();
+  const model = element();
   const buttons = ['apply', 'prepare_installer', 'show_status'].map(action => element({ dataset: { action } }));
   const card = { dataset: { client, name }, querySelectorAll: () => buttons,
-    querySelector: selector => ({ '[data-status]': status, '[data-note]': note, '[data-credential]': credential })[selector],
+    querySelector: selector => ({ '[data-status]': status, '[data-note]': note, '[data-credential]': credential, '[data-model]': model })[selector],
   };
-  return { card, status, note, credential };
+  return { card, status, note, credential, model };
 }
 
 async function boot({ refreshFails = false, saved = false, downloadFails = false,
@@ -27,7 +28,8 @@ async function boot({ refreshFails = false, saved = false, downloadFails = false
   const keySubmit = element();
   const cancel = element();
   const editorDownload = element();
-  const statusButtons = new Map(['copy_profile', 'confirm_import', 'confirm_restore', 'download', 'close_status']
+  const keyHint = element();
+  const statusButtons = new Map(['copy_profile', 'confirm_import', 'confirm_restore', 'download', 'close_status', 'confirm_action']
     .map(action => [`[data-action="${action}"]`, element()]));
   const statusDialog = element({ open: false,
     showModal() { this.open = true; },
@@ -40,7 +42,8 @@ async function boot({ refreshFails = false, saved = false, downloadFails = false
     showModal() { this.open = true; },
     close() { this.open = false; this.callbacks.close?.(); },
     addEventListener(event, listener) { this.callbacks[event] = listener; },
-    querySelector: selector => ({ '[data-action="cancel_key_edit"]': cancel, '[data-action="download"]': editorDownload })[selector],
+    querySelector: selector => ({ '[data-action="cancel_key_edit"]': cancel, '[data-action="download"]': editorDownload,
+      '#key-hint': keyHint })[selector],
   });
   const globals = {
     '#sandbox': element({ hidden: true }), '#global-status': element(), '#app-version': element(),
@@ -58,22 +61,25 @@ async function boot({ refreshFails = false, saved = false, downloadFails = false
   const other = { ...initial, client: 'claude', configured: false, key_mask: null };
   const context = vm.createContext({
     setInterval, clearInterval,
-    window: { confirm: () => true, __TAURI__: { core: { invoke: async (command, args) => {
+    navigator: { userAgent: 'Windows' },
+    window: { confirm: () => assert.fail('Unexpected native confirmation'), __TAURI__: { core: {
+      Channel: class {}, invoke: async (command, args) => {
       calls.push({ command, args });
       if (command === 'app_version') return '0.1.5';
       if (command === 'check_update') {
         if (update instanceof Error) throw update;
         return update;
       }
-      if (command === 'operate') return { state: 'restart_pending', message: '配置已写入，客户端仍在运行。' };
+      if (command === 'operate') return args.action === 'test_inference'
+        ? { state: 'verified' } : { state: 'restart_pending', message: '配置已写入，客户端仍在运行。' };
       if (command === 'prepare_installer') return downloadFails
         ? { phase: 'failed', message: '当前暂无安装包，可使用官方下载。' } : { phase: 'ready', message: '下载成功。' };
       if (command === 'launch_installer') return { phase: 'waiting', message: '请完成安装。' };
-      if (command === 'open_download') return;
+      if (command === 'open_download' || command === 'install_update') return;
       if (inspections++ === 0) return { sandbox: false, clients: [initial, other] };
       if (refreshFails) throw new Error('fixture-status-unavailable');
       return { sandbox: false, clients: [{ ...initial, configured: true, configuration_state: 'configured',
-        restart_state: 'pending', key_mask: '••••A001' }, other] };
+        restart_state: 'pending', model: 'korvexor/auto', key_mask: '••••A001' }, other] };
     } } } },
     document: {
       querySelector: selector => globals[selector],
@@ -83,7 +89,7 @@ async function boot({ refreshFails = false, saved = false, downloadFails = false
   vm.runInContext(source, context);
   await new Promise(resolve => setImmediate(resolve));
   return {
-    codex, claude, globals, calls, editor, key, statusDialog, statusButtons, editorDownload,
+    codex, claude, globals, calls, editor, key, keyHint, statusDialog, statusButtons, editorDownload,
     click: (view, action, dialog) => listeners.click({ target: { closest: () => ({ dataset: { action },
       closest: selector => selector === '[data-client]' ? view?.card :
         selector === '#client-status' && dialog === statusDialog ? statusDialog :
@@ -95,7 +101,9 @@ async function boot({ refreshFails = false, saved = false, downloadFails = false
 test('a single configuration editor opens on demand and cancels without retaining the draft', async () => {
   const view = await boot();
   assert.equal(view.editor.open, false);
+  assert.equal(view.statusDialog.open, false);
   await view.click(view.codex, 'apply');
+  assert.match(view.keyHint.textContent, /重启/);
   assert.equal(view.editor.open, true);
   assert.equal(view.editor.dataset.client, 'codex');
   assert.equal(view.calls.some(call => call.command === 'operate'), false);
@@ -103,6 +111,7 @@ test('a single configuration editor opens on demand and cancels without retainin
   await view.click(null, 'cancel_key_edit');
   assert.equal(view.editor.open, false);
   assert.equal(view.key.value, '');
+  assert.equal(view.statusDialog.open, false);
   await view.click(view.claude, 'apply');
   assert.equal(view.editor.dataset.client, 'claude');
   assert.equal(view.key.value, '');
@@ -126,6 +135,8 @@ test('a committed configuration closes the editor and shows its pending restart 
   assert.match(view.codex.status.textContent, /待重启/);
   assert.match(view.codex.credential.textContent, /A001/);
   assert.equal(view.claude.credential.textContent, '');
+  assert.equal(view.codex.model.textContent, 'Auto');
+  assert.equal(view.claude.model.textContent, '');
 });
 
 test('editing an existing configuration can keep the stored Key', async () => {
@@ -175,10 +186,15 @@ test('the official install route needs no Key even when the Key editor opens fir
     ['open_download']);
 });
 
-test('a pending manual restart immediately explains why the client is still running', async () => {
+test('manual restart confirms once in the application and leaves details on the card', async () => {
   const view = await boot({ saved: true });
   await view.click(view.codex, 'restart');
+  assert.equal(view.calls.some(call => call.command === 'operate'), false);
+  assert.equal(view.statusDialog.open, true);
+  await view.click(null, 'confirm_action', view.statusDialog);
   assert.equal(view.codex.note.textContent, '待重启');
+  assert.equal(view.statusDialog.open, false);
+  await view.click(view.codex, 'show_status');
   assert.equal(view.statusDialog.open, true);
   assert.match(view.globals['#client-status-detail'].textContent, /客户端仍在运行/);
   assert.equal(view.statusButtons.get('[data-action="download"]').hidden, true);
@@ -192,6 +208,20 @@ test('startup reports an available update without installing it', async () => {
   assert.equal(view.globals['[data-action="install_update"]'].hidden, false);
   assert.equal(view.globals['[data-action="install_update"]'].title, '更新到 v0.1.6');
   assert.equal(view.globals['#update-status'].textContent, '');
+  await view.click(null, 'install_update');
+  assert.equal(view.calls.some(call => call.command === 'install_update'), false);
+  assert.equal(view.statusDialog.open, true);
+  await view.click(null, 'confirm_action', view.statusDialog);
+  assert.equal(view.calls.find(call => call.command === 'install_update').args.version, '0.1.6');
+  assert.equal(view.statusDialog.open, false);
+});
+
+test('connection test sends one request from the explicit card action', async () => {
+  const view = await boot({ saved: true });
+  await view.click(view.codex, 'test_inference');
+  assert.equal(view.calls.filter(call => call.args?.action === 'test_inference').length, 1);
+  assert.equal(view.statusDialog.open, false);
+  assert.equal(view.codex.note.textContent, '连接正常');
 });
 
 test('startup stays quiet when the update service is unavailable and the version button can retry', async () => {

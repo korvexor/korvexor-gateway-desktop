@@ -48,6 +48,8 @@ h2 { margin: 0; font-size: 17px; font-weight: 650; }
 .badge { flex: none; padding: 3px 8px; border-radius: 6px; background: #2a3934; color: #c9ddd5; font-size: 12px; }
 .badge[data-tone="connected"] { background: #244438; color: #b0ecd2; }
 .badge[data-tone="attention"] { background: #463723; color: #f0cfa1; }
+.model-label { color: #b0ecd2; font-size: 12px; font-weight: 600; }
+.model-label:empty { display: none; }
 
 .client-actions { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
 .client-footer { display: flex; align-items: end; gap: 5px; border-top: 1px solid #30423b; min-width: 0; }

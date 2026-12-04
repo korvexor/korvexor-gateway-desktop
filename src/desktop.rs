@@ -1,8 +1,11 @@
 use crate::configuration::{
-    apply_codex, atomic_write, checked_path, claude_profile, codex_configured_model,
-    codex_credential_referenced, durable_remove, operation_lock, read, restore_codex,
+    apply_codex, atomic_write, checked_path, claude_profile, claude_profile_settings,
+    codex_configured_model, codex_credential_referenced, durable_remove, operation_lock, read,
+    restore_codex,
 };
-use crate::gateway::{GATEWAY_ROOT, KeyCheck, Protocol, evaluate_model_catalog, validate_key};
+use crate::gateway::{
+    AUTO_MODEL, GATEWAY_ROOT, KeyCheck, Protocol, evaluate_model_catalog, validate_key,
+};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::fs;
@@ -26,7 +29,8 @@ mod windows_policy;
 
 const CLAUDE_PROFILE: &str = "Korvexor-Claude-3P.json";
 const TRANSACTION_LOCK: &str = "desktop-operation.lock";
-const SANDBOX_CATALOG: &[u8] = br#"{"data":[{"id":"gpt-5.4"},{"id":"claude-sonnet-4-6"}]}"#;
+const SANDBOX_CATALOG: &[u8] =
+    br#"{"data":[{"id":"korvexor/auto"},{"id":"gpt-5.4"},{"id":"claude-sonnet-4-6"}]}"#;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -294,28 +298,60 @@ impl Desktop {
         validate_key(key)?;
         let _lock = operation_lock(self.data(), TRANSACTION_LOCK)?;
         let record = self.idle_record(client)?;
+        self.apply_locked(client, key, record)
+    }
+
+    pub fn apply_using_saved_key(&mut self, client: Client) -> Result<Action, String> {
+        let _lock = operation_lock(self.data(), TRANSACTION_LOCK)?;
+        let record = self.idle_record(client)?;
+        let key = self
+            .read_key(client, KeySlot::Active)?
+            .ok_or("请输入 Gateway API Key")?;
+        validate_key(&key)?;
+        self.apply_locked(client, &key, record)
+    }
+
+    fn apply_locked(
+        &self,
+        client: Client,
+        key: &str,
+        mut record: Record,
+    ) -> Result<Action, String> {
         self.require_installed(client)?;
         let existing = self.configured_model(client)?;
         let configured = self.configuration_written(client)?;
-        let check = self.probe(client, key, existing.as_deref());
-        let model = check
-            .model
-            .as_deref()
-            .ok_or_else(|| check.message.clone())?;
+        let check = self.probe(client, key, Some(AUTO_MODEL));
+        if check.model.is_none() {
+            return Err(check.message);
+        }
 
+        if configured && existing.as_deref() != Some(AUTO_MODEL) {
+            // If the key transaction is interrupted, the client may still need to reload the new model.
+            record.restart = Restart::Pending;
+            if !self.automatic(client) {
+                record.manual_import_confirmed = false;
+            }
+        }
         let mut committed = record.clone();
-        committed.verification = Some(verification(check.clone()));
-        if self.automatic(client) {
+        committed.verification = Some(verification(check));
+        if self.automatic(client) || record.manual_import_confirmed {
             committed.restart = Restart::Pending;
-        } else if !configured {
+        } else {
             committed.manual_import_confirmed = false;
             committed.restart = Restart::NotRequired;
         }
-        self.change_key(client, record, committed, key, !configured, || {
-            self.apply_configuration(client, model)
+        let already_imported = committed.manual_import_confirmed;
+        let revert_configuration = !configured && !self.configuration_record_exists(client)?;
+        self.change_key(client, record, committed, key, revert_configuration, || {
+            self.apply_configuration(client, AUTO_MODEL)
         })?;
         if self.automatic(client) {
             self.restart_locked(client, "客户端配置已应用")
+        } else if already_imported {
+            Ok(Action::new(
+                "key_updated",
+                "配置已保存，请重启 Claude Desktop。",
+            ))
         } else {
             let mut action = Action::new(
                 "import",
@@ -348,15 +384,30 @@ impl Desktop {
 
     pub fn test_inference(&mut self, client: Client) -> Result<Action, String> {
         let _lock = operation_lock(self.data(), TRANSACTION_LOCK)?;
-        self.idle_record(client)?;
+        let mut record = self.idle_record(client)?;
         let key = self
             .read_key(client, KeySlot::Active)?
             .ok_or("未保存 Gateway API Key")?;
         let required = self.configured_model(client)?;
-        let result = self.probe(client, &key, required.as_deref());
-        let _model = result.model.as_deref().ok_or(result.message)?;
+        let mut check = self.probe(client, &key, required.as_deref());
+        let result = match check.model.as_deref() {
+            Some(model) => self.test_connection(client, &key, model),
+            None => Err(check.message.clone()),
+        };
+        if let Err(message) = &result
+            && check.state == "verified"
+        {
+            check.state = "error".into();
+            check.message = message.clone();
+        }
+        record.verification = Some(verification(check));
+        self.write_record(client, &record)?;
+        result
+    }
+
+    fn test_connection(&self, _client: Client, _key: &str, _model: &str) -> Result<Action, String> {
         if self.is_sandbox() {
-            return Ok(Action::new("simulated", "隔离开发模式已模拟推理验证。"));
+            return Ok(Action::new("simulated", "测试连接正常。"));
         }
         #[cfg(all(
             feature = "live",
@@ -364,11 +415,8 @@ impl Desktop {
             not(debug_assertions)
         ))]
         {
-            crate::gateway::test_inference(client.protocol(), &key, _model)?;
-            Ok(Action::new(
-                "inference_verified",
-                "Gateway 已返回模型文本，推理请求成功。",
-            ))
+            crate::gateway::test_inference(_client.protocol(), _key, _model)?;
+            Ok(Action::new("inference_verified", "连接正常。"))
         }
         #[cfg(not(all(
             feature = "live",
@@ -664,7 +712,9 @@ impl Desktop {
             let result = &verification.result;
             state.key_validation = result.state.clone();
             state.key_verified_at = Some(verification.at);
-            state.model = result.model.clone();
+            if state.model.is_none() {
+                state.model = result.model.clone();
+            }
             state.authentication = result.authentication.clone();
             state.validation_message = Some(result.message.clone());
         }
@@ -690,6 +740,7 @@ impl Desktop {
                 Ok(true) if state.automatic || record.manual_import_confirmed => {
                     state.configuration_state = "configured";
                     state.configured = true;
+                    state.model = self.configured_model(client)?;
                 }
                 Ok(true) => state.configuration_state = "import_pending",
                 Ok(false) => {}
@@ -830,11 +881,19 @@ impl Desktop {
     fn configured_model(&self, client: Client) -> Result<Option<String>, String> {
         if matches!(client, Client::Codex) {
             let dir = self.codex_directory(false)?;
-            if dir.try_exists().map_err(|_| "无法读取 Codex 配置目录")? {
-                return codex_configured_model(&dir);
-            }
+            return if dir.try_exists().map_err(|_| "无法读取 Codex 配置目录")? {
+                codex_configured_model(&dir)
+            } else {
+                Ok(None)
+            };
         }
-        Ok(None)
+        #[cfg(all(feature = "live", windows, not(debug_assertions)))]
+        if !self.is_sandbox() {
+            return Ok(
+                windows_policy::is_auto_configured(self.data())?.then(|| AUTO_MODEL.to_owned())
+            );
+        }
+        Ok((self.profile_uses_auto()? == Some(true)).then(|| AUTO_MODEL.to_owned()))
     }
 
     fn configuration_written(&self, client: Client) -> Result<bool, String> {
@@ -877,7 +936,7 @@ impl Desktop {
                     windows_policy::apply(self.data(), &self.helper)?;
                     return self.verify_configuration_written(client);
                 }
-                if !self.profile_matches()? {
+                if self.profile_uses_auto()? != Some(true) {
                     let profile = claude_profile(GATEWAY_ROOT, &self.helper);
                     atomic_write(&self.profile_path()?, profile.as_bytes())?;
                 }
@@ -950,13 +1009,22 @@ impl Desktop {
     }
 
     fn profile_matches(&self) -> Result<bool, String> {
+        Ok(self.profile_uses_auto()?.is_some())
+    }
+
+    fn profile_uses_auto(&self) -> Result<Option<bool>, String> {
         let Some(source) = self.profile_source()? else {
-            return Ok(false);
+            return Ok(None);
         };
-        let expected = claude_profile(GATEWAY_ROOT, &self.helper);
-        let actual = serde_json::from_str::<serde_json::Value>(&source).ok();
-        if actual.is_some() && actual == serde_json::from_str(&expected).ok() {
-            return Ok(true);
+        let actual = serde_json::from_str::<serde_json::Value>(&source)
+            .map_err(|_| "Claude 导入文件存在外部改动，当前文件已保留")?;
+        let mut expected = claude_profile_settings(GATEWAY_ROOT, &self.helper);
+        if actual == expected {
+            return Ok(Some(true));
+        }
+        expected.as_object_mut().unwrap().remove("inferenceModels");
+        if actual == expected {
+            return Ok(Some(false));
         }
         Err("Claude 导入文件存在外部改动，当前文件已保留".into())
     }
@@ -1213,7 +1281,7 @@ mod tests {
         let path = desktop.codex_directory(false).unwrap().join("config.toml");
         let manual = fs::read_to_string(&path)
             .unwrap()
-            .replace("gpt-5.4", "my-model");
+            .replace(AUTO_MODEL, "my-model");
         fs::write(&path, &manual).unwrap();
 
         assert!(desktop.restore(client).is_err());
@@ -1224,6 +1292,69 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some("test-original-key")
+        );
+    }
+
+    #[test]
+    fn saved_key_reconfigures_legacy_codex_to_auto_and_preserves_original() {
+        let mut desktop = Desktop::sandbox().unwrap();
+        let client = Client::Codex;
+        let dir = desktop.codex_directory(true).unwrap();
+        let config = dir.join("config.toml");
+        let original = "model = \"original\"\nmodel_provider = \"openai\"\n";
+        fs::write(&config, original).unwrap();
+        apply_codex(&dir, GATEWAY_ROOT, "gpt-5.4", &desktop.helper).unwrap();
+        desktop
+            .write_key(client, KeySlot::Active, Some("test-original-key"))
+            .unwrap();
+
+        assert_eq!(
+            desktop.status().clients[0].model.as_deref(),
+            Some("gpt-5.4")
+        );
+        desktop.apply_using_saved_key(client).unwrap();
+        assert_eq!(
+            desktop.status().clients[0].model.as_deref(),
+            Some(AUTO_MODEL)
+        );
+        assert_eq!(
+            desktop.download_key(client, None).unwrap(),
+            "test-original-key"
+        );
+        desktop.restore(client).unwrap();
+        assert_eq!(fs::read_to_string(config).unwrap(), original);
+    }
+
+    #[test]
+    fn saved_key_migrates_a_legacy_claude_profile_and_requests_reimport() {
+        let mut desktop = Desktop::sandbox().unwrap();
+        let client = Client::Claude;
+        let mut legacy = claude_profile_settings(GATEWAY_ROOT, &desktop.helper);
+        legacy.as_object_mut().unwrap().remove("inferenceModels");
+        let path = desktop.profile_path().unwrap();
+        fs::write(&path, legacy.to_string()).unwrap();
+        desktop
+            .write_key(client, KeySlot::Active, Some("test-original-key"))
+            .unwrap();
+        desktop.confirm_manual_import(client).unwrap();
+
+        assert_eq!(
+            desktop.apply_using_saved_key(client).unwrap().state,
+            "import"
+        );
+        assert_eq!(
+            desktop.status().clients[1].configuration_state,
+            "import_pending"
+        );
+        assert!(fs::read_to_string(path).unwrap().contains(AUTO_MODEL));
+        desktop.confirm_manual_import(client).unwrap();
+        assert_eq!(
+            desktop.status().clients[1].model.as_deref(),
+            Some(AUTO_MODEL)
+        );
+        assert_eq!(
+            desktop.apply_using_saved_key(client).unwrap().state,
+            "key_updated"
         );
     }
 

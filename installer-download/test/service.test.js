@@ -2,9 +2,12 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer, request } from 'node:http';
 import { createServer as createTlsServer } from 'node:https';
 import { connect, createServer as createTcpServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { createDownloadService } from '../src/service.js';
 
@@ -66,6 +69,7 @@ async function fixture(t, options = {}) {
     internalToken: password,
     catalog: options.catalog?.({ origins, assets: [entry] }) ?? { origins, assets: [entry] },
     allowLoopbackHttp: true,
+    approvedAssetRoot: options.approvedAssetRoot,
     now: options.now,
     limits: options.limits,
   });
@@ -124,6 +128,29 @@ test('issues metadata and serves only the authorized verified asset', async (t) 
   assert.equal(response.headers.get('cache-control'), 'no-store');
   assert.deepEqual(Buffer.from(await response.arrayBuffer()), installer);
   assert.equal(upstreamRequests(), 1);
+});
+
+test('streams approved staged bytes without fetching from the vendor on a customer request', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'korvexor-approved-installer-test-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, digest + '.installer'), installer);
+  const { service, upstreamRequests } = await fixture(t, { approvedAssetRoot: root });
+  const { downloadToken } = await grant(service);
+  const response = await download(service, downloadToken, { range: 'bytes=1-3' });
+  assert.equal(response.status, 206);
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), installer.subarray(1, 4));
+  assert.equal(upstreamRequests(), 0);
+});
+
+test('never falls back to a vendor fetch when a staged file is missing or has changed', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'korvexor-approved-installer-test-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { service, upstreamRequests } = await fixture(t, { approvedAssetRoot: root });
+  const { downloadToken } = await grant(service);
+  assert.equal((await download(service, downloadToken)).status, 502);
+  await writeFile(join(root, digest + '.installer'), Buffer.alloc(installer.length, 1));
+  assert.equal((await download(service, downloadToken)).status, 502);
+  assert.equal(upstreamRequests(), 0);
 });
 
 test('rejects wrong asset, query, unknown route, and absolute-form requests', async (t) => {

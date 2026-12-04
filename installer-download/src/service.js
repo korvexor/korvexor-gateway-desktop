@@ -98,7 +98,7 @@ function byteRange(range, size) {
 }
 
 export async function createDownloadService({
-  publicOrigin, internalToken, catalog = { assets: [] }, proxy, cacheRoot,
+  publicOrigin, internalToken, catalog = { assets: [] }, proxy, cacheRoot, approvedAssetRoot,
   allowLoopbackHttp = false, upstreamCa, now = () => performance.now(), limits: overrides,
 }) {
   const limits = validateLimits(overrides);
@@ -109,7 +109,9 @@ export async function createDownloadService({
     throw new Error('invalid internal installer credential');
   }
   const internalDigest = internalToken ? digest(internalToken) : null;
-  const cache = await createVerifiedCache({ cacheRoot, proxy, upstreamCa, timeoutMs: limits.upstreamTimeoutMs });
+  const cache = await createVerifiedCache({
+    cacheRoot, approvedAssetRoot, proxy, upstreamCa, timeoutMs: limits.upstreamTimeoutMs,
+  });
   const tickets = new Map();
   const subjects = new Map();
   let activeGlobal = 0;

@@ -8,6 +8,14 @@
   <script src="app.js" defer></script>
 </head>
 <body>
+  <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+    <symbol id="icon-settings" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/><path d="M9 5v4m6 1v4m-5 1v4"/></symbol>
+    <symbol id="icon-test" viewBox="0 0 24 24"><path d="M3 12h5l2.4-5 3.2 10 2.4-5H21"/></symbol>
+    <symbol id="icon-restart" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.5 5.8M20 5v6h-6"/></symbol>
+    <symbol id="icon-restore" viewBox="0 0 24 24"><path d="M10 6l-6 6 6 6M4 12h15"/></symbol>
+    <symbol id="icon-download" viewBox="0 0 24 24"><path d="M12 4v11m-4-4l4 4 4-4M5 16v3h14v-3"/></symbol>
+    <symbol id="icon-link" viewBox="0 0 24 24"><path d="M12 6h6v6m0-6l-8 8M9 6H6v12h12v-3"/></symbol>
+  </svg>
   <header class="window-bar">
     <div class="identity">
       <img class="mark" src="assets/gateway-logo.png" width="32" height="32" alt="" draggable="false">
@@ -16,7 +24,7 @@
     <div class="release-actions" role="group" aria-label="官网和版本">
       <button class="quiet" data-action="open_website">官网 <span aria-hidden="true">↗</span></button>
       <button id="app-version" class="quiet version" data-action="check_update" title="检查更新" disabled></button>
-      <button class="upgrade" data-action="install_update" hidden>更新</button>
+      <button class="primary" data-action="install_update" hidden>更新</button>
     </div>
     <div class="window-controls" role="group" aria-label="窗口控制">
       <button class="window-button minimize" data-action="minimize_window" aria-label="最小化" title="最小化"></button>
@@ -25,90 +33,78 @@
   </header>
 
   <main>
-    <p id="update-status" class="message update-status" role="status"></p>
-    <p id="global-status" class="message" role="alert"></p>
-    <p id="sandbox" class="sandbox" hidden>隔离开发模式</p>
     <section class="clients" aria-label="官方客户端">
-      <article data-client="codex">
+      <article data-client="codex" data-name="Codex">
         <div class="client-heading">
-          <h2>Codex <span class="client-version" data-version></span></h2>
+          <h2>Codex <span class="client-version" data-version></span> <span class="credential" data-credential></span></h2>
           <span class="badge" data-status>正在检测</span>
         </div>
-        <div class="client-status">
-          <p data-credential></p><p data-verification></p><p data-restart></p>
+        <div class="client-actions" role="group" aria-label="Codex 操作">
+          <button class="primary" data-action="apply" disabled><svg aria-hidden="true"><use href="#icon-settings"/></svg><span>配置网关</span></button>
+          <button data-action="test_inference" disabled><svg aria-hidden="true"><use href="#icon-test"/></svg><span>连接测试</span></button>
+          <button data-action="restart" disabled><svg aria-hidden="true"><use href="#icon-restart"/></svg><span>重启应用</span></button>
+          <button data-action="restore" disabled><svg aria-hidden="true"><use href="#icon-restore"/></svg><span>恢复配置</span></button>
         </div>
-        <p data-diagnostic class="message diagnostic"></p>
-        <div class="actions" role="group" aria-label="Codex 配置操作">
-          <button class="primary" data-action="apply" aria-controls="codex-key-editor" aria-expanded="false" disabled>配置 Gateway</button>
-          <button data-action="update_key" aria-controls="codex-key-editor" aria-expanded="false" disabled>修改 Key</button>
-          <button data-action="test_key" disabled>验证 Key</button>
-          <button data-action="test_inference" disabled>测试推理</button>
-          <button data-action="restart" disabled>重启</button>
-          <button data-action="restore" disabled>恢复原配置</button>
+        <div class="client-footer">
+          <button class="download-button" data-action="prepare_installer" disabled><svg aria-hidden="true"><use href="#icon-download"/></svg><span>下载 Codex</span></button>
+          <button class="quiet" data-action="download"><svg aria-hidden="true"><use href="#icon-link"/></svg><span>官方下载</span></button>
+          <button class="quiet" data-action="cancel_installer" hidden>结束任务</button>
+          <button class="quiet client-note" data-action="show_status" hidden><span data-note></span></button>
         </div>
-        <form id="codex-key-editor" class="key-editor" data-key-editor hidden>
-          <label for="codex-key" data-key-label>Gateway API Key</label>
-          <div class="key-fields">
-            <input id="codex-key" type="password" data-key required autocomplete="off" spellcheck="false">
-            <button type="submit" class="primary" data-key-submit disabled>确认</button>
-            <button type="button" class="quiet" data-action="cancel_key_edit">取消</button>
-          </div>
-        </form>
-        <div class="actions downloads" role="group" aria-label="Codex 安装操作">
-          <button data-action="prepare_installer" aria-controls="codex-key-editor" aria-expanded="false" disabled>下载安装包</button>
-          <button class="quiet" data-action="download">官方下载 <span aria-hidden="true">↗</span></button>
-          <button data-action="launch_installer" hidden>打开系统安装</button>
-          <button data-action="check_installer" hidden>检查安装</button>
-          <button data-action="cancel_installer" hidden>结束任务</button>
-        </div>
-        <p data-install class="message" role="status"></p>
-        <p data-message class="message" role="status"></p>
       </article>
 
-      <article data-client="claude">
+      <article data-client="claude" data-name="Claude">
         <div class="client-heading">
-          <h2>Claude Desktop <span class="client-version" data-version></span></h2>
+          <h2>Claude Desktop <span class="client-version" data-version></span> <span class="credential" data-credential></span></h2>
           <span class="badge" data-status>正在检测</span>
         </div>
-        <div class="client-status">
-          <p data-credential></p><p data-verification></p><p data-restart></p>
+        <div class="client-actions" role="group" aria-label="Claude Desktop 操作">
+          <button class="primary" data-action="apply" disabled><svg aria-hidden="true"><use href="#icon-settings"/></svg><span>配置网关</span></button>
+          <button data-action="test_inference" disabled><svg aria-hidden="true"><use href="#icon-test"/></svg><span>连接测试</span></button>
+          <button data-action="restart" disabled><svg aria-hidden="true"><use href="#icon-restart"/></svg><span>重启应用</span></button>
+          <button data-action="restore" disabled><svg aria-hidden="true"><use href="#icon-restore"/></svg><span>恢复配置</span></button>
         </div>
-        <p data-diagnostic class="message diagnostic"></p>
-        <div class="actions" role="group" aria-label="Claude Desktop 配置操作">
-          <button class="primary" data-action="apply" aria-controls="claude-key-editor" aria-expanded="false" disabled>配置 Gateway</button>
-          <button data-action="update_key" aria-controls="claude-key-editor" aria-expanded="false" disabled>修改 Key</button>
-          <button data-action="test_key" disabled>验证 Key</button>
-          <button data-action="test_inference" disabled>测试推理</button>
-          <button data-action="restart" disabled>重启</button>
-          <button data-action="restore" disabled>准备恢复原配置</button>
+        <div class="client-footer">
+          <button class="download-button" data-action="prepare_installer" disabled><svg aria-hidden="true"><use href="#icon-download"/></svg><span>下载 Claude</span></button>
+          <button class="quiet" data-action="download"><svg aria-hidden="true"><use href="#icon-link"/></svg><span>官方下载</span></button>
+          <button class="quiet" data-action="cancel_installer" hidden>结束任务</button>
+          <button class="quiet client-note" data-action="show_status" hidden><span data-note></span></button>
         </div>
-        <form id="claude-key-editor" class="key-editor" data-key-editor hidden>
-          <label for="claude-key" data-key-label>Gateway API Key</label>
-          <div class="key-fields">
-            <input id="claude-key" type="password" data-key required autocomplete="off" spellcheck="false">
-            <button type="submit" class="primary" data-key-submit disabled>确认</button>
-            <button type="button" class="quiet" data-action="cancel_key_edit">取消</button>
-          </div>
-        </form>
-        <div class="profile" data-profile hidden>
-          <label for="profile-path">在 Claude Desktop 中导入此文件</label>
-          <input id="profile-path" readonly aria-label="Claude 配置文件路径">
-        </div>
-        <div class="actions continuation">
-          <button data-action="confirm_import" hidden>确认已导入并重新打开</button>
-          <button data-action="confirm_restore" hidden>确认已切回原配置</button>
-        </div>
-        <div class="actions downloads" role="group" aria-label="Claude Desktop 安装操作">
-          <button data-action="prepare_installer" aria-controls="claude-key-editor" aria-expanded="false" disabled>下载安装包</button>
-          <button class="quiet" data-action="download">官方下载 <span aria-hidden="true">↗</span></button>
-          <button data-action="launch_installer" hidden>打开系统安装</button>
-          <button data-action="check_installer" hidden>检查安装</button>
-          <button data-action="cancel_installer" hidden>结束任务</button>
-        </div>
-        <p data-install class="message" role="status"></p>
-        <p data-message class="message" role="status"></p>
       </article>
     </section>
+    <footer class="app-status">
+      <p id="sandbox" class="sandbox" hidden>隔离开发模式</p>
+      <p id="global-status" class="message" role="alert"></p>
+      <p id="update-status" class="message" role="status"></p>
+    </footer>
   </main>
+
+  <dialog id="key-editor" aria-labelledby="key-editor-title">
+    <form data-key-editor>
+      <h2 id="key-editor-title"></h2>
+      <label for="client-key">Gateway API Key</label>
+      <input id="client-key" type="password" autocomplete="off" spellcheck="false">
+      <p id="key-error" class="message" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="quiet" data-action="cancel_key_edit">取消</button>
+        <button type="submit" class="primary" id="key-submit">确认</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="client-status" aria-labelledby="client-status-title">
+    <h2 id="client-status-title"></h2>
+    <p id="client-status-detail" class="message"></p>
+    <div id="client-profile" hidden>
+      <label for="profile-path">配置文件</label>
+      <input id="profile-path" readonly>
+    </div>
+    <div class="dialog-actions">
+      <button class="quiet" data-action="copy_profile" hidden>复制路径</button>
+      <button class="primary" data-action="confirm_import" hidden>确认导入</button>
+      <button class="primary" data-action="confirm_restore" hidden>确认恢复</button>
+      <button class="quiet" data-action="close_status">关闭</button>
+    </div>
+  </dialog>
 </body>
 </html>

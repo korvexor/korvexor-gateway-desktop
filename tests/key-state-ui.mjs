@@ -4,44 +4,49 @@ import test from 'node:test';
 import vm from 'node:vm';
 
 const source = fs.readFileSync(new URL('../ui/app.js', import.meta.url), 'utf8');
-const element = extra => ({ textContent: '', dataset: {}, value: '', addEventListener() {}, focus() {}, setAttribute() {}, ...extra });
+const element = extra => ({ textContent: '', dataset: {}, value: '', addEventListener() {}, focus() {},
+  setAttribute() {}, toggleAttribute() {}, ...extra });
 
-function clientCard(client) {
-  const key = element();
+function clientCard(client, name) {
   const status = element();
-  const message = element();
+  const note = element();
   const credential = element();
-  const submit = element();
-  const editor = element({ hidden: true });
-  const actions = ['apply', 'update_key', 'cancel_key_edit'];
-  const buttons = actions.map(action => element({ dataset: { action }, disabled: false }));
-  const card = {
-    dataset: { client },
-    querySelector: selector => ({
-      '[data-status]': status, '[data-message]': message, '[data-credential]': credential,
-      '[data-key]': key, '[data-key-editor]': editor, '[data-key-submit]': submit,
-    })[selector] ?? buttons.find(button => selector === `[data-action="${button.dataset.action}"]`),
-    querySelectorAll: () => buttons,
+  const buttons = ['apply', 'prepare_installer', 'show_status'].map(action => element({ dataset: { action } }));
+  const card = { dataset: { client, name }, querySelectorAll: () => buttons,
+    querySelector: selector => ({ '[data-status]': status, '[data-note]': note, '[data-credential]': credential })[selector],
   };
-  editor.closest = selector => selector === '[data-key-editor]' ? editor : card;
-  return { card, key, status, credential, editor, message, buttons };
+  return { card, status, note, credential };
 }
 
-async function boot({ refreshFails = false, update = { state: 'current', message: '当前暂无可用更新' } } = {}) {
-  const codex = clientCard('codex');
-  const claude = clientCard('claude');
+async function boot({ refreshFails = false, saved = false, downloadFails = false,
+  update = { state: 'current', message: '当前暂无可用更新' } } = {}) {
+  const codex = clientCard('codex', 'Codex');
+  const claude = clientCard('claude', 'Claude');
+  const key = element();
+  const keyError = element();
+  const keySubmit = element();
+  const cancel = element();
+  const form = { closest: () => form };
+  const editor = element({ open: false, callbacks: {},
+    showModal() { this.open = true; },
+    close() { this.open = false; this.callbacks.close?.(); },
+    addEventListener(event, listener) { this.callbacks[event] = listener; },
+    querySelector: selector => selector === '[data-action="cancel_key_edit"]' ? cancel : null,
+  });
   const globals = {
     '#sandbox': element({ hidden: true }), '#global-status': element(), '#app-version': element(),
-    '#update-status': element(), '[data-action="check_update"]': element(),
-    '[data-action="install_update"]': element({ hidden: true }),
+    '#update-status': element(), '[data-action="install_update"]': element({ hidden: true }),
+    '#key-editor': editor, '#client-key': key, '#key-submit': keySubmit, '#key-error': keyError,
     '[data-client="codex"]': codex.card, '[data-client="claude"]': claude.card,
   };
   const listeners = {};
   const calls = [];
   let inspections = 0;
-  const initial = { client: 'codex', installed: true, configured: false, automatic: true };
-  const other = { ...initial, client: 'claude' };
+  const initial = { client: 'codex', installed: true, configured: saved, automatic: true,
+    key_mask: saved ? '••••A001' : null };
+  const other = { ...initial, client: 'claude', configured: false, key_mask: null };
   const context = vm.createContext({
+    setInterval, clearInterval,
     window: { confirm: () => true, __TAURI__: { core: { invoke: async (command, args) => {
       calls.push({ command, args });
       if (command === 'app_version') return '0.1.5';
@@ -50,79 +55,100 @@ async function boot({ refreshFails = false, update = { state: 'current', message
         return update;
       }
       if (command === 'operate') return { state: 'restart_pending', message: '配置已写入，客户端仍在运行。' };
+      if (command === 'prepare_installer') return downloadFails
+        ? { phase: 'failed', message: '当前暂无安装包，可使用官方下载。' } : { phase: 'ready', message: '下载成功。' };
+      if (command === 'launch_installer') return { phase: 'waiting', message: '请完成安装。' };
       if (inspections++ === 0) return { sandbox: false, clients: [initial, other] };
       if (refreshFails) throw new Error('fixture-status-unavailable');
       return { sandbox: false, clients: [{ ...initial, configured: true, configuration_state: 'configured',
         restart_state: 'pending', key_mask: '••••A001' }, other] };
     } } } },
     document: {
-      querySelector: selector => globals[selector], querySelectorAll: () => [codex.key, claude.key],
+      querySelector: selector => globals[selector],
       addEventListener: (event, listener) => { listeners[event] = listener; },
     },
   });
   vm.runInContext(source, context);
   await new Promise(resolve => setImmediate(resolve));
   return {
-    codex, claude, globals, calls,
-    click: (view, action) => listeners.click({ target: { closest: () => ({ dataset: { action }, closest: () => view?.card }) } }),
-    submit: view => listeners.submit({ target: view.editor, preventDefault() {} }),
+    codex, claude, globals, calls, editor, key,
+    click: (view, action) => listeners.click({ target: { closest: () => ({ dataset: { action },
+      closest: selector => selector === '[data-client]' ? view?.card : null }) } }),
+    submit: () => listeners.submit({ target: form, preventDefault() {} }),
   };
 }
 
-test('the card only shows its Key editor after an explicit action and cancellation clears the draft', async () => {
+test('a single configuration editor opens on demand and cancels without retaining the draft', async () => {
   const view = await boot();
-  assert.equal(view.codex.editor.hidden, true);
-  assert.equal(view.claude.editor.hidden, true);
+  assert.equal(view.editor.open, false);
   await view.click(view.codex, 'apply');
-  assert.equal(view.codex.editor.hidden, false);
-  assert.equal(view.claude.editor.hidden, true);
+  assert.equal(view.editor.open, true);
+  assert.equal(view.editor.dataset.client, 'codex');
   assert.equal(view.calls.some(call => call.command === 'operate'), false);
-  view.codex.key.value = 'unsaved';
-  await view.click(view.codex, 'cancel_key_edit');
-  assert.equal(view.codex.editor.hidden, true);
-  assert.equal(view.codex.key.value, '');
+  view.key.value = 'unsaved';
+  await view.click(null, 'cancel_key_edit');
+  assert.equal(view.editor.open, false);
+  assert.equal(view.key.value, '');
+  await view.click(view.claude, 'apply');
+  assert.equal(view.editor.dataset.client, 'claude');
+  assert.equal(view.key.value, '');
 });
 
 async function apply(options) {
   const view = await boot(options);
   await view.click(view.codex, 'apply');
-  await view.click(view.claude, 'apply');
-  view.codex.key.value = 'codex-fixture';
-  view.claude.key.value = 'claude-fixture';
-  await view.submit(view.codex);
+  if (!options?.saved) view.key.value = 'codex-fixture';
+  await view.submit();
   return view;
 }
 
-test('applying one card submits and clears only its own Key editor', async () => {
+test('a committed configuration closes the editor and shows its pending restart and masked Key', async () => {
   const view = await apply();
   const { args } = view.calls.find(call => call.command === 'operate');
   assert.equal(args.client, 'codex');
   assert.equal(args.key, 'codex-fixture');
-  assert.equal(view.codex.editor.hidden, true);
-  assert.equal(view.codex.key.value, '');
-  assert.equal(view.claude.editor.hidden, false);
-  assert.equal(view.claude.key.value, 'claude-fixture');
-});
-
-test('a committed configuration with a pending restart displays its true state and masked Key', async () => {
-  const view = await apply();
+  assert.equal(view.editor.open, false);
+  assert.equal(view.key.value, '');
   assert.match(view.codex.status.textContent, /待重启/);
   assert.match(view.codex.credential.textContent, /A001/);
-  assert.match(view.codex.message.textContent, /仍在运行/);
+  assert.equal(view.claude.credential.textContent, '');
+});
+
+test('editing an existing configuration can keep the stored Key', async () => {
+  const view = await apply({ saved: true });
+  assert.equal(view.calls.find(call => call.command === 'operate').args.key, null);
 });
 
 test('a refresh failure leaves the completed action result visible', async () => {
   const view = await apply({ refreshFails: true });
-  assert.match(view.codex.status.textContent, /待重启/);
-  assert.match(view.codex.message.textContent, /仍在运行/);
+  assert.equal(view.codex.status.textContent, '待重启');
+  assert.equal(view.codex.note.textContent, '待重启');
   assert.match(view.globals['#global-status'].textContent, /fixture-status-unavailable/);
+});
+
+test('download authority uses the stored Key and the same button opens the prepared installer', async () => {
+  const view = await boot({ saved: true });
+  await view.click(view.codex, 'prepare_installer');
+  const { args } = view.calls.find(call => call.command === 'prepare_installer');
+  assert.equal(args.client, 'codex');
+  assert.equal(args.key, null);
+  assert.equal(view.editor.open, false);
+  await view.click(view.codex, 'prepare_installer');
+  assert.equal(view.calls.find(call => call.command === 'launch_installer').args.client, 'codex');
+});
+
+test('a failed download remains a card status and does not reopen the Key editor', async () => {
+  const view = await boot({ saved: true, downloadFails: true });
+  await view.click(view.codex, 'prepare_installer');
+  assert.equal(view.codex.note.textContent, '下载或安装失败');
+  assert.equal(view.editor.open, false);
 });
 
 test('startup reports an available update without installing it', async () => {
   const view = await boot({ update: { state: 'available', version: '0.1.6', message: '可更新到 0.1.6' } });
   assert.equal(view.calls.filter(call => call.command === 'check_update').length, 1);
   assert.equal(view.calls.some(call => call.command === 'install_update'), false);
-  assert.equal(view.globals['#app-version'].textContent, 'v0.1.5');
+  assert.match(view.globals['#app-version'].textContent, /^v\d+\.\d+\.\d+$/);
   assert.equal(view.globals['[data-action="install_update"]'].hidden, false);
   assert.equal(view.globals['[data-action="install_update"]'].title, '更新到 v0.1.6');
   assert.equal(view.globals['#update-status'].textContent, '');

@@ -9,10 +9,11 @@
 - `INSTALLER_PUBLIC_ORIGIN` 为桌面可访问的 HTTPS 源站地址，例如 `https://installers.example.com`。
 - `INSTALLER_CATALOG_FILE` 指向审核后的目录 JSON。未填写时服务使用空目录，空目录的授权和下载入口返回 404。
 - `INSTALLER_INTERNAL_BEARER_TOKEN` 为 Gateway 与下载服务共享的独立凭据。启用任何资产时必填，使用随机生成的至少 32 字符 Bearer 凭据，由服务端密钥配置注入。
-- `INSTALLER_UPSTREAM_PROXY_ORIGIN` 为受控代理的源站地址，例如 `https://proxy.example.com:8443`。启用任何资产时必填。跨主机必须使用 HTTPS。仅同机 `127.0.0.1` 或 `[::1]` 的受控代理可使用 HTTP。代理需允许对已审核的厂商域名建立 HTTPS 隧道。
+- `INSTALLER_UPSTREAM_PROXY_ORIGIN` 为取包代理的源站地址，例如 `https://proxy.example.com:8443`。在服务从厂商取包的模式下，启用资产时必填。跨主机使用 HTTPS，同机 `127.0.0.1` 或 `[::1]` 的受控代理可使用 HTTP。代理需允许对已审核的厂商域名建立 HTTPS 隧道。
 - `INSTALLER_UPSTREAM_PROXY_USERNAME` 和 `INSTALLER_UPSTREAM_PROXY_PASSWORD` 成对配置为代理的 Basic 认证凭据。安装包票据和 Gateway 凭据仅在服务的入站端使用，代理凭据仅发往配置的代理。
 - 与现有阿里云 sing-box 同机时，可设置 `INSTALLER_UPSTREAM_PROXY_ORIGIN=socks5h://127.0.0.1:2080`，代理用户名和密码留空。此模式仅接受显式端口的回环地址，下载服务通过本机 sing-box 访问目录内的厂商地址。
 - `INSTALLER_CACHE_ROOT` 为可选的、由服务账号独占的预建目录。默认使用系统临时目录。服务在其中创建专用缓存目录，正常停止时清理。异常终止后，可在确认进程退出后清理其遗留的缓存目录。
+- `INSTALLER_APPROVED_ASSET_ROOT` 为可选的绝对目录。已核验的文件按 `<小写 SHA-256>.installer` 命名，部署时由发布账号管理并向下载进程提供只读访问。服务先校验文件长度和摘要再提供下载，缺失或不匹配时返回 502。此模式可以省略上游代理配置，客户请求只读取已核验的文件。
 - `INSTALLER_LISTEN_HOST` 和 `INSTALLER_LISTEN_PORT` 可为私有入口调整绑定地址。每套入口运行一个进程，令牌、额度与缓存都由该进程管理。重启会使已签发的票据失效。
 
 ## 审核安装包

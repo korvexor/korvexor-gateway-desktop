@@ -58,3 +58,12 @@ fn grants_require_a_valid_platform_identity_and_matching_file_type() {
     suspect.filename = "Claude.exe".into();
     assert!(suspect.validate("claude", "windows", "x64").is_err());
 }
+
+#[test]
+fn a_missing_installer_or_download_permission_has_an_official_fallback() {
+    use gateway_desktop::installers::installer_authorization_failure;
+
+    assert!(installer_authorization_failure(404).contains("官方下载"));
+    assert!(installer_authorization_failure(503).contains("官方下载"));
+    assert!(installer_authorization_failure(403).contains("未获得下载授权"));
+}

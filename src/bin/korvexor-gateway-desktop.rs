@@ -66,7 +66,10 @@ async fn operate(
         let _guard = guard;
         let mut desktop = desktop.lock().map_err(|_| "桌面服务不可用")?;
         match action.as_str() {
-            "apply" => desktop.apply(client, key.as_deref().ok_or("请输入 Gateway API Key")?),
+            "apply" => match key.as_deref() {
+                Some(key) => desktop.apply(client, key),
+                None => desktop.apply_using_saved_key(client),
+            },
             "restore" => desktop.restore(client),
             "restart" => Ok(desktop.restart(client)),
             "test_key" => desktop.test_key(client),

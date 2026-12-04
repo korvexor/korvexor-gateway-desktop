@@ -1,0 +1,229 @@
+name: Release desktop preview
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version already committed on main, for example 0.1.8
+        required: true
+        type: string
+      probe_only:
+        description: Verify the two upload and publish identities without building or publishing
+        default: true
+        type: boolean
+
+concurrency:
+  group: desktop-preview-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: python3 -B tests/desktop-preview-release.py
+      - name: Verify source and version
+        id: plan
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: python3 -B scripts/desktop-preview-release.py "$REQUESTED_VERSION" plan
+
+  probe:
+    if: inputs.probe_only
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      matrix:
+        environment: [desktop-preview-upload, desktop-preview-publish]
+    environment: ${{ matrix.environment }}
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check release identity
+        run: python3 -B scripts/desktop-preview-release.py "$VERSION" probe
+
+  windows:
+    if: "!inputs.probe_only"
+    needs: plan
+    runs-on: windows-2025
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      id-token: write
+    environment: desktop-preview-upload
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - name: Check upload intake
+        run: python -B scripts/desktop-preview-release.py $env:VERSION probe
+      - name: Test desktop
+        run: |
+          rustup update stable --no-self-update
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup default stable
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --features live --all-targets
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node --test tests/ui.mjs tests/key-state-ui.mjs tests/windows-package.mjs
+      - name: Install pinned WiX with the custom action SDK
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'wix314-binaries.zip'
+          $wix = Join-Path $env:RUNNER_TEMP 'preview-wix314'
+          Invoke-WebRequest -Uri 'https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip' -OutFile $archive -TimeoutSec 90
+          $expected = '6ac824e1642d6f7277d0ed7ea09411a508f6116ba6fae0aa5f2c7daa2ff43d31'
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) {
+            throw 'WiX distribution SHA-256 mismatch.'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $wix
+          "PREVIEW_WIX=$wix" >> $env:GITHUB_ENV
+      - name: Build and sign complete Windows installer
+        run: |
+          .\scripts\build-windows-msi.ps1 -WixDirectory $env:PREVIEW_WIX
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $msi = Join-Path $metadata.target_directory "windows-msi/korvexor-gateway-desktop-$env:VERSION-windows-x64.msi"
+          $installer = New-Object -ComObject WindowsInstaller.Installer
+          $database = $installer.OpenDatabase($msi, 0)
+          $query = $database.OpenView('SELECT `Value` FROM `Property` WHERE `Property` = ''ProductVersion''')
+          try {
+            $query.Execute()
+            if ($query.Fetch().StringData(1) -ne $env:VERSION) { throw 'MSI ProductVersion mismatch.' }
+          } finally {
+            $query.Close()
+            [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($query)
+            [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($database)
+            [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($installer)
+          }
+          $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -File |
+            Sort-Object { [version] $_.Directory.Parent.Name } -Descending | Select-Object -First 1
+          if (!$signtool) { throw 'The Windows SDK Signtool is missing.' }
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Korvexor Gateway Desktop Preview' -CertStoreLocation 'Cert:\CurrentUser\My' -KeyAlgorithm RSA -KeyLength 3072 -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(2)
+          try {
+            & $signtool.FullName sign /fd SHA256 /sha1 $cert.Thumbprint $msi
+            if ($LASTEXITCODE) { throw 'Windows preview signing failed.' }
+            $signature = Get-AuthenticodeSignature -LiteralPath $msi
+            if ($signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint -or
+                ($signature.Status -ne 'Valid' -and $signature.StatusMessage -notmatch 'root certificate which is not trusted')) {
+              throw 'Windows preview signature verification failed.'
+            }
+          } finally {
+            Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey
+          }
+          "PREVIEW_MSI=$msi" >> $env:GITHUB_ENV
+      - name: Test installation and removal in the ephemeral runner
+        run: .\scripts\test-windows-msi.ps1 -Msi $env:PREVIEW_MSI -WixDirectory $env:PREVIEW_WIX
+      - name: Transfer Windows installer directly to release intake
+        run: python -B scripts/desktop-preview-release.py $env:VERSION upload windows-x64 $env:PREVIEW_MSI
+
+  macos:
+    if: "!inputs.probe_only"
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      id-token: write
+    environment: desktop-preview-upload
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            arch: arm64
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            arch: x86_64
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      ARCH: ${{ matrix.arch }}
+      APPLE_SIGNING_IDENTITY: "-"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - name: Check upload intake
+        run: python3 -B scripts/desktop-preview-release.py "$VERSION" probe
+      - name: Test desktop
+        shell: bash
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add "$TARGET"
+          cargo test --locked --features live --all-targets
+          node --test tests/ui.mjs tests/key-state-ui.mjs
+      - name: Build complete macOS disk image
+        run: npx --yes --package @tauri-apps/cli@2.13.0 tauri build --features live --target "$TARGET" --bundles app,dmg --ci -- --locked
+      - name: Verify mounted app and transfer disk image directly to release intake
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -- "target/$TARGET/release/bundle/dmg"/*.dmg
+          test "$#" -eq 1
+          image="$1"
+          hdiutil verify "$image"
+          mount=$(mktemp -d)
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$image"
+          trap 'hdiutil detach "$mount"; rmdir "$mount"' EXIT
+          app="$mount/Korvexor Gateway.app"
+          plist="$app/Contents/Info.plist"
+          binary=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$plist")
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$plist")" = com.korvexor.gateway-desktop
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$plist")" = "$VERSION"
+          test "$(/usr/libexec/PlistBuddy -c 'Print LSMinimumSystemVersion' "$plist")" = 14.0
+          test "$(lipo -archs "$app/Contents/MacOS/$binary")" = "$ARCH"
+          codesign --verify --deep --strict "$app"
+          rc=0
+          "$app/Contents/MacOS/$binary" --credential invalid || rc=$?
+          test "$rc" -eq 2
+          python3 -B scripts/desktop-preview-release.py "$VERSION" upload "macos-$ARCH" "$image"
+
+  publish:
+    if: "!inputs.probe_only"
+    needs: [plan, windows, macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: write
+      id-token: write
+    environment: desktop-preview-publish
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify complete public installers and publish the link-only preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/desktop-preview-release.py "$VERSION" finalize

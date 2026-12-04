@@ -1,6 +1,6 @@
 # Gateway 桌面工具在线更新
 
-带有更新渠道配置的 Windows x64 MSI 版和 macOS 应用可在工具内检查和安装新版本。Windows 交给当前用户的 MSI 安装流程，工具退出后等待安装完成，再从快捷方式重新打开。macOS 替换应用包后重新启动。已安装但尚未启用渠道的版本需先手动安装启用渠道的版本。
+带有更新渠道配置的 Windows x64 MSI 版和 macOS 应用可在工具内检查和安装新版本。Windows 将更新交给计算机范围的 MSI 安装流程，安装完成后从快捷方式重新打开。macOS 替换应用包后重新启动。已安装但尚未启用渠道的版本需先手动安装启用渠道的版本。
 
 更新配置随应用编译。默认构建的地址和公钥为空，工具显示「此版本或安装方式暂未启用在线更新」。Windows ZIP 和隔离开发模式也显示此状态。上线前需要授权的 HTTPS 入口、外部产物接收端、发布签名密钥和两个平台的验收记录。
 
@@ -24,7 +24,7 @@
 
 ### Windows x64
 
-以现有 WiX 脚本打包，沿用当前用户安装路径和 MSI 升级标识。读取渠道配置到此构建进程的 `TAURI_CONFIG`。对最终字节签 Tauri 更新签名，若使用 Authenticode，先完成 Authenticode 签名并验签。
+以现有 WiX 脚本打包。计算机范围的 MSI 升级保留原安装路径。使用 0.1.6 或更早的当前用户版时，先恢复已配置的客户端，再卸载旧版并手动安装新版。读取渠道配置到此构建进程的 `TAURI_CONFIG`。对最终字节签 Tauri 更新签名，若使用 Authenticode，先完成 Authenticode 签名并验签。
 
 ```powershell
 $version = (Get-Content -Raw tauri.conf.json | ConvertFrom-Json).version

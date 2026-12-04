@@ -2,26 +2,30 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 
-test('Windows MSI uses a per-user application directory and owns its shortcut', async () => {
+test('Windows MSI uses the native Program Files directory and machine registration', async () => {
   const project = await readFile(new URL('../packaging/windows/gateway-desktop.wxs', import.meta.url), 'utf8')
     .catch(() => '');
-  assert.match(project, /InstallScope="perUser"/);
-  assert.match(project, /Id="LocalAppDataFolder"/);
-  assert.match(project, /Name="Programs"/);
+  assert.match(project, /InstallScope="perMachine"/);
+  assert.match(project, /<Directory Id="ProgramFiles64Folder">\s*<Directory Id="INSTALLDIR" Name="Korvexor Gateway"/);
+  assert.match(project, /<RegistryValue Root="HKLM" Key="Software\\Korvexor\\GatewayDesktop\\Installer"\s*Name="InstallPath"/);
   assert.match(project, /<File Id="GatewayDesktopExe"/);
-  assert.match(project, /<Shortcut[^>]+Target="\[#GatewayDesktopExe\]"/);
+  assert.match(project, /<Shortcut[^>]+Target="\[INSTALLDIR\]korvexor-gateway-desktop\.exe"/);
   assert.match(project, /<Feature[\s\S]*<ComponentRef Id="ApplicationFiles"/);
 });
 
-test('Windows MSI guides setup through a fixed-path wizard and offers removal from Start', async () => {
+test('Windows MSI offers a directory picker on fresh installs and interactive removal from Windows', async () => {
   const project = await readFile(new URL('../packaging/windows/gateway-desktop.wxs', import.meta.url), 'utf8');
   const wizard = await readFile(new URL('../packaging/windows/gateway-desktop-ui.wxs', import.meta.url), 'utf8')
     .catch(() => '');
   assert.match(project, /<UIRef Id="GatewayDesktopUI"/);
   assert.match(project, /Target="\[System64Folder\]msiexec\.exe"[^>]*Arguments="\/x \[ProductCode\] \/qf"/);
-  assert.match(wizard, /Dialog="WelcomeDlg" Control="Next"[^>]*Value="GatewayInstallDlg"/);
+  assert.match(project, /Name="UninstallString"[^>]*\/x \[ProductCode\] \/qf/);
+  assert.match(wizard, /Dialog="WelcomeDlg" Control="Next"[^>]*Value="InstallDirDlg"[^>]*>NOT Installed AND NOT EXISTING_INSTALLDIR/);
+  assert.match(wizard, /Dialog="InstallDirDlg" Control="ChangeFolder"[^>]*Value="BrowseDlg"/);
   assert.match(wizard, /\[INSTALLDIR\]/);
-  assert.doesNotMatch(wizard, /BrowseDlg|PathEdit/);
+  assert.match(project, /<Property Id="WIXUI_INSTALLDIR" Value="INSTALLDIR"/);
+  assert.match(project, /Action="ValidateGatewayInstallDirectory" After="CostFinalize"/);
+  assert.match(wizard, /Dialog="InstallDirDlg" Control="Next"[^>]*Value="CheckGatewayInstallDirectory"/);
 });
 
 test('Windows MSI only commits cleanup after an interactive removal with explicit consent', async () => {
@@ -33,4 +37,15 @@ test('Windows MSI only commits cleanup after an interactive removal with explici
   assert.match(wizard, /<Publish Property="GATEWAY_REMOVE_DATA" Value="1">GatewayCleanupChoice = "1" AND GatewayDataCanBeRemoved = "1"<\/Publish>/);
   assert.match(project, /Id="RemoveGatewayData"[^>]*Execute="commit"[^>]*Impersonate="yes"/);
   assert.match(project, /Action="RemoveGatewayData" Before="InstallFinalize">\s*Installed AND REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE AND UILevel = 5 AND GATEWAY_REMOVE_DATA = "1"/);
+  assert.match(project, /Value="UserSid=\[GATEWAY_CLEANUP_USER\]"/);
+  const action = await readFile(new URL('../packaging/windows/gateway-data-actions.cs', import.meta.url), 'utf8');
+  assert.match(action, /CredDeleteW/);
+  assert.match(action, /client \+ "-transaction-backup"/);
+});
+
+test('Windows MSI directs legacy per-user installs through explicit scope migration', async () => {
+  const project = await readFile(new URL('../packaging/windows/gateway-desktop.wxs', import.meta.url), 'utf8');
+  assert.match(project, /Id="LegacyInstallPath" Root="HKCU"/);
+  assert.match(project, /Installed OR NOT LEGACY_INSTALLDIR/);
+  assert.match(project, /Installed OR NOT EXISTING_INSTALLDIR OR WIX_UPGRADE_DETECTED OR WIX_DOWNGRADE_DETECTED/);
 });

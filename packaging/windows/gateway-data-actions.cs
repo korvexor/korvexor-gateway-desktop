@@ -4,6 +4,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
 using Microsoft.Deployment.WindowsInstaller;
 using Microsoft.Win32;
@@ -19,14 +20,24 @@ public static class GatewayDataActions
     [CustomAction]
     public static ActionResult CheckGatewayData(Session session)
     {
-        session["GatewayDataCanBeRemoved"] = Run(session, false, session["UserSID"]) ? "1" : "";
+        string userSid = session["UserSID"];
+        bool allowed = Run(session, false, userSid);
+        session["GatewayDataCanBeRemoved"] = allowed ? "1" : "";
+        session["GATEWAY_CLEANUP_USER"] = allowed ? userSid : "";
         return ActionResult.Success;
     }
 
     [CustomAction]
     public static ActionResult RemoveGatewayData(Session session)
     {
-        Run(session, true, session.CustomActionData["UserSid"]);
+        if (!Run(session, true, session.CustomActionData["UserSid"]))
+        {
+            using (var warning = new Record(0))
+            {
+                warning.FormatString = "Gateway Desktop was uninstalled, but some local data or saved Gateway keys may remain. Reinstall the application and resolve any connected client or pending recovery before retrying cleanup.";
+                session.Message(InstallMessage.User | (InstallMessage)MessageIcon.Warning, warning);
+            }
+        }
         return ActionResult.Success;
     }
 
@@ -44,19 +55,20 @@ public static class GatewayDataActions
             // Deny concurrent lifecycle changes using the same Windows file lock as Desktop.
             using (FileStream operation = LockDesktopOperation(roaming))
             {
-                if (!CanRemoveFiles(roaming, local, codex) || HasClaudePolicy(userSid) || HasGatewayCredential())
+                if (!CanRemoveFiles(roaming, local, codex) || HasClaudePolicy(userSid))
                 {
                     session.Log("Gateway Desktop retained local data because its safe removal could not be verified.");
                     return false;
                 }
                 if (!remove) return true;
 
+                RemoveGatewayCredentials(DeleteCredential);
                 RemoveData(roaming, local, operation != null);
             }
             if (OperationFileIsPresent(roaming))
                 File.Delete(Path.Combine(roaming, OperationLock));
             RemoveEmptyFolder(roaming);
-            session.Log("Gateway Desktop removed its local data.");
+            session.Log("Gateway Desktop removed its local data and saved Gateway keys.");
             return true;
         }
         catch (Exception error)
@@ -132,9 +144,7 @@ public static class GatewayDataActions
         {
             if (Attributes(Path.Combine(codex, ".korvexor-desktop.json")).HasValue) return false;
             string config = Path.Combine(codex, "config.toml");
-            if (Attributes(config).HasValue &&
-                File.ReadAllText(config).IndexOf("korvexor", StringComparison.OrdinalIgnoreCase) >= 0)
-                return false;
+            if (Attributes(config).HasValue && ReferencesGateway(File.ReadAllText(config))) return false;
         }
         if (IsDirectory(roaming))
         {
@@ -161,6 +171,21 @@ public static class GatewayDataActions
         return true;
     }
 
+    private static bool ReferencesGateway(string config)
+    {
+        // Product references are provider keys, URLs or executable paths, so a standalone
+        // INI-style comment cannot be a valid reference even in a multiline TOML value.
+        string source = Regex.Replace(config, @"(?m)^[ \t]*#[^\r\n]*", "");
+        // TOML basic strings may encode the app's name or helper with Unicode escapes or line continuations.
+        string expanded = Regex.Replace(source, @"\\(u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})", match =>
+        {
+            uint codepoint = Convert.ToUInt32(match.Value.Substring(2), 16);
+            return codepoint < 128 ? ((char)codepoint).ToString() : match.Value;
+        });
+        expanded = Regex.Replace(expanded, @"\\[ \t]*\r?\n[ \t\r\n]*", "");
+        return expanded.IndexOf("korvexor", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
     private static bool IsDirectoryOrMissing(string path)
     {
         FileAttributes? attributes = Attributes(path);
@@ -170,11 +195,11 @@ public static class GatewayDataActions
     private static bool RestoredRecord(string path)
     {
         var record = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(File.ReadAllText(path));
-        // Match only the fully settled record written by Desktop after restoration.
+        // An idle transaction can have past verification metadata even after its client was manually disconnected.
         return record != null && record.Count == 4 &&
             Equals(record["phase"], "idle") &&
             (Equals(record["restart"], "completed") || Equals(record["restart"], "not_required")) &&
-            Equals(record["manual_import_confirmed"], false) && record["verification"] == null;
+            Equals(record["manual_import_confirmed"], false) && record.ContainsKey("verification");
     }
 
     private static void CheckTree(string directory)
@@ -223,7 +248,7 @@ public static class GatewayDataActions
         using (RegistryKey policy = root.OpenSubKey(PolicyPath))
         {
             if (policy == null) return false;
-            foreach (string name in new[] { "inferenceCredentialHelper", "inferenceCredentialHelperWindows" })
+            foreach (string name in new[] { "inferenceCredentialHelper", "inferenceCredentialHelperWindows", "inferenceGatewayBaseUrl" })
             {
                 object value = policy.GetValue(name);
                 if (value != null && (!(value is string) ||
@@ -234,32 +259,24 @@ public static class GatewayDataActions
         }
     }
 
-    private static bool HasGatewayCredential()
+    internal static void RemoveGatewayCredentials(Action<string> delete)
     {
         foreach (string client in Clients)
         {
-            if (HasCredential(client) || HasCredential(client + "-transaction-backup")) return true;
+            delete(client + "." + AppId);
+            delete(client + "-transaction-backup" + "." + AppId);
         }
-        return false;
     }
 
-    private static bool HasCredential(string account)
+    private static void DeleteCredential(string target)
     {
-        IntPtr credential;
         // keyring's Windows backend uses user.service as the generic credential target.
-        if (CredRead(account + "." + AppId, 1, 0, out credential))
-        {
-            CredFree(credential);
-            return true;
-        }
-        return Marshal.GetLastWin32Error() != 1168; // ERROR_NOT_FOUND
+        if (!CredDelete(target, 1, 0) && Marshal.GetLastWin32Error() != 1168) // ERROR_NOT_FOUND
+            throw new IOException("Windows Credential Manager could not remove a Gateway key");
     }
 
-    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "CredReadW")]
-    private static extern bool CredRead(string target, uint type, uint flags, out IntPtr credential);
-
-    [DllImport("advapi32.dll")]
-    private static extern void CredFree(IntPtr credential);
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true, EntryPoint = "CredDeleteW")]
+    private static extern bool CredDelete(string target, uint type, uint flags);
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode, EntryPoint = "SHGetFolderPathW")]
     private static extern int SHGetFolderPath(IntPtr window, int folder, IntPtr token, uint flags, StringBuilder path);

@@ -26,17 +26,28 @@ async function boot({ refreshFails = false, saved = false, downloadFails = false
   const keyError = element();
   const keySubmit = element();
   const cancel = element();
+  const editorDownload = element();
+  const statusButtons = new Map(['copy_profile', 'confirm_import', 'confirm_restore', 'download', 'close_status']
+    .map(action => [`[data-action="${action}"]`, element()]));
+  const statusDialog = element({ open: false,
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+    querySelectorAll: () => Array.from(statusButtons.values()),
+    querySelector: selector => statusButtons.get(selector) ?? globals[selector],
+  });
   const form = { closest: () => form };
   const editor = element({ open: false, callbacks: {},
     showModal() { this.open = true; },
     close() { this.open = false; this.callbacks.close?.(); },
     addEventListener(event, listener) { this.callbacks[event] = listener; },
-    querySelector: selector => selector === '[data-action="cancel_key_edit"]' ? cancel : null,
+    querySelector: selector => ({ '[data-action="cancel_key_edit"]': cancel, '[data-action="download"]': editorDownload })[selector],
   });
   const globals = {
     '#sandbox': element({ hidden: true }), '#global-status': element(), '#app-version': element(),
     '#update-status': element(), '[data-action="install_update"]': element({ hidden: true }),
     '#key-editor': editor, '#client-key': key, '#key-submit': keySubmit, '#key-error': keyError,
+    '#client-status': statusDialog, '#client-status-title': element(), '#client-status-detail': element(),
+    '#client-profile': element(), '#profile-path': element(),
     '[data-client="codex"]': codex.card, '[data-client="claude"]': claude.card,
   };
   const listeners = {};
@@ -58,6 +69,7 @@ async function boot({ refreshFails = false, saved = false, downloadFails = false
       if (command === 'prepare_installer') return downloadFails
         ? { phase: 'failed', message: '当前暂无安装包，可使用官方下载。' } : { phase: 'ready', message: '下载成功。' };
       if (command === 'launch_installer') return { phase: 'waiting', message: '请完成安装。' };
+      if (command === 'open_download') return;
       if (inspections++ === 0) return { sandbox: false, clients: [initial, other] };
       if (refreshFails) throw new Error('fixture-status-unavailable');
       return { sandbox: false, clients: [{ ...initial, configured: true, configuration_state: 'configured',
@@ -71,9 +83,11 @@ async function boot({ refreshFails = false, saved = false, downloadFails = false
   vm.runInContext(source, context);
   await new Promise(resolve => setImmediate(resolve));
   return {
-    codex, claude, globals, calls, editor, key,
-    click: (view, action) => listeners.click({ target: { closest: () => ({ dataset: { action },
-      closest: selector => selector === '[data-client]' ? view?.card : null }) } }),
+    codex, claude, globals, calls, editor, key, statusDialog, statusButtons, editorDownload,
+    click: (view, action, dialog) => listeners.click({ target: { closest: () => ({ dataset: { action },
+      closest: selector => selector === '[data-client]' ? view?.card :
+        selector === '#client-status' && dialog === statusDialog ? statusDialog :
+          selector === '#key-editor' && dialog === editor ? editor : null }) } }),
     submit: () => listeners.submit({ target: form, preventDefault() {} }),
   };
 }
@@ -140,8 +154,34 @@ test('download authority uses the stored Key and the same button opens the prepa
 test('a failed download remains a card status and does not reopen the Key editor', async () => {
   const view = await boot({ saved: true, downloadFails: true });
   await view.click(view.codex, 'prepare_installer');
-  assert.equal(view.codex.note.textContent, '下载或安装失败');
+  assert.equal(view.codex.note.textContent, '下载未完成');
   assert.equal(view.editor.open, false);
+  assert.equal(view.statusDialog.open, true);
+  assert.match(view.globals['#client-status-detail'].textContent, /暂无安装包/);
+  assert.equal(view.statusButtons.get('[data-action="download"]').hidden, false);
+  await view.click(null, 'download', view.statusDialog);
+  assert.equal(view.statusDialog.open, false);
+  assert.equal(view.calls.find(call => call.command === 'open_download').args.client, 'codex');
+  assert.equal('key' in view.calls.find(call => call.command === 'open_download').args, false);
+});
+
+test('the official install route needs no Key even when the Key editor opens first', async () => {
+  const view = await boot();
+  await view.click(view.codex, 'prepare_installer');
+  assert.equal(view.editorDownload.hidden, false);
+  await view.click(null, 'download', view.editor);
+  assert.equal(view.editor.open, false);
+  assert.deepEqual(view.calls.filter(call => call.command.includes('download')).map(call => call.command),
+    ['open_download']);
+});
+
+test('a pending manual restart immediately explains why the client is still running', async () => {
+  const view = await boot({ saved: true });
+  await view.click(view.codex, 'restart');
+  assert.equal(view.codex.note.textContent, '待重启');
+  assert.equal(view.statusDialog.open, true);
+  assert.match(view.globals['#client-status-detail'].textContent, /客户端仍在运行/);
+  assert.equal(view.statusButtons.get('[data-action="download"]').hidden, true);
 });
 
 test('startup reports an available update without installing it', async () => {

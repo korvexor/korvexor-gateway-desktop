@@ -1,29 +1,40 @@
 param(
     [Parameter(Mandatory)][string] $Msi,
     [string] $OlderMsi,
+    [string] $LegacyMsi,
+    [string] $SameVersionMsi,
     [string] $WixDirectory = (Join-Path $env:LOCALAPPDATA 'tauri/WixTools314')
 )
 
 $ErrorActionPreference = 'Stop'
 $package = (Resolve-Path -LiteralPath $Msi).Path
 $previousPackage = if ($OlderMsi) { (Resolve-Path -LiteralPath $OlderMsi).Path }
+$legacyPackage = if ($LegacyMsi) { (Resolve-Path -LiteralPath $LegacyMsi).Path }
+$sameVersionPackage = if ($SameVersionMsi) { (Resolve-Path -LiteralPath $SameVersionMsi).Path }
 $activePackage = $package
 $repo = Split-Path -Parent $PSScriptRoot
-$markerKey = 'HKCU:\Software\Korvexor\GatewayDesktop\Installer'
+$markerKey = 'HKLM:\Software\Korvexor\GatewayDesktop\Installer'
+$legacyKey = 'HKCU:\Software\Korvexor\GatewayDesktop\Installer'
+$appsKey = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\KorvexorGatewayDesktop'
 $shortcutName = 'Korvexor Gateway Desktop.lnk'
 $links = @(
-    (Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) $shortcutName)
-    (Join-Path ([Environment]::GetFolderPath('Programs')) $shortcutName)
+    (Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) $shortcutName)
+    (Join-Path ([Environment]::GetFolderPath('CommonPrograms')) $shortcutName)
 )
-$uninstallLink = Join-Path ([Environment]::GetFolderPath('Programs')) 'Uninstall Korvexor Gateway Desktop.lnk'
+$uninstallLink = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Uninstall Korvexor Gateway Desktop.lnk'
 $allLinks = @($links) + $uninstallLink
-if ((Get-ItemProperty -LiteralPath $markerKey -ErrorAction SilentlyContinue).InstallPath -or
+$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'Run this machine-wide MSI verification from an elevated PowerShell.'
+}
+if ((Test-Path -LiteralPath $markerKey) -or (Test-Path -LiteralPath $appsKey) -or
+    (Get-ItemProperty -LiteralPath $legacyKey -ErrorAction SilentlyContinue).InstallPath -or
     @($allLinks | Where-Object { Test-Path -LiteralPath $_ }).Count) {
     throw 'This verification needs a Windows account without the MSI edition installed.'
 }
 
 $testRoot = Join-Path $repo "target/msi-verification/$([Guid]::NewGuid())"
-$installed = Join-Path $testRoot 'target/release'
+$installed = Join-Path $env:ProgramFiles "Korvexor Gateway MSI test $([Guid]::NewGuid())"
 $blocker = Join-Path $testRoot 'blocked'
 $msiexec = Join-Path $env:SystemRoot 'System32/msiexec.exe'
 New-Item -ItemType Directory -Force -Path $testRoot | Out-Null
@@ -53,6 +64,7 @@ function Test-CleanupFixtures {
     Copy-Item -LiteralPath $dtf -Destination $testRoot
     @'
 using System;
+using System.Collections.Generic;
 using System.IO;
 
 static class GatewayDataFixtures
@@ -78,6 +90,8 @@ static class GatewayDataFixtures
         File.WriteAllText(record, "{\"phase\":\"idle\",\"restart\":\"completed\",\"manual_import_confirmed\":false,\"verification\":null}");
         File.WriteAllText(config, "model_provider = 'korvexor'");
         Check(!GatewayDataActions.CanRemoveFiles(roaming, local, codex), "active Codex integration without a journal");
+        File.WriteAllText(config, "model_provider = \"korve\\u0078or\"");
+        Check(!GatewayDataActions.CanRemoveFiles(roaming, local, codex), "escaped active Codex integration");
         File.WriteAllText(config, "model = 'unrelated'");
         File.WriteAllText(journal, "rollback fixture");
         Check(!GatewayDataActions.CanRemoveFiles(roaming, local, codex), "Codex rollback");
@@ -86,10 +100,18 @@ static class GatewayDataFixtures
         Check(!GatewayDataActions.CanRemoveFiles(roaming, local, codex), "Claude rollback record");
         File.Delete(policy);
 
+        File.WriteAllText(config, "# Previously tried Korvexor\nmodel = 'unrelated'");
         Check(GatewayDataActions.CanRemoveFiles(roaming, local, codex), "settled local data");
+        var targets = new List<string>();
+        GatewayDataActions.RemoveGatewayCredentials(targets.Add);
+        Check(targets.Count == 4 &&
+              targets.Contains("codex.com.korvexor.gateway-desktop") &&
+              targets.Contains("claude.com.korvexor.gateway-desktop") &&
+              targets.Contains("codex-transaction-backup.com.korvexor.gateway-desktop") &&
+              targets.Contains("claude-transaction-backup.com.korvexor.gateway-desktop"), "exact credential targets");
         GatewayDataActions.RemoveData(roaming, local, false);
         Check(!Directory.Exists(roaming) && !Directory.Exists(local), "app-owned directories removed");
-        Check(File.ReadAllText(config) == "model = 'unrelated'", "Codex config unchanged");
+        Check(File.ReadAllText(config) == "# Previously tried Korvexor\nmodel = 'unrelated'", "Codex config unchanged");
         return 0;
     }
 
@@ -108,6 +130,24 @@ static class GatewayDataFixtures
 Push-Location -LiteralPath $repo
 try {
     Test-CleanupFixtures
+    if ($legacyPackage) {
+        $legacyDirectory = Join-Path $testRoot 'legacy-install'
+        $result = Invoke-TestInstaller '/i' (Join-Path $testRoot 'legacy-install.log') $legacyDirectory $legacyPackage
+        if ($result -ne 0) { throw "Legacy MSI fixture installation failed with $result." }
+        try {
+            $migrationLog = Join-Path $testRoot 'migration-blocked.log'
+            $migrationPackage = if ($sameVersionPackage) { $sameVersionPackage } else { $package }
+            $result = Invoke-TestInstaller '/i' $migrationLog $installed $migrationPackage
+            if ($result -ne 1603 -or
+                !(Select-String -LiteralPath $migrationLog -SimpleMatch 'A previous per-user Korvexor Gateway Desktop is installed' -Quiet) -or
+                (Test-Path -LiteralPath $markerKey)) {
+                throw 'The machine installer did not require explicit legacy-scope migration.'
+            }
+        } finally {
+            $result = Invoke-TestInstaller '/x' (Join-Path $testRoot 'legacy-uninstall.log') -Installer $legacyPackage
+            if ($result -ne 0) { throw "Legacy fixture removal failed with $result." }
+        }
+    }
     $blocked = Invoke-TestInstaller '/i' (Join-Path $testRoot 'blocked.log') $blocker
     if ($blocked -ne 1603) {
         throw "Expected a blocked installation to fail with 1603, got $blocked. Logs are in $testRoot."
@@ -119,15 +159,46 @@ try {
     if (!(Test-Path -LiteralPath $blocker -PathType Leaf)) {
         throw 'The failed installation changed the blocking file.'
     }
+    $writableProfile = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) "Korvexor MSI unsafe $([Guid]::NewGuid())"
+    $unsafeLog = Join-Path $testRoot 'writable-path.log'
+    $result = Invoke-TestInstaller '/i' $unsafeLog $writableProfile
+    if ($result -ne 1603 -or (Test-Path -LiteralPath $writableProfile) -or
+        (Test-Path -LiteralPath $markerKey) -or
+        !(Select-String -LiteralPath $unsafeLog -SimpleMatch 'Choose a dedicated folder on a local fixed drive' -Quiet)) {
+        throw 'The MSI did not reject a path writable by ordinary users.'
+    }
+    $junction = Join-Path $env:ProgramFiles "Korvexor MSI junction $([Guid]::NewGuid())"
+    $junctionTarget = Join-Path $testRoot 'junction-target'
+    New-Item -ItemType Directory -Path $junctionTarget | Out-Null
+    New-Item -ItemType Junction -Path $junction -Target $junctionTarget | Out-Null
+    try {
+        $junctionLog = Join-Path $testRoot 'junction-path.log'
+        $result = Invoke-TestInstaller '/i' $junctionLog $junction
+        if ($result -ne 1603 -or (Test-Path -LiteralPath $markerKey) -or
+            @(Get-ChildItem -LiteralPath $junctionTarget -Force).Count) {
+            throw 'The MSI did not reject directory junctions.'
+        }
+    } finally {
+        Remove-Item -LiteralPath $junction -Force
+    }
 
     if ($previousPackage) { $activePackage = $previousPackage }
     $result = Invoke-TestInstaller '/i' (Join-Path $testRoot 'install.log') $installed $activePackage
     if ($result -ne 0) {
         throw "MSI installation failed with $result. Logs are in $testRoot."
     }
+    if ($sameVersionPackage) {
+        $before = (Get-ItemProperty -LiteralPath $markerKey).ProductCode
+        $sameVersionLog = Join-Path $testRoot 'same-version.log'
+        $result = Invoke-TestInstaller '/i' $sameVersionLog -Installer $sameVersionPackage
+        if ($result -ne 1603 -or (Get-ItemProperty -LiteralPath $markerKey).ProductCode -ne $before -or
+            !(Select-String -LiteralPath $sameVersionLog -SimpleMatch 'This machine-wide version of Korvexor Gateway Desktop is already installed' -Quiet)) {
+            throw 'A second MSI with the installed machine version was not rejected.'
+        }
+    }
     if ($previousPackage) {
         $upgradeLog = Join-Path $testRoot 'upgrade.log'
-        $result = Invoke-TestInstaller '/i' $upgradeLog
+        $result = Invoke-TestInstaller '/i' $upgradeLog $writableProfile
         if ($result -ne 0) { throw "MSI upgrade failed with $result. Log is in $upgradeLog." }
         $activePackage = $package
         if (!(Select-String -LiteralPath $upgradeLog -SimpleMatch 'PROPERTY CHANGE: Adding WIX_UPGRADE_DETECTED property' -Quiet)) {
@@ -153,33 +224,20 @@ try {
         $uninstall.Arguments -notmatch '^/x \{[A-Fa-f0-9-]+\} /qf$') {
         throw 'The Start menu does not provide the full removal wizard.'
     }
-    $savedWebview = $env:WEBVIEW2_USER_DATA_FOLDER
-    try {
-        $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $testRoot 'shortcut-webview'
-        $application = Start-Process -FilePath $links[0] -PassThru -WindowStyle Hidden
-    } finally {
-        $env:WEBVIEW2_USER_DATA_FOLDER = $savedWebview
+    $marker = Get-ItemProperty -LiteralPath $markerKey
+    $nativeMsi = Get-ItemProperty -LiteralPath "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$($marker.ProductCode)"
+    $appsEntry = Get-ItemProperty -LiteralPath $appsKey
+    if ($marker.InstallPath.TrimEnd('\') -ne $installed -or $nativeMsi.WindowsInstaller -ne 1 -or
+        $nativeMsi.InstallLocation.TrimEnd('\') -ne $installed -or
+        $appsEntry.UninstallString -ne ('"' + $msiexec + '" /x ' + $marker.ProductCode + ' /qf')) {
+        throw 'The machine MSI registration or Windows Settings uninstall command is incorrect.'
     }
-    try {
-        $deadline = [DateTime]::UtcNow.AddSeconds(12)
-        do {
-            $application.Refresh()
-            if ($application.HasExited -or $application.MainWindowTitle -eq 'Korvexor Gateway') { break }
-            Start-Sleep -Milliseconds 200
-        } while ([DateTime]::UtcNow -lt $deadline)
-        if ($application.HasExited -or $application.MainWindowTitle -ne 'Korvexor Gateway') {
-            throw 'Opening the desktop shortcut did not launch the application window.'
-        }
-    } finally {
-        if (!$application.HasExited) {
-            $null = $application.CloseMainWindow()
-            if (!$application.WaitForExit(5000)) {
-                Stop-Process -Id $application.Id
-            }
-        }
-    }
-    node tests/windows-webview-smoke.mjs $exe
-    if ($LASTEXITCODE -ne 0) { throw 'The installed app did not pass the isolated WebView test.' }
+    # Run a copy outside the registered installation so Desktop never opens this Windows user's live configuration.
+    $sandbox = Join-Path $testRoot 'sandbox/target/release'
+    New-Item -ItemType Directory -Path $sandbox -Force | Out-Null
+    Copy-Item -LiteralPath $exe -Destination $sandbox
+    node tests/windows-webview-smoke.mjs (Join-Path $sandbox 'korvexor-gateway-desktop.exe')
+    if ($LASTEXITCODE -ne 0) { throw 'A sandbox copy of the installed application failed the WebView test.' }
 } finally {
     Pop-Location
     if ((Get-ItemProperty -LiteralPath $markerKey -ErrorAction SilentlyContinue).InstallPath) {
@@ -196,9 +254,12 @@ try {
 
 if ((Test-Path -LiteralPath (Join-Path $installed 'korvexor-gateway-desktop.exe')) -or
     @($allLinks | Where-Object { Test-Path -LiteralPath $_ }).Count -or
+    (Test-Path -LiteralPath $appsKey) -or
     (Get-ItemProperty -LiteralPath $markerKey -ErrorAction SilentlyContinue).InstallPath) {
     throw 'Uninstall left an application file, shortcut, or registration behind.'
 }
 
-Write-Output "MSI rollback, install, shortcuts, launch, quiet uninstall, and isolated data cleanup verified. Logs are in $testRoot."
+Write-Output "MSI rollback, install, machine registration, shortcuts, sandbox launch, quiet uninstall, and isolated data cleanup verified. Logs are in $testRoot."
 if ($previousPackage) { Write-Output 'Major upgrade verified.' }
+if ($legacyPackage) { Write-Output 'Legacy per-user migration gate verified.' }
+if ($sameVersionPackage) { Write-Output 'Duplicate machine MSI version rejected.' }

@@ -32,7 +32,7 @@ fn run(client: Client, action: &str) -> Result<String, String> {
     Err(if action == "detect" {
         "未找到支持的官方 MSIX 客户端"
     } else {
-        "客户端未能退出或重新打开，请结束当前任务后重试重启"
+        "无法确认客户端已重启。请保存工作，从客户端菜单或系统托盘选择「退出」，再点击「重启应用」。"
     }
     .into())
 }

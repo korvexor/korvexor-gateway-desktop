@@ -54,7 +54,7 @@ try {
     $icon = Join-Path $repo 'icons/gateway-logo.ico'
     $actionsAssembly = Join-Path $output 'GatewayDataActions.dll'
     $actions = Join-Path $output 'GatewayDataActions.CA.dll'
-    & $csc /nologo /target:library /optimize+ "/out:$actionsAssembly" "/reference:$dtf" /reference:System.Web.Extensions.dll (Join-Path $windowsSources 'gateway-data-actions.cs')
+    & $csc /nologo /target:library /optimize+ "/out:$actionsAssembly" "/reference:$dtf" /reference:System.Web.Extensions.dll (Join-Path $windowsSources 'gateway-data-actions.cs') (Join-Path $windowsSources 'gateway-install-directory.cs')
     if ($LASTEXITCODE -ne 0) { throw 'Gateway Desktop MSI custom action compilation failed.' }
     & $makeSfx $actions $sfx $actionsAssembly $dtf (Join-Path $windowsSources 'CustomAction.config')
     if ($LASTEXITCODE -ne 0) { throw 'Gateway Desktop MSI custom action packaging failed.' }
@@ -62,7 +62,9 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'WiX compilation failed.' }
     & (Join-Path $wix 'candle.exe') -nologo -arch x64 -out $uiObject $ui
     if ($LASTEXITCODE -ne 0) { throw 'WiX wizard compilation failed.' }
-    & (Join-Path $wix 'light.exe') -nologo -ext (Join-Path $wix 'WixUIExtension.dll') -cultures:en-us -out $package $object $uiObject
+    # ICE57 treats the standard shell folders as per-user. The package requires ALLUSERS=1,
+    # which sends both those folders and the HKMU shortcut key path to their machine locations.
+    & (Join-Path $wix 'light.exe') -nologo -sice:ICE57 -ext (Join-Path $wix 'WixUIExtension.dll') -cultures:en-us -out $package $object $uiObject
     if ($LASTEXITCODE -ne 0) { throw 'WiX packaging failed.' }
 
     $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $package).Hash.ToLowerInvariant()

@@ -49,6 +49,7 @@ impl Client {
 
     pub fn download(self) -> &'static str {
         match self {
+            Self::Codex if cfg!(windows) => "https://apps.microsoft.com/detail/9plm9xgg6vks",
             Self::Codex => "https://chatgpt.com/download/",
             Self::Claude => "https://claude.com/download",
         }
@@ -318,8 +319,15 @@ impl Desktop {
         mut record: Record,
     ) -> Result<Action, String> {
         self.require_installed(client)?;
-        let existing = self.configured_model(client)?;
-        let configured = self.configuration_written(client)?;
+        let tracked = self.configuration_record_exists(client)?;
+        let (existing, configured) = match client {
+            // For explicit Codex changes, the configuration merge validates the current file.
+            Client::Codex => (self.configured_model(client).unwrap_or(None), tracked),
+            Client::Claude => (
+                self.configured_model(client)?,
+                self.configuration_written(client)?,
+            ),
+        };
         let check = self.probe(client, key, Some(AUTO_MODEL));
         if check.model.is_none() {
             return Err(check.message);
@@ -341,7 +349,7 @@ impl Desktop {
             committed.restart = Restart::NotRequired;
         }
         let already_imported = committed.manual_import_confirmed;
-        let revert_configuration = !configured && !self.configuration_record_exists(client)?;
+        let revert_configuration = !configured && !tracked;
         self.change_key(client, record, committed, key, revert_configuration, || {
             self.apply_configuration(client, AUTO_MODEL)
         })?;
@@ -1281,7 +1289,7 @@ mod tests {
         let path = desktop.codex_directory(false).unwrap().join("config.toml");
         let manual = fs::read_to_string(&path)
             .unwrap()
-            .replace(AUTO_MODEL, "my-model");
+            .replace("credential-helper", "user-helper");
         fs::write(&path, &manual).unwrap();
 
         assert!(desktop.restore(client).is_err());
@@ -1312,6 +1320,12 @@ mod tests {
             desktop.status().clients[0].model.as_deref(),
             Some("gpt-5.4")
         );
+        let changed = fs::read_to_string(&config)
+            .unwrap()
+            .replace("gpt-5.4", "user-model");
+        fs::write(&config, changed).unwrap();
+        desktop.helper = desktop.data().join("relocated-credential-helper");
+        assert_eq!(desktop.status().clients[0].configuration_state, "conflict");
         desktop.apply_using_saved_key(client).unwrap();
         assert_eq!(
             desktop.status().clients[0].model.as_deref(),

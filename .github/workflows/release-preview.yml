@@ -135,7 +135,7 @@ jobs:
           }
           "PREVIEW_MSI=$msi" >> $env:GITHUB_ENV
       - name: Test installation and removal in the ephemeral runner
-        run: .\scripts\test-windows-msi.ps1 -Msi $env:PREVIEW_MSI -WixDirectory $env:PREVIEW_WIX
+        run: .\scripts\test-windows-msi.ps1 -Msi $env:PREVIEW_MSI -WixDirectory $env:PREVIEW_WIX -NativeWindowSmoke
       - name: Transfer Windows installer directly to release intake
         run: python -B scripts/desktop-preview-release.py $env:VERSION upload windows-x64 $env:PREVIEW_MSI
 

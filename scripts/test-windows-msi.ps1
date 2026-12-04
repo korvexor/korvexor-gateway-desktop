@@ -3,6 +3,7 @@ param(
     [string] $OlderMsi,
     [string] $LegacyMsi,
     [string] $SameVersionMsi,
+    [switch] $NativeWindowSmoke,
     [string] $WixDirectory = (Join-Path $env:LOCALAPPDATA 'tauri/WixTools314')
 )
 
@@ -78,6 +79,55 @@ function Test-InstalledLinksAndRegistration([string] $directory) {
         throw 'The Start menu does not provide the full removal wizard.'
     }
     return $exe
+}
+
+function Test-NativeWindow([string] $executable) {
+    # Use the desktop user's local volume for WebView2 data and the sandbox copy.
+    # Hosted Windows images can put the checkout and build output on ReFS.
+    $local = [Environment]::GetFolderPath('LocalApplicationData')
+    $fixture = Join-Path $local "KorvexorGatewayTest-$([Guid]::NewGuid())"
+    $copy = Join-Path $fixture ([IO.Path]::GetFileName($executable))
+    $originalDataFolder = $env:WEBVIEW2_USER_DATA_FOLDER
+    $child = $null
+    New-Item -ItemType Directory -Path $fixture | Out-Null
+    try {
+        Copy-Item -LiteralPath $executable -Destination $copy
+        $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $fixture 'webview'
+        $child = Start-Process -FilePath $copy -WorkingDirectory $fixture -PassThru
+        $deadline = (Get-Date).AddSeconds(45)
+        do {
+            $child.Refresh()
+            if ($child.HasExited) { throw "Sandbox desktop exited with $($child.ExitCode) before opening its window." }
+            if ($child.MainWindowHandle -ne [IntPtr]::Zero -and $child.MainWindowTitle -eq 'Korvexor Gateway') {
+                if ($child.WaitForExit(1000)) { throw "Sandbox desktop exited with $($child.ExitCode) just after startup." }
+                Write-Output 'Sandbox desktop opened its native Windows window.'
+                return
+            }
+            Start-Sleep -Milliseconds 250
+        } while ((Get-Date) -lt $deadline)
+        throw 'The sandbox desktop did not open its native Windows window within 45 seconds.'
+    } finally {
+        $env:WEBVIEW2_USER_DATA_FOLDER = $originalDataFolder
+        if ($child -and !$child.HasExited -and (!$child.CloseMainWindow() -or !$child.WaitForExit(5000))) {
+            Stop-Process -Id $child.Id
+            $child.WaitForExit()
+        }
+        $resolved = (Resolve-Path -LiteralPath $fixture).Path
+        if (!$resolved.StartsWith($local.TrimEnd('\') + '\KorvexorGatewayTest-', [StringComparison]::OrdinalIgnoreCase) -or
+            (Get-Item -LiteralPath $resolved -Force).Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
+            throw 'Unexpected path for the native window fixture.'
+        }
+        $cleanupDeadline = (Get-Date).AddSeconds(10)
+        do {
+            try {
+                Remove-Item -LiteralPath $resolved -Recurse -Force
+                break
+            } catch {
+                if ((Get-Date) -ge $cleanupDeadline) { throw }
+                Start-Sleep -Milliseconds 250
+            }
+        } while (Test-Path -LiteralPath $resolved)
+    }
 }
 
 function Test-CleanupFixtures {
@@ -245,11 +295,15 @@ try {
     }
     $exe = Test-InstalledLinksAndRegistration $installed
     # Run a copy outside the registered installation so Desktop never opens this Windows user's live configuration.
-    $sandbox = Join-Path $testRoot 'sandbox/target/release'
-    New-Item -ItemType Directory -Path $sandbox -Force | Out-Null
-    Copy-Item -LiteralPath $exe -Destination $sandbox
-    node tests/windows-webview-smoke.mjs (Join-Path $sandbox 'korvexor-gateway-desktop.exe')
-    if ($LASTEXITCODE -ne 0) { throw 'A sandbox copy of the installed application failed the WebView test.' }
+    if ($NativeWindowSmoke) {
+        Test-NativeWindow $exe
+    } else {
+        $sandbox = Join-Path $testRoot 'sandbox/target/release'
+        New-Item -ItemType Directory -Path $sandbox -Force | Out-Null
+        Copy-Item -LiteralPath $exe -Destination $sandbox
+        node tests/windows-webview-smoke.mjs (Join-Path $sandbox 'korvexor-gateway-desktop.exe')
+        if ($LASTEXITCODE -ne 0) { throw 'A sandbox copy of the installed application failed the WebView test.' }
+    }
 } finally {
     Pop-Location
     if ((Get-ItemProperty -LiteralPath $markerKey -ErrorAction SilentlyContinue).InstallPath) {

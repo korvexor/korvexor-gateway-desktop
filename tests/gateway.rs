@@ -36,21 +36,21 @@ fn gateway_key_validation_accepts_a_trimmed_ascii_token() {
 }
 
 #[test]
-fn response_model_uses_a_recognized_id_instead_of_a_bare_auto_alias() {
+fn response_model_uses_the_gateway_auto_alias_even_with_named_models_available() {
     assert_eq!(
         choose_model(Protocol::Responses, &["korvexor/auto", "korvexor/gpt-5.4"]).unwrap(),
-        "gpt-5.4"
+        "korvexor/auto"
     );
-    assert!(choose_model(Protocol::Responses, &["korvexor/auto", "deepseek-chat"]).is_err());
+    assert!(choose_model(Protocol::Responses, &["korvexor/gpt-5.4", "auto"]).is_err());
 }
 
 #[test]
-fn claude_validation_requires_a_claude_model() {
+fn messages_accepts_the_auto_alias_from_the_gateway_catalog() {
     assert_eq!(
         choose_model(Protocol::Messages, &["korvexor/auto", "claude-sonnet-4-6"]).unwrap(),
-        "claude-sonnet-4-6"
+        "korvexor/auto"
     );
-    assert!(choose_model(Protocol::Messages, &["korvexor/auto"]).is_err());
+    assert!(choose_model(Protocol::Messages, &["claude-sonnet-4-6"]).is_err());
 }
 #[test]
 fn an_inference_check_requires_a_protocol_specific_model_reply() {

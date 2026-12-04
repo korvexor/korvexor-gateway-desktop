@@ -17,6 +17,8 @@ fn windows_claude_policy_uses_only_non_secret_registry_values() {
         r#"["--credential","claude"]"#
     );
     assert_eq!(policy["inferenceCredentialHelper"], "C:/Tools/Gateway.exe");
+    let models: serde_json::Value = serde_json::from_str(&policy["inferenceModels"]).unwrap();
+    assert_eq!(models[0]["name"], "korvexor/auto");
     assert!(!policy.contains_key("inferenceGatewayApiKey"));
 }
 
@@ -55,6 +57,7 @@ fn codex_restore_refuses_conflicting_manual_edit() {
         .unwrap()
         .replace("gpt-5.4", "manual");
     fs::write(&config, &manual).unwrap();
+    assert!(apply_codex(dir.path(), GATEWAY, "korvexor/auto", &helper).is_err());
     assert!(restore_codex(dir.path()).is_err());
     assert_eq!(fs::read_to_string(&config).unwrap(), manual);
 }
@@ -91,5 +94,55 @@ fn claude_profile_references_helper_and_gateway_root() {
         data["inferenceCustomHeaders"]["X-Korvexor-Protocol"],
         "anthropic"
     );
+    assert_eq!(data["inferenceModels"][0]["name"], "korvexor/auto");
     assert!(data.get("inferenceGatewayApiKey").is_none());
+}
+
+#[test]
+fn codex_switches_a_managed_fixed_model_to_auto_and_keeps_the_original() {
+    let dir = tempdir().unwrap();
+    let helper = dir.path().join("credential");
+    let config = dir.path().join("config.toml");
+    let original = "model = \"custom\"\nmodel_provider = \"openai\"\n[features]\nwork = false\n";
+    fs::write(&config, original).unwrap();
+    apply_codex(dir.path(), GATEWAY, "gpt-5.4", &helper).unwrap();
+    apply_codex(dir.path(), GATEWAY, "korvexor/auto", &helper).unwrap();
+    assert!(
+        fs::read_to_string(&config)
+            .unwrap()
+            .contains(r#"model = "korvexor/auto""#)
+    );
+    restore_codex(dir.path()).unwrap();
+    assert_eq!(fs::read_to_string(config).unwrap(), original);
+}
+
+#[test]
+fn codex_recovers_interrupted_auto_migration_before_or_after_replacing_config() {
+    for model_written in [false, true] {
+        let dir = tempdir().unwrap();
+        let helper = dir.path().join("credential");
+        let config = dir.path().join("config.toml");
+        let path = dir.path().join(".korvexor-desktop.json");
+        fs::write(&config, "model = \"original\"\n").unwrap();
+        apply_codex(dir.path(), GATEWAY, "gpt-5.4", &helper).unwrap();
+        let mut journal: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        journal["pending_model"] = "korvexor/auto".into();
+        fs::write(&path, journal.to_string()).unwrap();
+        if model_written {
+            let applied = fs::read_to_string(&config)
+                .unwrap()
+                .replace("gpt-5.4", "korvexor/auto");
+            fs::write(&config, applied).unwrap();
+        }
+
+        apply_codex(dir.path(), GATEWAY, "korvexor/auto", &helper).unwrap();
+        let journal: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert!(journal.get("pending_model").is_none());
+        restore_codex(dir.path()).unwrap();
+        assert_eq!(
+            fs::read_to_string(config).unwrap(),
+            "model = \"original\"\n"
+        );
+    }
 }

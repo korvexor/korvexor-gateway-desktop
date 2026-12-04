@@ -7,7 +7,12 @@ const globalStatus = document.querySelector('#global-status');
 const version = document.querySelector('#app-version');
 const updateStatus = document.querySelector('#update-status');
 const installUpdate = document.querySelector('[data-action="install_update"]');
+const keyDialog = document.querySelector('#key-editor');
+const keyField = document.querySelector('#client-key');
+const keyError = document.querySelector('#key-error');
+const statusDialog = document.querySelector('#client-status');
 const installs = new Map();
+const notes = new Map();
 let busy = false;
 let checkingUpdate = false;
 let clients = [];
@@ -29,17 +34,34 @@ function badge(info) {
   if (info.error) return '配置需检查';
   if (info.configured) return '已配置';
   if (info.profile_path) return '等待导入';
-  return info.installed ? '已安装' : '未检测到支持版本';
+  return info.installed ? '未配置' : '未安装';
 }
 
-function verification(info) {
-  if (!info.key_mask) return '';
-  const labels = {
-    verified: '鉴权通过 · 有可用模型', model_unavailable: '鉴权通过 · 模型不可用',
-    rejected: '鉴权失败', error: '验证未完成',
-  };
-  const label = labels[info.key_validation] ?? '未验证';
-  return [label, info.model, info.validation_message].filter(Boolean).join(' · ');
+function cardNote(info) {
+  if (info.configuration_state === 'import_pending') {
+    return { label: '导入配置', detail: '在 Claude Desktop 的第三方推理设置中导入配置文件，然后重新打开应用。' };
+  }
+  if (info.configuration_state === 'restore_confirmation') {
+    return { label: '确认恢复', detail: '在 Claude Desktop 切回原配置并重新打开，然后确认恢复。' };
+  }
+  const note = notes.get(info.client);
+  if (note) return note;
+  const install = installs.get(info.client);
+  if (install) {
+    const labels = { authorizing: '准备下载', downloading: '正在下载', verifying: '检查文件',
+      ready: '安装包就绪', waiting: '等待安装', installed: '安装完成', failed: '下载或安装失败' };
+    const percent = install.phase === 'downloading' && install.total
+      ? ` ${Math.min(100, Math.floor(install.received * 100 / install.total))}%` : '';
+    return { label: (labels[install.phase] ?? '安装信息') + percent,
+      detail: install.message, error: install.phase === 'failed' };
+  }
+  if (info.error) return { label: '需要检查', detail: info.error, error: true };
+  return null;
+}
+
+function setButtonLabel(card, action, text) {
+  const label = card.querySelector(`[data-action="${action}"] span`);
+  if (label) label.textContent = text;
 }
 
 function render() {
@@ -53,114 +75,94 @@ function render() {
       installUpdate.setAttribute('aria-label', installUpdate.title);
     }
   }
+  if (keyDialog?.open) {
+    keyField.disabled = busy;
+    document.querySelector('#key-submit').disabled = busy || (keyField.required && !keyField.value.trim());
+    keyDialog.querySelector('[data-action="cancel_key_edit"]').disabled = busy;
+  }
+  if (statusDialog?.open) {
+    statusDialog.querySelectorAll('button').forEach(button => { button.disabled = busy; });
+  }
   for (const info of clients) {
     const card = document.querySelector(`[data-client="${info.client}"]`);
-    const editor = card.querySelector('[data-key-editor]');
-    const mode = editor.dataset.mode;
-    const key = card.querySelector('[data-key]');
     const install = installs.get(info.client);
     const state = card.querySelector('[data-status]');
     state.textContent = badge(info);
     state.dataset.tone = state.textContent === '已配置' ? 'connected' :
       (info.error || info.restart_state === 'pending' ? 'attention' : '');
-    setText(card, '[data-credential]', info.key_mask ? `Korvexor Key ${info.key_mask} 已保存` : '未保存 Korvexor Key');
-    setText(card, '[data-verification]', verification(info));
-    const verificationStatus = card.querySelector('[data-verification]');
-    if (verificationStatus) {
-      verificationStatus.title = info.key_verified_at ? `最近验证 · ${new Date(info.key_verified_at * 1000).toLocaleString()}` : '';
-    }
-    setText(card, '[data-restart]', info.restart_state === 'completed' ? '客户端已重新打开' : '');
+    const credential = card.querySelector('[data-credential]');
+    credential.textContent = info.key_mask ?? '';
+    credential.title = info.key_mask ? '已保存的 Key' : '';
     setText(card, '[data-version]', info.version ?? '');
-    setText(card, '[data-diagnostic]', info.error ?? '');
-    setText(card, '[data-install]', install ? installMessage(install) : '');
+    const note = cardNote(info);
+    setText(card, '[data-note]', note?.label ?? '');
+    setButtonLabel(card, 'apply', info.key_mask ? '修改配置' : '配置网关');
+    const downloadLabel = install?.phase === 'ready' ? '打开安装'
+      : install?.phase === 'waiting' ? '检查安装' : `下载 ${card.dataset.name}`;
+    setButtonLabel(card, 'prepare_installer', downloadLabel);
     for (const button of card.querySelectorAll('button')) {
       const action = button.dataset.action;
-      if (!action) continue;
       button.disabled = busy;
-      if (['apply', 'update_key', 'prepare_installer'].includes(action)) {
-        button.setAttribute('aria-expanded', String(mode === action));
-      }
       switch (action) {
         case 'apply':
-          button.textContent = info.configured ? '重新配置' : '配置 Gateway';
           button.disabled ||= !info.installed;
           break;
         case 'restore':
-          button.textContent = info.automatic ? '恢复原配置' : '准备恢复原配置';
           button.disabled ||= !(info.configured || info.profile_path || info.error || info.key_mask);
           break;
         case 'restart':
           button.disabled ||= !info.installed;
           break;
-        case 'test_key':
-          button.disabled ||= !info.key_mask;
-          break;
         case 'test_inference':
-          button.disabled ||= !info.key_mask || info.key_validation !== 'verified';
-          break;
-        case 'update_key':
           button.disabled ||= !info.key_mask;
-          break;
-        case 'confirm_import':
-          button.hidden = info.configuration_state !== 'import_pending';
-          break;
-        case 'confirm_restore':
-          button.hidden = info.configuration_state !== 'restore_confirmation';
           break;
         case 'prepare_installer':
-          button.disabled ||= !sandbox.hidden || install?.phase === 'waiting';
+          button.disabled ||= !sandbox.hidden;
           break;
-        case 'launch_installer':
-          button.hidden = install?.phase !== 'ready';
-          break;
-        case 'check_installer':
         case 'cancel_installer':
           button.hidden = install?.phase !== 'waiting';
           break;
+        case 'show_status':
+          button.hidden = !note;
+          button.disabled ||= !note?.detail;
+          button.toggleAttribute('data-error', Boolean(note?.error));
+          break;
       }
-    }
-    editor.hidden = !mode;
-    key.disabled = busy;
-    const submit = card.querySelector('[data-key-submit]');
-    const trigger = mode && card.querySelector(`[data-action="${mode}"]`);
-    submit.disabled = busy || !trigger || trigger.disabled || !key.value.trim();
-    if (mode) {
-      setText(card, '[data-key-label]', mode === 'update_key' ? '新的 Gateway API Key' : 'Gateway API Key');
-      submit.textContent = {
-        apply: info.automatic ? '配置并重启' : '准备导入',
-        update_key: '保存 Key',
-        prepare_installer: '开始下载',
-      }[mode];
-    }
-    const profile = card.querySelector('[data-profile]');
-    if (profile) {
-      profile.hidden = !info.profile_path;
-      profile.querySelector('input').value = info.profile_path ?? '';
     }
   }
 }
 
-function editKey(card, action) {
-  const editor = card.querySelector('[data-key-editor]');
-  const key = card.querySelector('[data-key]');
-  if (editor.dataset.mode !== action) key.value = '';
-  editor.dataset.mode = action;
+function editKey(card, info, action) {
+  keyDialog.dataset.client = info.client;
+  keyDialog.dataset.mode = action;
+  keyField.value = '';
+  keyField.required = !info.key_mask;
+  keyField.placeholder = info.key_mask ? '留空使用已保存的 Key' : '';
+  keyError.textContent = '';
+  const isDownload = action === 'prepare_installer';
+  setText(keyDialog, '#key-editor-title', isDownload ? `下载 ${card.dataset.name}` :
+    `${card.dataset.name} · ${info.key_mask ? '修改配置' : '配置网关'}`);
+  setText(keyDialog, '#key-submit', isDownload ? '开始下载' : info.automatic ? '保存并重启' : '生成配置');
+  keyDialog.showModal();
   render();
-  key.focus();
+  keyField.focus();
 }
 
-function clearKeyEdit(card) {
-  const editor = card.querySelector('[data-key-editor]');
-  const mode = editor.dataset.mode;
-  card.querySelector('[data-key]').value = '';
-  delete editor.dataset.mode;
-  return card.querySelector(`[data-action="${mode}"]`);
-}
-
-function installMessage(install) {
-  if (install.phase !== 'downloading' || !install.total) return install.message;
-  const percent = Math.min(100, Math.floor(install.received * 100 / install.total));
-  return `${install.message} · ${percent}%`;
+function showStatus(info) {
+  const note = cardNote(info);
+  if (!note?.detail) return;
+  statusDialog.dataset.client = info.client;
+  setText(statusDialog, '#client-status-title', note.label);
+  setText(statusDialog, '#client-status-detail', note.detail);
+  const importer = info.configuration_state === 'import_pending' && Boolean(info.profile_path);
+  document.querySelector('#client-profile').hidden = !importer;
+  document.querySelector('#profile-path').value = importer ? info.profile_path : '';
+  const copy = statusDialog.querySelector('[data-action="copy_profile"]');
+  copy.hidden = !importer;
+  copy.textContent = '复制路径';
+  statusDialog.querySelector('[data-action="confirm_import"]').hidden = !importer;
+  statusDialog.querySelector('[data-action="confirm_restore"]').hidden = info.configuration_state !== 'restore_confirmation';
+  if (!statusDialog.open) statusDialog.showModal();
 }
 
 async function refresh() {
@@ -269,21 +271,19 @@ async function runWindowAction(action) {
   }
 }
 
-async function performClientAction(card, action, key = null) {
+async function performClientAction(card, action, key = null, fromEditor = false) {
   const client = card.dataset.client;
-  const message = card.querySelector('[data-message]');
   const info = clients.find(entry => entry.client === client);
   const reboot = action === 'restart' || (info?.automatic && ['apply', 'restore'].includes(action));
   if (reboot && sandbox.hidden && !window.confirm('请先保存工作。继续重新打开客户端？')) return;
   if (action === 'confirm_import' && !window.confirm('确认你已在 Claude Desktop 导入配置并重新打开应用？')) return;
-  if (action === 'test_inference' && sandbox.hidden && !window.confirm('向 Gateway 发送一条最小推理请求？该操作可能产生少量用量。')) return;
+  if (action === 'test_inference' && sandbox.hidden && !window.confirm('发送一条测试消息？这可能产生少量用量。')) return;
   if (action === 'confirm_restore' && !window.confirm('确认你已在 Claude Desktop 切回原有配置或官方登录方式，并重新打开了应用？')) return;
-  if (action === 'launch_installer' && !window.confirm('打开已校验的厂商安装包？')) return;
   if (action === 'cancel_installer' && !window.confirm('确认你已关闭系统安装界面？')) return;
   busy = true;
-  delete message.dataset.error;
+  notes.delete(client);
+  if (fromEditor) keyError.textContent = '';
   render();
-  let restoreFocus;
   try {
     let completed = true;
     if (action === 'download') {
@@ -291,25 +291,37 @@ async function performClientAction(card, action, key = null) {
     } else if (action.endsWith('_installer')) {
       const result = await installerAction(client, action, key);
       completed = result.phase !== 'failed';
+      if (!completed && fromEditor) keyError.textContent = result.message;
     } else {
-      message.textContent = '正在处理…';
+      notes.set(client, { label: action === 'test_inference' ? '正在测试' : '正在处理' });
+      render();
       const result = await invoke('operate', { action, client, key });
-      message.textContent = result.message;
-      if (info && result.state === 'restart_pending') info.restart_state = 'pending';
-      if (info && result.state === 'restarted') info.restart_state = 'completed';
+      const labels = { apply: '配置已保存', test_inference: '连接正常', restart: '应用已重启',
+        restore: '配置已恢复', confirm_import: '已确认导入', confirm_restore: '已确认恢复' };
+      const label = result.state === 'restart_pending' ? '待重启' : labels[action];
+      notes.set(client, { label, detail: result.state === 'restart_pending' ? result.message : '' });
+      if (result.state === 'restart_pending') info.restart_state = 'pending';
+      if (result.state === 'restarted') info.restart_state = 'completed';
     }
-    if (completed && key !== null) restoreFocus = clearKeyEdit(card);
+    if (completed && fromEditor) keyDialog.close();
     render();
     if (action !== 'download') await refresh();
+    const current = clients.find(entry => entry.client === client);
+    if (completed && (action === 'apply' || action === 'restore') &&
+        ['import_pending', 'restore_confirmation'].includes(current?.configuration_state)) {
+      showStatus(current);
+    }
   } catch (error) {
-    if (action === 'prepare_installer') installs.set(client, { phase: 'failed', message: String(error) });
-    message.textContent = String(error);
-    message.dataset.error = '';
-    if (!action.endsWith('_installer') && action !== 'download') await refresh();
+    if (action.endsWith('_installer')) {
+      installs.set(client, { phase: 'failed', message: String(error) });
+    } else {
+      notes.set(client, { label: action === 'test_inference' ? '连接异常' : '操作未完成', detail: String(error), error: true });
+      if (action !== 'download') await refresh();
+    }
+    if (fromEditor) keyError.textContent = String(error);
   } finally {
     busy = false;
     render();
-    restoreFocus?.focus();
   }
 }
 
@@ -330,33 +342,44 @@ async function handle(event) {
   if (busy) return;
   if (action === 'check_update') return checkForUpdates(true);
   if (action === 'install_update') return installAvailableUpdate();
-  const card = button.closest('[data-client]');
+  if (action === 'cancel_key_edit') return keyDialog.close();
+  if (action === 'close_status') return statusDialog.close();
+  if (action === 'copy_profile') {
+    const path = document.querySelector('#profile-path');
+    try {
+      await navigator.clipboard.writeText(path.value);
+      button.textContent = '已复制';
+    } catch {
+      path.select();
+    }
+    return;
+  }
+  const dialogClient = button.closest('#client-status')?.dataset.client;
+  const card = dialogClient ? document.querySelector(`[data-client="${dialogClient}"]`) : button.closest('[data-client]');
   const info = clients.find(entry => entry.client === card?.dataset.client);
   if (!info) return;
-  if (action === 'cancel_key_edit') {
-    const trigger = clearKeyEdit(card);
-    render();
-    trigger?.focus();
-    return;
+  if (action === 'show_status') return showStatus(info);
+  if (action === 'apply') return editKey(card, info, action);
+  if (action === 'prepare_installer') {
+    const phase = installs.get(info.client)?.phase;
+    if (phase === 'ready') return performClientAction(card, 'launch_installer');
+    if (phase === 'waiting') return performClientAction(card, 'check_installer');
+    if (!info.key_mask) return editKey(card, info, action);
   }
-  if (action === 'apply' || action === 'update_key' || (action === 'prepare_installer' && !info.key_mask)) {
-    editKey(card, action);
-    return;
-  }
-  return performClientAction(card, action);
+  await performClientAction(card, action);
+  if (dialogClient && !notes.get(dialogClient)?.error) statusDialog.close();
 }
 
 function submitKey(event) {
   const editor = event.target.closest('[data-key-editor]');
   if (!editor) return;
   event.preventDefault();
-  if (busy || editor.hidden) return;
-  const card = editor.closest('[data-client]');
-  const action = editor.dataset.mode;
-  const key = card.querySelector('[data-key]').value.trim();
-  const trigger = card.querySelector(`[data-action="${action}"]`);
-  if (!key || !trigger || trigger.disabled) return;
-  return performClientAction(card, action, key);
+  if (busy || !keyDialog.open) return;
+  const card = document.querySelector(`[data-client="${keyDialog.dataset.client}"]`);
+  const action = keyDialog.dataset.mode;
+  const key = keyField.value.trim() || null;
+  if (keyField.required && !key) return;
+  return performClientAction(card, action, key, true);
 }
 
 windowBar?.addEventListener('mousedown', event => {
@@ -365,7 +388,12 @@ windowBar?.addEventListener('mousedown', event => {
     void runWindowAction('startDragging');
   }
 });
-for (const field of document.querySelectorAll('[data-key]')) field.addEventListener('input', render);
+keyField.addEventListener('input', render);
+keyDialog.addEventListener('close', () => {
+  keyField.value = '';
+  keyError.textContent = '';
+});
+keyDialog.addEventListener('cancel', event => { if (busy) event.preventDefault(); });
 document.addEventListener('click', handle);
 document.addEventListener('submit', submitKey);
 if (invoke) {

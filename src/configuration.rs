@@ -1,3 +1,4 @@
+use crate::gateway::AUTO_MODEL;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -9,7 +10,7 @@ const PROVIDER: &str = "korvexor";
 const CONFIG: &str = "config.toml";
 const JOURNAL: &str = ".korvexor-desktop.json";
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 struct Provider {
     base_url: String,
     model: String,
@@ -23,6 +24,16 @@ struct Journal {
     had_file: bool,
     had_providers: bool,
     applied: Provider,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_model: Option<String>,
+}
+
+impl Journal {
+    fn owned_model(&self, doc: &DocumentMut) -> Option<&str> {
+        std::iter::once(self.applied.model.as_str())
+            .chain(self.pending_model.as_deref())
+            .find(|model| matches_applied(doc, &self.applied, model))
+    }
 }
 
 pub fn apply_codex(dir: &Path, root: &str, model: &str, helper: &Path) -> Result<(), String> {
@@ -37,16 +48,24 @@ pub fn apply_codex(dir: &Path, root: &str, model: &str, helper: &Path) -> Result
         helper: helper.to_str().ok_or("凭据助手路径无法编码")?.to_owned(),
     };
 
-    let journal = match read_journal(&journal_path)? {
-        Some(journal) => {
-            if journal.applied != requested {
-                return Err("模型或助手路径已改变，请先恢复原配置".into());
-            }
-            if matches_applied(&doc, &journal.applied) {
-                return Ok(());
-            }
-            if !matches_original(&doc, &journal)? {
+    let mut journal = match read_journal(&journal_path)? {
+        Some(mut journal) => {
+            if journal.owned_model(&doc).is_none() && !matches_original(&doc, &journal)? {
                 return Err("Codex 配置存在外部改动".into());
+            }
+            if journal.applied != requested {
+                if requested.model != AUTO_MODEL
+                    || journal.applied.base_url != requested.base_url
+                    || journal.applied.helper != requested.helper
+                {
+                    return Err("模型或助手路径已改变，请先恢复原配置".into());
+                }
+                if journal.pending_model.as_deref() != Some(AUTO_MODEL) {
+                    journal.pending_model = Some(requested.model.clone());
+                    write_journal(&journal_path, &journal)?;
+                }
+            } else if journal.pending_model.is_some() {
+                return Err("Codex 自动选型配置尚未完成，请重试配置".into());
             }
             journal
         }
@@ -59,16 +78,32 @@ pub fn apply_codex(dir: &Path, root: &str, model: &str, helper: &Path) -> Result
                 original_provider: capture(&doc, "model_provider")?,
                 had_file: source.is_some(),
                 had_providers: doc.contains_key("model_providers"),
-                applied: requested,
+                applied: requested.clone(),
+                pending_model: None,
             };
-            let data = serde_json::to_vec(&journal).map_err(|_| "无法记录配置事务")?;
-            atomic_write(&journal_path, &data)?;
+            write_journal(&journal_path, &journal)?;
             journal
         }
     };
 
-    replace_string(&mut doc, "model", &journal.applied.model);
-    replace_string(&mut doc, "model_provider", PROVIDER);
+    if !matches_applied(&doc, &requested, &requested.model) {
+        write_codex_configuration(&config, &source, &mut doc, &requested)?;
+    }
+    if journal.pending_model.take().is_some() {
+        journal.applied = requested;
+        write_journal(&journal_path, &journal)?;
+    }
+    Ok(())
+}
+
+fn write_codex_configuration(
+    config: &Path,
+    source: &Option<String>,
+    doc: &mut DocumentMut,
+    requested: &Provider,
+) -> Result<(), String> {
+    replace_string(doc, "model", &requested.model);
+    replace_string(doc, "model_provider", PROVIDER);
     if !doc.contains_key("model_providers") {
         doc["model_providers"] = Item::Table(Table::new());
         doc["model_providers"]
@@ -78,10 +113,10 @@ pub fn apply_codex(dir: &Path, root: &str, model: &str, helper: &Path) -> Result
     }
     let mut provider = Table::new();
     provider["name"] = value("Korvexor");
-    provider["base_url"] = value(&journal.applied.base_url);
+    provider["base_url"] = value(&requested.base_url);
     provider["wire_api"] = value("responses");
     let mut auth = Table::new();
-    auth["command"] = value(&journal.applied.helper);
+    auth["command"] = value(&requested.helper);
     auth["args"] = value(
         ["--credential", "codex"]
             .into_iter()
@@ -93,9 +128,13 @@ pub fn apply_codex(dir: &Path, root: &str, model: &str, helper: &Path) -> Result
         .ok_or("Codex model_providers 格式不受支持")?
         .insert(PROVIDER, Item::Table(provider));
 
-    check_unchanged(&config, &source)?;
-    atomic_write(&config, doc.to_string().as_bytes())?;
-    if !matches_applied(&parse(read(&config)?.as_deref())?, &journal.applied) {
+    check_unchanged(config, source)?;
+    atomic_write(config, doc.to_string().as_bytes())?;
+    if !matches_applied(
+        &parse(read(config)?.as_deref())?,
+        requested,
+        &requested.model,
+    ) {
         return Err("Codex 配置写入后读回不一致".into());
     }
     Ok(())
@@ -111,7 +150,7 @@ pub fn restore_codex(dir: &Path) -> Result<(), String> {
     let source = read(&config)?;
     let mut doc = parse(source.as_deref())?;
     if !matches_original(&doc, &journal)? {
-        if !matches_applied(&doc, &journal.applied) {
+        if journal.owned_model(&doc).is_none() {
             return Err("用户已修改相同的 Codex 设置，当前内容已保留".into());
         }
         restore_item(&mut doc, "model", journal.original_model.as_deref())?;
@@ -157,8 +196,8 @@ pub(crate) fn codex_configured_model(dir: &Path) -> Result<Option<String>, Strin
     let config = checked_path(dir, CONFIG)?;
     let source = read(&config)?;
     let doc = parse(source.as_deref())?;
-    if matches_applied(&doc, &journal.applied) {
-        return Ok(Some(journal.applied.model));
+    if let Some(model) = journal.owned_model(&doc) {
+        return Ok(Some(model.to_owned()));
     }
     if matches_original(&doc, &journal)? {
         return Ok(None);
@@ -174,6 +213,10 @@ pub(crate) fn codex_credential_referenced(dir: &Path) -> Result<bool, String> {
 }
 
 pub fn claude_profile(root: &str, helper: &Path) -> String {
+    claude_profile_settings(root, helper).to_string()
+}
+
+pub(crate) fn claude_profile_settings(root: &str, helper: &Path) -> serde_json::Value {
     serde_json::json!({
         "inferenceProvider": "gateway",
         "inferenceCredentialKind": "helper-script",
@@ -181,9 +224,9 @@ pub fn claude_profile(root: &str, helper: &Path) -> String {
         "inferenceGatewayAuthScheme": "bearer",
         "inferenceCredentialHelper": helper,
         "inferenceCredentialHelperArgs": ["--credential", "claude"],
-        "inferenceCustomHeaders": {"X-Korvexor-Protocol": "anthropic"}
+        "inferenceCustomHeaders": {"X-Korvexor-Protocol": "anthropic"},
+        "inferenceModels": [{"name": AUTO_MODEL, "labelOverride": "Korvexor Auto"}]
     })
-    .to_string()
 }
 
 pub fn claude_policy_values(root: &str, helper: &Path) -> BTreeMap<String, String> {
@@ -272,14 +315,14 @@ fn same_value(doc: &DocumentMut, name: &str, expected: Option<&Item>) -> bool {
     }
 }
 
-fn matches_applied(doc: &DocumentMut, expected: &Provider) -> bool {
+fn matches_applied(doc: &DocumentMut, expected: &Provider, model: &str) -> bool {
     let Ok(Some(table)) = configured_provider(doc) else {
         return false;
     };
     let Some(auth) = table.get("auth").and_then(Item::as_table) else {
         return false;
     };
-    doc.get("model").and_then(Item::as_str) == Some(&expected.model)
+    doc.get("model").and_then(Item::as_str) == Some(model)
         && doc.get("model_provider").and_then(Item::as_str) == Some(PROVIDER)
         && table.len() == 4
         && table.get("name").and_then(Item::as_str) == Some("Korvexor")
@@ -373,6 +416,11 @@ fn read_journal(path: &Path) -> Result<Option<Journal>, String> {
     read(path)?
         .map(|text| serde_json::from_str(&text).map_err(|_| "配置记录无法解析".into()))
         .transpose()
+}
+
+fn write_journal(path: &Path, journal: &Journal) -> Result<(), String> {
+    let data = serde_json::to_vec(journal).map_err(|_| "无法记录配置事务")?;
+    atomic_write(path, &data)
 }
 
 fn check_unchanged(path: &Path, before: &Option<String>) -> Result<(), String> {

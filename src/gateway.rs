@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 pub const GATEWAY_ROOT: &str = "https://api.korvexor.cn";
+pub const AUTO_MODEL: &str = "korvexor/auto";
 
 pub fn evaluate_inference(protocol: Protocol, status: u16, body: &[u8]) -> Result<(), String> {
     if status != 200 {
@@ -110,38 +111,10 @@ pub fn validate_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn choose_model(protocol: Protocol, ids: &[&str]) -> Result<String, String> {
-    match protocol {
-        Protocol::Responses => {
-            let candidates = [
-                "gpt-6-sol",
-                "gpt-5.4",
-                "gpt-5.3-codex",
-                "gpt-5.2-codex",
-                "gpt-5-codex",
-            ];
-            candidates
-                .into_iter()
-                .find(|&candidate| {
-                    ids.iter()
-                        .any(|id| id.strip_prefix("korvexor/").unwrap_or(id) == candidate)
-                })
-                .map(str::to_owned)
-                .ok_or_else(|| "Key 未开放首版支持的 Codex 模型".into())
-        }
-        Protocol::Messages => ids
-            .iter()
-            .copied()
-            .find(|id| {
-                id.starts_with("claude-")
-                    && (8..=128).contains(&id.len())
-                    && id
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b"-._".contains(&byte))
-            })
-            .map(str::to_owned)
-            .ok_or_else(|| "Key 未开放 Claude Desktop 可识别的模型".into()),
-    }
+pub fn choose_model(_protocol: Protocol, ids: &[&str]) -> Result<String, String> {
+    ids.contains(&AUTO_MODEL)
+        .then(|| AUTO_MODEL.to_owned())
+        .ok_or_else(|| "当前 Key 无法使用自动选型，请检查 Gateway 中的可用模型".into())
 }
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -202,23 +175,18 @@ pub fn evaluate_model_catalog(
         .map(|model| model.id.as_str())
         .collect::<Vec<_>>();
     let chosen = match required_model {
+        None | Some(AUTO_MODEL) => choose_model(protocol, &ids),
         Some(model)
             if ids
                 .iter()
-                .any(|id| id.strip_prefix("korvexor/").unwrap_or(id) == model) =>
+                .any(|id| *id == model || id.strip_prefix("korvexor/") == Some(model)) =>
         {
             Ok(model.to_owned())
         }
         Some(_) => Err("Key 未开放客户端当前配置的模型".into()),
-        None => choose_model(protocol, &ids),
     };
     match chosen {
-        Ok(model) => KeyCheck::new(
-            "accepted",
-            "verified",
-            Some(model),
-            "Gateway Key 验证通过，模型目录包含兼容模型",
-        ),
+        Ok(model) => KeyCheck::new("accepted", "verified", Some(model), "Gateway 连接可用"),
         Err(message) => KeyCheck::new("accepted", "model_unavailable", None, &message),
     }
 }
@@ -248,7 +216,8 @@ pub(crate) fn probe(protocol: Protocol, key: &str, required: Option<&str>) -> Ke
     let mut request = http
         .get(format!("{GATEWAY_ROOT}/v1/models"))
         .bearer_auth(key);
-    if let Protocol::Messages = protocol {
+    // 自动路由模型在 Gateway 的 OpenAI 形态目录中发布。实际推理仍走客户端对应协议。
+    if matches!(protocol, Protocol::Messages) && required.is_some_and(|model| model != AUTO_MODEL) {
         request = request
             .header("anthropic-version", "2023-06-01")
             .header("X-Korvexor-Protocol", "anthropic");

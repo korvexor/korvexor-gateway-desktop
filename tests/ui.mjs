@@ -10,7 +10,11 @@ test('desktop exposes download and recovery actions for both clients', async () 
   for (const action of ['download', 'apply', 'restore', 'restart']) {
     assert.ok(html.includes(`data-action="${action}"`), `missing ${action} button`);
   }
-  assert.equal((html.match(/<form[^>]*data-key-editor[^>]*hidden/g) ?? []).length, 2);
+  assert.equal((html.match(/type="password"/g) ?? []).length, 1);
+  assert.match(html, /<dialog id="key-editor"/);
+  assert.doesNotMatch(html, /data-action="(?:test_key|update_key)"/);
+  assert.match(html, /下载 Codex/);
+  assert.match(html, /下载 Claude/);
   assert.doesNotMatch(html, /<details\b/);
 });
 
@@ -26,4 +30,5 @@ test('the window bar keeps version, upgrade and two window controls together', a
   assert.doesNotMatch(header, /data-action="maximize/);
   assert.equal(config.app.windows[0].decorations, false);
   assert.equal(config.app.windows[0].maximizable, false);
+  assert.equal(config.app.windows[0].resizable, false);
 });

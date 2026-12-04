@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto';
-import { createWriteStream } from 'node:fs';
-import { mkdtemp, rename, rm } from 'node:fs/promises';
+import { constants, createWriteStream } from 'node:fs';
+import { lstat, mkdtemp, open, rename, rm } from 'node:fs/promises';
 import * as http from 'node:http';
 import * as https from 'node:https';
 import { isIP } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { addAbortSignal, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import * as tls from 'node:tls';
@@ -100,17 +100,37 @@ async function openAsset(entry, proxy, agents, signal, upstreamCa) {
   }
 }
 
-async function stageAsset(entry, path, proxy, agents, signal, upstreamCa) {
+async function openApprovedAsset(root, { sha256, sizeBytes }) {
+  const path = join(root, sha256 + '.installer');
+  if (!(await lstat(path)).isFile()) throw requestFailed();
+  const file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || info.size !== sizeBytes) throw requestFailed();
+    return file.createReadStream();
+  } catch (error) {
+    await file.close();
+    throw error;
+  }
+}
+
+async function openSource(entry, { approvedAssetRoot, proxy, agents, signal, upstreamCa }) {
+  if (approvedAssetRoot) return openApprovedAsset(approvedAssetRoot, entry.metadata);
+  const res = await openAsset(entry, proxy, agents, signal, upstreamCa);
+  if ((res.headers['content-length'] !== undefined && res.headers['content-length'] !== String(entry.metadata.sizeBytes))
+    || (res.headers['content-encoding'] !== undefined && res.headers['content-encoding'] !== 'identity')
+    || res.headers['content-range'] !== undefined) {
+    res.destroy();
+    throw requestFailed();
+  }
+  return res;
+}
+
+async function stageAsset(entry, path, source) {
   const { sizeBytes, sha256 } = entry.metadata;
   const partial = path + '.part';
   try {
-    const res = await openAsset(entry, proxy, agents, signal, upstreamCa);
-    if ((res.headers['content-length'] !== undefined && res.headers['content-length'] !== String(sizeBytes))
-      || (res.headers['content-encoding'] !== undefined && res.headers['content-encoding'] !== 'identity')
-      || res.headers['content-range'] !== undefined) {
-      res.destroy();
-      throw requestFailed();
-    }
+    const res = await openSource(entry, source);
     const digest = createHash('sha256');
     let size = 0;
     const verify = new Transform({
@@ -124,7 +144,7 @@ async function stageAsset(entry, path, proxy, agents, signal, upstreamCa) {
         callback(null, chunk);
       },
     });
-    await pipeline(res, verify, createWriteStream(partial, { flags: 'wx', mode: 0o600 }), { signal });
+    await pipeline(res, verify, createWriteStream(partial, { flags: 'wx', mode: 0o600 }), { signal: source.signal });
     if (size !== sizeBytes || digest.digest('hex') !== sha256) throw requestFailed();
     await rename(partial, path);
     return path;
@@ -133,7 +153,10 @@ async function stageAsset(entry, path, proxy, agents, signal, upstreamCa) {
   }
 }
 
-export async function createVerifiedCache({ cacheRoot, proxy, upstreamCa, timeoutMs }) {
+export async function createVerifiedCache({ cacheRoot, approvedAssetRoot, proxy, upstreamCa, timeoutMs }) {
+  if (approvedAssetRoot && (!isAbsolute(approvedAssetRoot) || !(await lstat(approvedAssetRoot)).isDirectory())) {
+    throw new Error('invalid approved installer asset directory');
+  }
   const proxyConfig = proxySettings(proxy);
   const directory = await mkdtemp(join(cacheRoot ?? tmpdir(), 'korvexor-installers-'));
   const stop = new AbortController();
@@ -147,7 +170,7 @@ export async function createVerifiedCache({ cacheRoot, proxy, upstreamCa, timeou
       if (!files.has(entry.path)) {
         const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(timeoutMs)]);
         const path = join(directory, entry.path.slice('/v1/installers/'.length).replaceAll('/', '-') + '.installer');
-        const staging = stageAsset(entry, path, proxyConfig, agents, signal, upstreamCa);
+        const staging = stageAsset(entry, path, { approvedAssetRoot, proxy: proxyConfig, agents, signal, upstreamCa });
         files.set(entry.path, staging);
         staging.catch(() => files.delete(entry.path));
       }

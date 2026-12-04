@@ -143,53 +143,50 @@ try {
     if (!sandbox.sandbox) throw Error('expected a development build outside the install directory');
     const codex = document.querySelector('[data-client="codex"]');
     const claude = document.querySelector('[data-client="claude"]');
-    const key = codex.querySelector('[data-key]');
-    const claudeKey = claude.querySelector('[data-key]');
-    const codexEditor = codex.querySelector('[data-key-editor]');
-    const claudeEditor = claude.querySelector('[data-key-editor]');
+    const key = document.querySelector('#client-key');
+    const editor = document.querySelector('#key-editor');
+    const keyError = document.querySelector('#key-error');
+    const dimensions = () => [codex.offsetHeight, claude.offsetHeight, document.documentElement.scrollHeight];
+    const original = dimensions();
+    if (original[0] !== original[1] || original[2] > window.innerHeight) throw Error('Card heights or viewport scroll are inconsistent');
     async function click(card, action, isDone) {
       const button = card.querySelector('[data-action="' + action + '"]');
-      const message = card.querySelector('[data-message]');
-      await waitFor(() => !button.disabled, () => action + ' is disabled: ' + message.textContent);
+      const message = card.querySelector('[data-note]');
+      await waitFor(() => !button.disabled, () => action + ' is disabled: ' + message?.textContent);
       button.click();
-      await waitFor(() => isDone() || message.hasAttribute('data-error'),
-        () => action + ' did not complete: ' + message.textContent);
-      if (message.hasAttribute('data-error')) throw Error(action + ' failed: ' + message.textContent);
+      await waitFor(isDone, () => action + ' did not complete: ' + message?.textContent);
     }
-    async function submit(editor, message, finished) {
-      await waitFor(() => !editor.querySelector('[data-key-submit]').disabled, () => 'Key submit is disabled');
-      editor.requestSubmit();
-      await waitFor(() => finished() || message.hasAttribute('data-error'), () => 'Key action did not complete: ' + message.textContent);
-      if (message.hasAttribute('data-error')) throw Error(message.textContent);
+    async function submit(value, finished) {
+      key.value = value;
+      key.dispatchEvent(new Event('input'));
+      await waitFor(() => !document.querySelector('#key-submit').disabled, () => 'Key submit is disabled');
+      editor.querySelector('form').requestSubmit();
+      await waitFor(() => finished() || keyError.textContent, () => 'Key action did not complete');
+      if (keyError.textContent) throw Error(keyError.textContent);
     }
-    if (!codexEditor.hidden || !claudeEditor.hidden) throw Error('Key editors should start hidden');
-    await click(codex, 'apply', () => !codexEditor.hidden);
-    if (!claudeEditor.hidden || document.activeElement !== key) throw Error('The edit action did not focus only the selected card');
-    key.value = 'synthetic-fixture-key';
-    await click(claude, 'apply', () => !claudeEditor.hidden);
-    claudeKey.value = 'synthetic-claude-key';
-    key.dispatchEvent(new Event('input'));
-    await submit(codexEditor, codex.querySelector('[data-message]'),
-      () => codexEditor.hidden && codex.querySelector('[data-status]').textContent === '已配置');
+    if (editor.open) throw Error('The configuration dialog should start closed');
+    await click(codex, 'apply', () => editor.open);
+    if (editor.dataset.client !== 'codex' || document.activeElement !== key) throw Error('The dialog did not focus the selected card');
+    if (JSON.stringify(dimensions()) !== JSON.stringify(original)) throw Error('Opening the dialog changed the layout');
+    await submit('synthetic-fixture-key', () => !editor.open && codex.querySelector('[data-status]').textContent === '已配置');
     const applied = codex.querySelector('[data-status]').textContent;
-    if (key.value || claudeKey.value !== 'synthetic-claude-key') throw Error('Key fields were not isolated');
+    if (key.value || claude.querySelector('[data-credential]').textContent) throw Error('The configuration affected another card');
     const credential = () => codex.querySelector('[data-credential]').textContent;
     if (!credential().includes('••••-key') || credential().includes('synthetic-fixture-key')) {
       throw Error('The credential readback was not masked');
     }
-    await click(codex, 'test_key', () => codex.querySelector('[data-message]').textContent.includes('验证通过'));
-    await click(codex, 'test_inference', () => codex.querySelector('[data-message]').textContent.includes('模拟推理验证'));
-    await click(codex, 'update_key', () => !codexEditor.hidden);
-    key.value = 'synthetic-rotated-key-2026';
-    key.dispatchEvent(new Event('input'));
-    await submit(codexEditor, codex.querySelector('[data-message]'), () =>
-      codexEditor.hidden && credential().includes('••••2026') && codex.querySelector('[data-status]').textContent === '待重启');
+    await click(codex, 'test_inference', () => codex.querySelector('[data-note]').textContent === '连接正常');
+    await click(codex, 'apply', () => editor.open);
+    if (key.required) throw Error('The dialog should allow keeping a stored Key');
+    await submit('synthetic-rotated-key-2026', () => !editor.open && credential().includes('••••2026'));
     await click(codex, 'restart', () => codex.querySelector('[data-status]').textContent === '已配置');
-    await click(codex, 'restore', () => codex.querySelector('[data-status]').textContent === '已安装');
+    await click(codex, 'restore', () => codex.querySelector('[data-status]').textContent === '未配置');
     const restored = codex.querySelector('[data-status]').textContent;
-    if (credential() !== '未保存 Korvexor Key') throw Error('The restored credential is still shown as saved');
-    await submit(claudeEditor, claude.querySelector('[data-message]'),
-      () => claudeEditor.hidden && !claude.querySelector('[data-profile]').hidden);
+    if (credential()) throw Error('The restored credential is still shown as saved');
+    await click(claude, 'apply', () => editor.open);
+    await submit('synthetic-claude-key', () => !editor.open && document.querySelector('#client-status').open);
+    await click(document.querySelector('#client-status'), 'close_status', () => !document.querySelector('#client-status').open);
+    if (JSON.stringify(dimensions()) !== JSON.stringify(original)) throw Error('Card heights changed after the operations');
     const version = await window.__TAURI__.core.invoke('app_version');
     if (document.querySelector('#app-version').textContent !== 'v' + version) throw Error('Version readback failed');
     const updates = document.querySelector('#update-status');
@@ -200,10 +197,10 @@ try {
     }
     updateButton.click();
     await waitFor(() => updates.textContent.includes('暂未启用'), () => 'Expected disabled update channel: ' + updates.textContent);
-    return { applied, restored, claudeProfile: claude.querySelector('#profile-path').value };
+    return { applied, restored, claudeProfile: document.querySelector('#profile-path').value };
   })()`);
   assert.equal(result.applied, '已配置');
-  assert.equal(result.restored, '已安装');
+  assert.equal(result.restored, '未配置');
   assert.match(result.claudeProfile, /Korvexor-Claude-3P\.json$/);
   const closed = once(child, 'exit');
   await evaluate(`setTimeout(() => document.querySelector('[data-action="close_window"]').click(), 50); true`);

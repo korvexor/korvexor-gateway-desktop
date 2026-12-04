@@ -5,6 +5,10 @@ fn sandbox_exercises_codex_apply_and_restore() {
     let mut desktop = Desktop::sandbox().unwrap();
     let applied = desktop.apply(Client::Codex, "example-key").unwrap();
     assert_eq!(applied.state, "simulated");
+    assert_eq!(
+        desktop.status().clients[0].model.as_deref(),
+        Some("korvexor/auto")
+    );
     let restored = desktop.restore(Client::Codex).unwrap();
     assert_eq!(restored.state, "restored");
 }
@@ -42,6 +46,7 @@ fn claude_restore_waits_for_confirmation_before_removing_the_profile() {
 fn sandbox_key_is_never_accepted_for_an_empty_value() {
     let mut desktop = Desktop::sandbox().unwrap();
     assert!(desktop.apply(Client::Codex, "  ").is_err());
+    assert!(desktop.apply_using_saved_key(Client::Codex).is_err());
 }
 
 #[test]
@@ -63,7 +68,7 @@ fn key_check_and_rotation_keep_configuration_and_pass_only_redacted_status() {
     assert_eq!(codex["restart_state"], "pending");
     assert_eq!(codex["key_validation"], "verified");
     assert_eq!(codex["authentication"], "accepted");
-    assert_eq!(codex["model"], "gpt-5.4");
+    assert_eq!(codex["model"], "korvexor/auto");
     assert!(codex["key_verified_at"].as_u64().is_some());
     assert!(!status.to_string().contains("replacement-key-3927"));
     assert_eq!(

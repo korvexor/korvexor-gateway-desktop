@@ -5,6 +5,15 @@ use url::Url;
 
 const MAX_INSTALLER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+pub fn installer_authorization_failure(status: u16) -> &'static str {
+    match status {
+        401 | 403 => "未获得下载授权。可以使用官方下载。",
+        404 => "Gateway 暂未提供这个安装包。可以使用官方下载。",
+        429 => "下载请求过多，请稍后再试。",
+        _ => "Gateway 下载暂不可用。请稍后重试，或使用官方下载。",
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallerGrant {

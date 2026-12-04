@@ -13,6 +13,7 @@ const RECORD: &str = "claude-windows-policy.json";
 const VIEW: u32 = KEY_WOW64_64KEY;
 const MODE: &str = "deploymentMode";
 const HELPER: &str = "inferenceCredentialHelper";
+const MODELS: &str = "inferenceModels";
 type Values = BTreeMap<String, String>;
 
 #[link(name = "advapi32")]
@@ -65,7 +66,11 @@ fn recorded_policy(path: &Path) -> Result<Option<Values>, String> {
     };
     let tracked = match serde_json::from_str(&source).map_err(|_| "Claude 配置记录无效")? {
         Tracking::Values(values) => values,
-        Tracking::LegacyHelper(helper) => claude_policy_values(GATEWAY_ROOT, Path::new(&helper)),
+        Tracking::LegacyHelper(helper) => {
+            let mut legacy = claude_policy_values(GATEWAY_ROOT, Path::new(&helper));
+            legacy.remove(MODELS);
+            legacy
+        }
     };
     if !tracked.contains_key(MODE) || !tracked.contains_key(HELPER) {
         return Err("Claude 配置记录缺少必要的策略值".into());
@@ -98,15 +103,23 @@ fn policy_value(key: &RegKey, name: &str) -> Result<Option<String>, String> {
 }
 
 pub(super) fn is_configured(data: &Path) -> Result<bool, String> {
+    Ok(configured_policy(data)?.is_some())
+}
+
+pub(super) fn is_auto_configured(data: &Path) -> Result<bool, String> {
+    Ok(configured_policy(data)?.is_some_and(|values| values.contains_key(MODELS)))
+}
+
+fn configured_policy(data: &Path) -> Result<Option<Values>, String> {
     let Some(expected) = recorded_policy(&record_path(data)?)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let current = registry_view(&RegKey::predef(HKEY_CURRENT_USER))?;
     if !registry_names(&registry_view(&RegKey::predef(HKEY_LOCAL_MACHINE))?)?.is_empty() {
         return Err("计算机策略优先于工具配置，仍可恢复工具写入的设置".into());
     }
     let matched = verify_owned(&current, &expected)?;
-    Ok(matched == expected.len())
+    Ok((matched == expected.len()).then_some(expected))
 }
 
 pub(super) fn record_exists(data: &Path) -> Result<bool, String> {
@@ -146,19 +159,28 @@ pub(super) fn apply(data: &Path, helper: &Path) -> Result<(), String> {
     let expected = claude_policy_values(GATEWAY_ROOT, Path::new(helper));
     let existing = recorded_policy(&path)?;
     if let Some(ref previous) = existing {
-        if previous != &expected {
-            return Err("Claude Desktop 策略已有外部设置，请先恢复原配置".into());
-        }
         verify_owned(&current, previous)?;
+        if previous != &expected {
+            let mut legacy = expected.clone();
+            legacy.remove(MODELS);
+            if previous != &legacy
+                || current
+                    .as_ref()
+                    .map(|key| policy_value(key, MODELS))
+                    .transpose()?
+                    .flatten()
+                    .is_some()
+            {
+                return Err("Claude Desktop 策略已有外部设置，请先恢复原配置".into());
+            }
+            // Persist ownership of the additional value before touching the registry.
+            store_policy(&path, &expected)?;
+        }
     } else {
         if !registry_names(&current)?.is_empty() {
             return Err("Claude Desktop 已有用户策略，请由现有管理方式配置".into());
         }
-        let tracking = serde_json::to_vec(&expected).map_err(|_| "无法记录 Claude 配置")?;
-        atomic_write(&path, &tracking)?;
-        if recorded_policy(&path)?.as_ref() != Some(&expected) {
-            return Err("Claude 配置记录写入后读回不一致".into());
-        }
+        store_policy(&path, &expected)?;
     }
     let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
         .create_subkey_with_flags(POLICY, KEY_READ | KEY_WRITE | VIEW)
@@ -179,6 +201,15 @@ pub(super) fn apply(data: &Path, helper: &Path) -> Result<(), String> {
     flush(&key)?;
     if !is_configured(data)? {
         return Err("Claude Desktop 策略写入后读回不一致".into());
+    }
+    Ok(())
+}
+
+fn store_policy(path: &Path, expected: &Values) -> Result<(), String> {
+    let tracking = serde_json::to_vec(expected).map_err(|_| "无法记录 Claude 配置")?;
+    atomic_write(path, &tracking)?;
+    if recorded_policy(path)?.as_ref() != Some(expected) {
+        return Err("Claude 配置记录写入后读回不一致".into());
     }
     Ok(())
 }

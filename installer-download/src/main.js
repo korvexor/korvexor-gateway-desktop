@@ -7,10 +7,11 @@ async function start(env) {
     ? JSON.parse(await readFile(env.INSTALLER_CATALOG_FILE, 'utf8'))
     : { assets: [] };
   const proxyOrigin = env.INSTALLER_UPSTREAM_PROXY_ORIGIN || undefined;
+  const approvedAssetRoot = env.INSTALLER_APPROVED_ASSET_ROOT || undefined;
   const username = env.INSTALLER_UPSTREAM_PROXY_USERNAME || undefined;
   const password = env.INSTALLER_UPSTREAM_PROXY_PASSWORD || undefined;
-  if (!proxyOrigin && (catalog.assets?.length || username || password)) {
-    throw new Error('missing installer proxy');
+  if (!proxyOrigin && ((catalog.assets?.length && !approvedAssetRoot) || username || password)) {
+    throw new Error('missing approved installers or installer proxy');
   }
   const port = Number(env.INSTALLER_LISTEN_PORT ?? 8080);
   if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('invalid listen port');
@@ -20,6 +21,7 @@ async function start(env) {
     internalToken: env.INSTALLER_INTERNAL_BEARER_TOKEN || undefined,
     proxy: proxyOrigin && { origin: proxyOrigin, username, password },
     cacheRoot: env.INSTALLER_CACHE_ROOT,
+    approvedAssetRoot,
     limits: env.INSTALLER_LIMITS ? JSON.parse(env.INSTALLER_LIMITS) : undefined,
   });
   try {

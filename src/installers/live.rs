@@ -83,20 +83,16 @@ fn authorization(client: Client, key: &str) -> Result<InstallerGrant, String> {
         .body(request.to_string())
         .send()
         .map_err(|_| "无法连接 Gateway 下载授权服务")?;
-    match response.status().as_u16() {
-        200 | 201 => {}
-        401 => return Err("Gateway Key 无效或已撤销".into()),
-        403 => return Err("当前 Key 未获准下载安装包".into()),
-        404 => return Err("当前系统或架构暂无可下载安装包，请使用官方下载".into()),
-        429 => return Err("下载授权请求过多，请稍后再试".into()),
-        _ => return Err("下载授权暂不可用".into()),
+    let status = response.status().as_u16();
+    if !matches!(status, 200 | 201) {
+        return Err(super::installer_authorization_failure(status).into());
     }
     let authorization: Authorization = serde_json::from_reader(response.take(32 * 1024))
         .map_err(|_| "Gateway 下载授权响应无效")?;
     let grant = authorization
         .data
         .filter(|_| authorization.code == 0)
-        .ok_or("Gateway 未发放下载授权")?;
+        .ok_or("Gateway 暂未提供这个安装包。可以使用官方下载。")?;
     grant.validate(client.id(), platform, arch)?;
     Ok(grant)
 }

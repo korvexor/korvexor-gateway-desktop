@@ -64,7 +64,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'WiX wizard compilation failed.' }
     # ICE57 treats the standard shell folders as per-user. The package requires ALLUSERS=1,
     # which sends both those folders and the HKMU shortcut key path to their machine locations.
-    & (Join-Path $wix 'light.exe') -nologo -sice:ICE57 -ext (Join-Path $wix 'WixUIExtension.dll') -cultures:en-us -out $package $object $uiObject
+    & (Join-Path $wix 'light.exe') -nologo -sice:ICE57 -ext (Join-Path $wix 'WixUIExtension.dll') -loc (Join-Path $windowsSources 'gateway-desktop-en-us.wxl') -cultures:en-us -out $package $object $uiObject
     if ($LASTEXITCODE -ne 0) { throw 'WiX packaging failed.' }
 
     $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $package).Hash.ToLowerInvariant()

@@ -12,6 +12,8 @@
     <Property Id="GATEWAY_REMOVE_DATA" Secure="yes" />
     <Property Id="GATEWAY_CLEANUP_USER" Secure="yes" />
     <Property Id="WIXUI_INSTALLDIR" Value="INSTALLDIR" />
+    <Property Id="INSTALLDIR" Secure="yes" />
+    <Property Id="MsiLogging" Value="voicewarmup" />
 
     <Icon Id="GatewayIcon" SourceFile="$(var.IconFile)" />
     <Property Id="ARPPRODUCTICON" Value="GatewayIcon" />

@@ -30,7 +30,7 @@ Windows 预览版安装包使用自签名证书。macOS 预览版安装包使用
 
 ## Windows 安装
 
-Windows MSI 默认安装到 `C:\Program Files\Korvexor Gateway`，并在桌面、开始菜单和控制面板中登记。可在向导中另选本机受保护的专用目录，安装程序会创建缺失的目录。安装和卸载需要管理员批准。系统缺少计算机范围的 Microsoft Edge WebView2 Runtime 时，安装包会尝试通过微软的引导程序安装运行时。
+Windows MSI 默认安装到 `C:\Program Files\Korvexor Gateway`，并在桌面、开始菜单和控制面板中登记。可在向导中选择本地磁盘上的应用目录，安装程序会创建缺失的多级目录。安装和卸载需要管理员批准。系统缺少计算机范围的 Microsoft Edge WebView2 Runtime 时，安装包会尝试通过微软的引导程序安装运行时。安装过程自动生成日志，失败页面显示日志路径。
 
 从 0.1.6 或更早的当前用户版迁移时，先用旧版恢复已配置的客户端，卸载旧版，再安装新版并重新配置。
 

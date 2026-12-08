@@ -38,6 +38,8 @@ if ((Test-Path -LiteralPath $markerKey) -or (Test-Path -LiteralPath $appsKey) -o
 
 $testRoot = Join-Path $repo "target/msi-verification/$([Guid]::NewGuid())"
 $customRoot = Join-Path $env:ProgramFiles "Korvexor Gateway MSI test $([Guid]::NewGuid())"
+$secondaryRoot = Join-Path (Split-Path -Qualifier $repo) ("Korvexor fresh install " + [Guid]::NewGuid())
+$secondaryDirectory = Join-Path $secondaryRoot 'missing/parent/Gateway'
 $installed = if ($previousPackage) { $customRoot } else { Join-Path (Join-Path $customRoot 'Nested') 'Korvexor Gateway' }
 $blocker = Join-Path $testRoot 'blocked'
 $msiexec = Join-Path $env:SystemRoot 'System32/msiexec.exe'
@@ -247,11 +249,15 @@ try {
     $writableProfile = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) "Korvexor MSI unsafe $([Guid]::NewGuid())"
     $unsafeLog = Join-Path $testRoot 'writable-path.log'
     $result = Invoke-TestInstaller '/i' $unsafeLog $writableProfile
-    if ($result -ne 1603 -or (Test-Path -LiteralPath $writableProfile) -or
-        (Test-Path -LiteralPath $markerKey) -or
-            !(Select-String -LiteralPath $unsafeLog -SimpleMatch 'Choose a dedicated folder on a local fixed drive' -Quiet)) {
-        throw 'The MSI did not reject a path writable by ordinary users.'
-    }
+    if ($result -ne 0) { throw "A user-selected local directory failed with $result. Log is in $unsafeLog." }
+    $null = Test-InstalledLinksAndRegistration $writableProfile
+    $result = Invoke-TestInstaller '/x' (Join-Path $testRoot 'user-path-uninstall.log')
+    if ($result -ne 0) { throw 'User-selected directory cleanup failed.' }
+    $result = Invoke-TestInstaller '/i' (Join-Path $testRoot 'new-drive-directory.log') $secondaryDirectory
+    if ($result -ne 0) { throw "Creating missing directories on the selected local drive failed with $result." }
+    $null = Test-InstalledLinksAndRegistration $secondaryDirectory
+    $result = Invoke-TestInstaller '/x' (Join-Path $testRoot 'new-drive-directory-uninstall.log')
+    if ($result -ne 0) { throw 'Selected drive directory cleanup failed.' }
     $junction = Join-Path $env:ProgramFiles "Korvexor MSI junction $([Guid]::NewGuid())"
     $junctionTarget = Join-Path $testRoot 'junction-target'
     New-Item -ItemType Directory -Path $junctionTarget | Out-Null
@@ -317,7 +323,8 @@ try {
         }
     }
     # MSI removes the application directory. Remove only this run's empty test parents.
-    foreach ($directory in (Join-Path $customRoot 'Nested'), $customRoot) {
+    foreach ($directory in (Join-Path $customRoot 'Nested'), $customRoot,
+        (Join-Path $secondaryRoot 'missing/parent'), (Join-Path $secondaryRoot 'missing'), $secondaryRoot) {
         if ((Test-Path -LiteralPath $directory -PathType Container) -and
             !(Get-Item -LiteralPath $directory -Force).Attributes.HasFlag([IO.FileAttributes]::ReparsePoint) -and
             !(Get-ChildItem -LiteralPath $directory -Force | Select-Object -First 1)) {

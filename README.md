@@ -85,7 +85,7 @@ macOS 版本使用系统钥匙串。Codex 走配置和重启。Claude 当前走�
 
 ## Gateway 下载入口
 
-在客户端卡片中使用「配置网关」或「修改配置」。已经保存 Key 时，可留空继续使用原 Key。工具配置 `korvexor/auto`，由 Gateway 自动选择模型。「连接测试」发送一条简短的测试消息。重启和恢复操作可直接在卡片中使用。
+在客户端卡片中使用「配置网关」或「修改配置」。已经保存 Key 时，可留空继续使用原 Key。Codex 使用 `korvexor/auto`，Claude 使用兼容其模型列表的 `korvexor/claude-auto`，均由 Gateway 自动选择模型。Claude 显示名为 `Auto`。已有 Windows Claude 配置可通过「修改配置 → 保存并重启」迁移。「连接测试」发送一条简短的测试消息。
 
 「下载 Codex」和「下载 Claude」使用各客户端已保存的 Key 申请下载，经由 [独立下载服务](installer-download/README.md) 获取安装包。下载完成后，同一按钮可打开系统安装，再检查安装结果。若 Gateway 下载暂不可用，提示中可以直接打开官方下载。Windows Codex 的官方下载指向 Microsoft Store 的 ChatGPT 桌面应用。
 

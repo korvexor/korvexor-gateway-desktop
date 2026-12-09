@@ -2037,7 +2037,7 @@ dependencies = [
 
 [[package]]
 name = "korvexor-gateway-desktop"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "fs2",
  "keyring",

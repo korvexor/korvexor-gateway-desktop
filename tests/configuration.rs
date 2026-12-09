@@ -18,7 +18,8 @@ fn windows_claude_policy_uses_only_non_secret_registry_values() {
     );
     assert_eq!(policy["inferenceCredentialHelper"], "C:/Tools/Gateway.exe");
     let models: serde_json::Value = serde_json::from_str(&policy["inferenceModels"]).unwrap();
-    assert_eq!(models[0]["name"], "korvexor/auto");
+    assert_eq!(models[0]["name"], "korvexor/claude-auto");
+    assert_eq!(models[0]["labelOverride"], "Auto");
     assert!(!policy.contains_key("inferenceGatewayApiKey"));
 }
 
@@ -177,7 +178,7 @@ fn claude_profile_references_helper_and_gateway_root() {
         data["inferenceCustomHeaders"]["X-Korvexor-Protocol"],
         "anthropic"
     );
-    assert_eq!(data["inferenceModels"][0]["name"], "korvexor/auto");
+    assert_eq!(data["inferenceModels"][0]["name"], "korvexor/claude-auto");
     assert!(data.get("inferenceGatewayApiKey").is_none());
 }
 

@@ -48,9 +48,17 @@ fn response_model_uses_the_gateway_auto_alias_even_with_named_models_available()
 fn messages_accepts_the_auto_alias_from_the_gateway_catalog() {
     assert_eq!(
         choose_model(Protocol::Messages, &["korvexor/auto", "claude-sonnet-4-6"]).unwrap(),
-        "korvexor/auto"
+        "korvexor/claude-auto"
     );
     assert!(choose_model(Protocol::Messages, &["claude-sonnet-4-6"]).is_err());
+    let verified = gateway_desktop::gateway::evaluate_model_catalog(
+        Protocol::Messages,
+        Some("korvexor/claude-auto"),
+        200,
+        br#"{"data":[{"id":"korvexor/auto"}]}"#,
+    );
+    assert_eq!(verified.model.as_deref(), Some("korvexor/claude-auto"));
+    assert_eq!(verified.state, "verified");
 }
 #[test]
 fn an_inference_check_requires_a_protocol_specific_model_reply() {

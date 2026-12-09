@@ -1,4 +1,4 @@
-use crate::gateway::{AUTO_MODEL, CODEX_CATALOG_PATH};
+use crate::gateway::{AUTO_MODEL, CLAUDE_AUTO_MODEL, CODEX_CATALOG_PATH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -336,7 +336,7 @@ pub(crate) fn claude_profile_settings(root: &str, helper: &Path) -> serde_json::
         "inferenceCredentialHelper": helper,
         "inferenceCredentialHelperArgs": ["--credential", "claude"],
         "inferenceCustomHeaders": {"X-Korvexor-Protocol": "anthropic"},
-        "inferenceModels": [{"name": AUTO_MODEL, "labelOverride": "Korvexor Auto"}]
+        "inferenceModels": [{"name": CLAUDE_AUTO_MODEL, "labelOverride": "Auto"}]
     })
 }
 

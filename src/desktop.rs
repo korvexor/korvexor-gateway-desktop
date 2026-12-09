@@ -4,7 +4,8 @@ use crate::configuration::{
     restore_codex,
 };
 use crate::gateway::{
-    AUTO_MODEL, GATEWAY_ROOT, KeyCheck, Protocol, evaluate_model_catalog, validate_key,
+    AUTO_MODEL, CLAUDE_AUTO_MODEL, GATEWAY_ROOT, KeyCheck, Protocol, evaluate_model_catalog,
+    validate_key,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -333,8 +334,9 @@ impl Desktop {
             return Err(check.message);
         }
         let codex_catalog = matches!(client, Client::Codex) && self.supports_codex_catalog(key);
+        let requested_model = check.model.clone().ok_or("Gateway 未提供自动选型")?;
 
-        if configured && existing.as_deref() != Some(AUTO_MODEL) {
+        if configured && existing.as_deref() != Some(requested_model.as_str()) {
             // If the key transaction is interrupted, the client may still need to reload the new model.
             record.restart = Restart::Pending;
             if !self.automatic(client) {
@@ -352,7 +354,7 @@ impl Desktop {
         let already_imported = committed.manual_import_confirmed;
         let revert_configuration = !configured && !tracked;
         self.change_key(client, record, committed, key, revert_configuration, || {
-            self.apply_configuration(client, AUTO_MODEL, codex_catalog)
+            self.apply_configuration(client, &requested_model, codex_catalog)
         })?;
         if self.automatic(client) {
             self.restart_locked(client, "客户端配置已应用")
@@ -898,11 +900,10 @@ impl Desktop {
         }
         #[cfg(all(feature = "live", windows, not(debug_assertions)))]
         if !self.is_sandbox() {
-            return Ok(
-                windows_policy::is_auto_configured(self.data())?.then(|| AUTO_MODEL.to_owned())
-            );
+            return Ok(windows_policy::is_auto_configured(self.data())?
+                .then(|| CLAUDE_AUTO_MODEL.to_owned()));
         }
-        Ok((self.profile_uses_auto()? == Some(true)).then(|| AUTO_MODEL.to_owned()))
+        Ok((self.profile_uses_auto()? == Some(true)).then(|| CLAUDE_AUTO_MODEL.to_owned()))
     }
 
     fn configuration_written(&self, client: Client) -> Result<bool, String> {
@@ -1036,6 +1037,11 @@ impl Desktop {
         let mut expected = claude_profile_settings(GATEWAY_ROOT, &self.helper);
         if actual == expected {
             return Ok(Some(true));
+        }
+        expected["inferenceModels"] =
+            serde_json::json!([{ "name": AUTO_MODEL, "labelOverride": "Korvexor Auto" }]);
+        if actual == expected {
+            return Ok(Some(false));
         }
         expected.as_object_mut().unwrap().remove("inferenceModels");
         if actual == expected {
@@ -1380,15 +1386,48 @@ mod tests {
             desktop.status().clients[1].configuration_state,
             "import_pending"
         );
-        assert!(fs::read_to_string(path).unwrap().contains(AUTO_MODEL));
+        assert!(
+            fs::read_to_string(path)
+                .unwrap()
+                .contains(CLAUDE_AUTO_MODEL)
+        );
         desktop.confirm_manual_import(client).unwrap();
         assert_eq!(
             desktop.status().clients[1].model.as_deref(),
-            Some(AUTO_MODEL)
+            Some(CLAUDE_AUTO_MODEL)
         );
         assert_eq!(
             desktop.apply_using_saved_key(client).unwrap().state,
             "key_updated"
+        );
+    }
+
+    #[test]
+    fn saved_key_migrates_claude_generic_auto_and_requests_reimport() {
+        let mut desktop = Desktop::sandbox().unwrap();
+        let client = Client::Claude;
+        let mut legacy = claude_profile_settings(GATEWAY_ROOT, &desktop.helper);
+        legacy["inferenceModels"] = serde_json::json!([
+            {"name": AUTO_MODEL, "labelOverride": "Korvexor Auto"}
+        ]);
+        let path = desktop.profile_path().unwrap();
+        fs::write(&path, legacy.to_string()).unwrap();
+        desktop
+            .write_key(client, KeySlot::Active, Some("fixture-key"))
+            .unwrap();
+        desktop.confirm_manual_import(client).unwrap();
+        assert_eq!(
+            desktop.apply_using_saved_key(client).unwrap().state,
+            "import"
+        );
+        let profile: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(profile["inferenceModels"][0]["name"], CLAUDE_AUTO_MODEL);
+        assert_eq!(profile["inferenceModels"][0]["labelOverride"], "Auto");
+        desktop.confirm_manual_import(client).unwrap();
+        assert_eq!(
+            desktop.status().clients[1].model.as_deref(),
+            Some(CLAUDE_AUTO_MODEL)
         );
     }
 

@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 pub const GATEWAY_ROOT: &str = "https://api.korvexor.cn";
 pub const AUTO_MODEL: &str = "korvexor/auto";
+pub const CLAUDE_AUTO_MODEL: &str = "korvexor/claude-auto";
 pub(crate) const CODEX_CATALOG_PATH: &str = "/v1/codex-models";
 
 #[cfg(any(
@@ -197,9 +198,12 @@ pub fn validate_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn choose_model(_protocol: Protocol, ids: &[&str]) -> Result<String, String> {
+pub fn choose_model(protocol: Protocol, ids: &[&str]) -> Result<String, String> {
     ids.contains(&AUTO_MODEL)
-        .then(|| AUTO_MODEL.to_owned())
+        .then(|| match protocol {
+            Protocol::Responses => AUTO_MODEL.to_owned(),
+            Protocol::Messages => CLAUDE_AUTO_MODEL.to_owned(),
+        })
         .ok_or_else(|| "当前 Key 无法使用自动选型，请检查 Gateway 中的可用模型".into())
 }
 
@@ -262,6 +266,9 @@ pub fn evaluate_model_catalog(
         .collect::<Vec<_>>();
     let chosen = match required_model {
         None | Some(AUTO_MODEL) => choose_model(protocol, &ids),
+        Some(CLAUDE_AUTO_MODEL) if matches!(protocol, Protocol::Messages) => {
+            choose_model(protocol, &ids)
+        }
         Some(model)
             if ids
                 .iter()
@@ -296,7 +303,9 @@ pub(crate) fn probe(protocol: Protocol, key: &str, required: Option<&str>) -> Ke
         .get(format!("{GATEWAY_ROOT}/v1/models"))
         .bearer_auth(key);
     // 自动路由模型在 Gateway 的 OpenAI 形态目录中发布。实际推理仍走客户端对应协议。
-    if matches!(protocol, Protocol::Messages) && required.is_some_and(|model| model != AUTO_MODEL) {
+    if matches!(protocol, Protocol::Messages)
+        && required.is_some_and(|model| !matches!(model, AUTO_MODEL | CLAUDE_AUTO_MODEL))
+    {
         request = request
             .header("anthropic-version", "2023-06-01")
             .header("X-Korvexor-Protocol", "anthropic");

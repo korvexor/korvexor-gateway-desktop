@@ -4,17 +4,27 @@ use std::io::Read;
 use url::Url;
 
 const MAX_INSTALLER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+mod bundle;
+pub use bundle::extract_codex_bundle;
+mod downloads;
+pub use downloads::{SavedInstaller, latest_saved_installer, save_verified_installer};
+pub mod transfer;
 
 pub fn installer_authorization_failure(status: u16) -> &'static str {
     match status {
-        401 | 403 => "未获得下载授权。可以使用官方下载。",
+        401 => "Gateway Key 无效或已撤销，请修改该客户端的 Key 后重试。",
+        403 => {
+            "Gateway 未开放此 Key 的下载权限（HTTP 403）。若连接测试正常，请联系管理员检查下载设置；也可使用官方下载。"
+        }
         404 => "Gateway 暂未提供这个安装包。可以使用官方下载。",
         429 => "下载请求过多，请稍后再试。",
+        502 | 504 => "Gateway 下载服务连接失败，请稍后重试，或使用官方下载。",
+        503 => "Gateway 下载服务尚未就绪，请联系管理员完成接入；暂时可使用官方下载。",
         _ => "Gateway 下载暂不可用。请稍后重试，或使用官方下载。",
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallerGrant {
     pub download_url: String,
@@ -29,11 +39,27 @@ pub struct InstallerGrant {
 }
 
 impl InstallerGrant {
+    pub fn same_artifact(&self, other: &Self) -> bool {
+        self.sha256.eq_ignore_ascii_case(&other.sha256)
+            && self.size_bytes == other.size_bytes
+            && self.installer_type == other.installer_type
+            && self.signer.eq_ignore_ascii_case(&other.signer)
+            && self.version == other.version
+            && self.bundle_id == other.bundle_id
+    }
+
     pub fn validate(&self, product: &str, platform: &str, arch: &str) -> Result<(), String> {
         if !matches!(product, "codex" | "claude") || !matches!(arch, "x64" | "arm64") {
             return Err("不支持该客户端或架构".into());
         }
         self.validate_metadata(platform)?;
+        if self.installer_type == "zip"
+            && (product != "codex"
+                || platform != "windows"
+                || self.bundle_id.as_deref() != Some("OpenAI.Codex_2p2nqsd0c76g0"))
+        {
+            return Err("离线安装包不属于支持的 Codex 应用".into());
+        }
         let url = Url::parse(&self.download_url).map_err(|_| "下载地址格式不正确")?;
         let path = format!("/v1/installers/{product}/{platform}/{arch}/{}", self.sha256);
         if url.scheme() != "https"
@@ -54,7 +80,7 @@ impl InstallerGrant {
         let valid_type = match platform {
             "windows" => matches!(
                 self.installer_type.as_str(),
-                "msix" | "msixbundle" | "msi" | "exe"
+                "msix" | "msixbundle" | "msi" | "exe" | "zip"
             ),
             "macos" => matches!(self.installer_type.as_str(), "dmg" | "pkg"),
             _ => false,
@@ -122,8 +148,12 @@ fn valid_bundle_id(value: &str) -> bool {
 }
 
 pub fn verify_installer_bytes(reader: impl Read, grant: &InstallerGrant) -> Result<(), String> {
+    verify_bytes(reader, grant.size_bytes, &grant.sha256)
+}
+
+pub(crate) fn verify_bytes(reader: impl Read, size: u64, expected: &str) -> Result<(), String> {
     let mut hash = Sha256::new();
-    let mut reader = reader.take(grant.size_bytes.saturating_add(1));
+    let mut reader = reader.take(size.saturating_add(1));
     let mut buffer = [0; 64 * 1024];
     let mut length = 0;
     loop {
@@ -142,7 +172,7 @@ pub fn verify_installer_bytes(reader: impl Read, grant: &InstallerGrant) -> Resu
         .iter()
         .flat_map(|byte| [hex[(byte >> 4) as usize], hex[(byte & 15) as usize]])
         .collect();
-    if length != grant.size_bytes || !digest.eq_ignore_ascii_case(grant.sha256.as_bytes()) {
+    if length != size || !digest.eq_ignore_ascii_case(expected.as_bytes()) {
         return Err("安装包的长度或 SHA-256 不匹配".into());
     }
     Ok(())
@@ -160,4 +190,4 @@ mod live;
     any(windows, target_os = "macos"),
     not(debug_assertions)
 ))]
-pub use live::{PreparedInstaller, download_installer};
+pub use live::download_installer;

@@ -6,14 +6,14 @@
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine"
              InstallPrivileges="elevated" />
     <MediaTemplate EmbedCab="yes" />
-    <MajorUpgrade Schedule="afterInstallInitialize"
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="$(var.AllowSameVersionUpgrades)"
                   DowngradeErrorMessage="A newer version of Korvexor Gateway Desktop is already installed." />
     <UIRef Id="GatewayDesktopUI" />
     <Property Id="GATEWAY_REMOVE_DATA" Secure="yes" />
     <Property Id="GATEWAY_CLEANUP_USER" Secure="yes" />
     <Property Id="WIXUI_INSTALLDIR" Value="INSTALLDIR" />
     <Property Id="INSTALLDIR" Secure="yes" />
-    <Property Id="MsiLogging" Value="voicewarmup" />
+    <Property Id="MsiLogging" Value="voicewarmup!" />
 
     <Icon Id="GatewayIcon" SourceFile="$(var.IconFile)" />
     <Property Id="ARPPRODUCTICON" Value="GatewayIcon" />
@@ -49,10 +49,15 @@
     </Property>
     <Binary Id="WebView2Bootstrapper" SourceFile="$(var.WebView2Bootstrapper)" />
     <Binary Id="GatewayDataActions" SourceFile="$(var.GatewayDataActions)" />
+    <CustomAction Id="PreserveGatewayInstallLog" BinaryKey="GatewayDataActions" DllEntry="PreserveGatewayInstallLog" Execute="immediate" Return="ignore" />
+    <CustomAction Id="OpenGatewayInstallLogs" BinaryKey="GatewayDataActions" DllEntry="OpenGatewayInstallLogs" Execute="immediate" Return="ignore" />
     <CustomAction Id="CheckGatewayInstallDirectory" BinaryKey="GatewayDataActions" DllEntry="CheckGatewayInstallDirectory"
                   Execute="immediate" Return="check" />
     <CustomAction Id="ValidateGatewayInstallDirectory" BinaryKey="GatewayDataActions" DllEntry="ValidateGatewayInstallDirectory"
-                  Execute="immediate" Return="check" />
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <SetProperty Id="ValidateGatewayInstallDirectory" Value="[INSTALLDIR]" Before="ValidateGatewayInstallDirectory" Sequence="execute">
+      NOT Installed
+    </SetProperty>
     <CustomAction Id="CheckGatewayData" BinaryKey="GatewayDataActions" DllEntry="CheckGatewayData"
                   Execute="immediate" Return="ignore" />
     <CustomAction Id="RemoveGatewayData" BinaryKey="GatewayDataActions" DllEntry="RemoveGatewayData"
@@ -63,7 +68,7 @@
     <CustomAction Id="InstallWebView2" BinaryKey="WebView2Bootstrapper"
                   ExeCommand="/silent /install" Execute="deferred" Impersonate="no" Return="check" />
     <InstallExecuteSequence>
-      <Custom Action="ValidateGatewayInstallDirectory" After="CostFinalize">NOT Installed</Custom>
+      <Custom Action="ValidateGatewayInstallDirectory" After="InstallInitialize">NOT Installed</Custom>
       <Custom Action="InstallWebView2" Before="InstallFiles">
         NOT Installed AND NOT (WEBVIEW2_MACHINE AND WEBVIEW2_MACHINE &lt;&gt; "0.0.0.0")
       </Custom>
@@ -74,7 +79,11 @@
 
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="ProgramFiles64Folder">
-        <Directory Id="INSTALLDIR" Name="Korvexor Gateway" />
+        <Directory Id="INSTALLDIR" Name="Korvexor Gateway">
+          <Directory Id="RESOURCESDIR" Name="resources" />
+          <Directory Id="DOCSDIR" Name="docs" />
+          <Directory Id="SUPPORTDIR" Name="support" />
+        </Directory>
       </Directory>
       <Directory Id="DesktopFolder" />
       <Directory Id="ProgramMenuFolder" />
@@ -85,6 +94,9 @@
       <Component Id="ApplicationFiles" Guid="26A9ACB9-D957-4C79-8CCD-35F36D562B75" Win64="yes">
         <File Id="GatewayDesktopExe" Name="korvexor-gateway-desktop.exe" Source="$(var.ApplicationExe)" KeyPath="yes" />
         <RemoveFolder Id="RemoveApplicationFolder" On="uninstall" />
+      </Component>
+      <Component Id="BuildInformation" Guid="A4B45BCA-9EE4-4533-86DB-ED4D94F9CE33" Win64="yes">
+        <File Id="BuildInformationFile" Name="build-info.json" Source="$(var.BuildInformation)" KeyPath="yes" />
       </Component>
       <Component Id="ApplicationShortcuts" Guid="810706F4-4ADA-4814-B42A-087E90AE814B" Win64="yes">
         <RegistryValue Root="HKMU" Key="Software\Korvexor\GatewayDesktop\Shortcuts"
@@ -104,10 +116,32 @@
                        Name="ProductCode" Value="[ProductCode]" Type="string" />
       </Component>
     </DirectoryRef>
+    <DirectoryRef Id="RESOURCESDIR">
+      <Component Id="ApplicationIcon" Guid="7C34E6F0-E631-4BAA-BAC0-044D922B1740" Win64="yes">
+        <File Id="InstalledIcon" Name="gateway-logo.ico" Source="$(var.IconFile)" KeyPath="yes" />
+        <RemoveFolder Id="RemoveResources" On="uninstall" />
+      </Component>
+    </DirectoryRef>
+    <DirectoryRef Id="DOCSDIR">
+      <Component Id="WindowsGuide" Guid="D3ED4954-F7AD-4F73-B67B-623938DD7809" Win64="yes">
+        <File Id="WindowsGuideFile" Name="windows-help.txt" Source="$(var.WindowsSources)\windows-help.txt" KeyPath="yes" />
+        <RemoveFolder Id="RemoveDocs" On="uninstall" />
+      </Component>
+    </DirectoryRef>
+    <DirectoryRef Id="SUPPORTDIR">
+      <Component Id="LogShortcut" Guid="1808BF94-B8E6-4D48-99B3-C41E6FCF8A89" Win64="yes">
+        <File Id="OpenLogsScript" Name="open-logs.cmd" Source="$(var.WindowsSources)\open-logs.cmd" KeyPath="yes" />
+        <RemoveFolder Id="RemoveSupport" On="uninstall" />
+      </Component>
+    </DirectoryRef>
     <Feature Id="GatewayDesktop" Title="Korvexor Gateway Desktop" Level="1">
       <ComponentRef Id="ApplicationFiles" />
       <ComponentRef Id="ApplicationShortcuts" />
       <ComponentRef Id="MachineInstallation" />
+      <ComponentRef Id="BuildInformation" />
+      <ComponentRef Id="ApplicationIcon" />
+      <ComponentRef Id="WindowsGuide" />
+      <ComponentRef Id="LogShortcut" />
     </Feature>
   </Product>
 </Wix>

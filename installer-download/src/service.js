@@ -2,6 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { createServer } from 'node:http';
 import { performance } from 'node:perf_hooks';
+import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createVerifiedCache } from './cache.js';
 import { internalPath, parseOrigin, publicPath, readCatalog, selectionKey, validSelection } from './catalog.js';
@@ -19,7 +20,7 @@ const defaults = {
   assetBytes: gib,
   catalogBytes: 4 * gib,
   upstreamTimeoutMs: 180_000,
-  transferTimeoutMs: 300_000,
+  transferTimeoutMs: 60 * 60_000,
 };
 const authorizationBodyMax = 1024;
 const ticketFormat = /^[A-Za-z0-9_-]{43}$/;
@@ -99,18 +100,21 @@ function byteRange(range, size) {
 
 export async function createDownloadService({
   publicOrigin, internalToken, catalog = { assets: [] }, proxy, cacheRoot, approvedAssetRoot,
-  allowLoopbackHttp = false, upstreamCa, now = () => performance.now(), limits: overrides,
+  allowLoopbackHttp = false, upstreamCa, now = () => performance.now(), limits: overrides, staleCacheMs,
 }) {
   const limits = validateLimits(overrides);
   const origin = parseOrigin(publicOrigin, allowLoopbackHttp);
   const { selections, paths } = readCatalog(catalog, limits, allowLoopbackHttp);
+  if (!approvedAssetRoot && [...selections.values()].some(entry => entry.metadata.installerType === 'zip')) {
+    throw new Error('licensed bundles require approved asset storage');
+  }
   if ((internalToken !== undefined || selections.size > 0)
     && (typeof internalToken !== 'string' || !/^[A-Za-z0-9._~+/-]{32,512}=*$/.test(internalToken))) {
     throw new Error('invalid internal installer credential');
   }
   const internalDigest = internalToken ? digest(internalToken) : null;
   const cache = await createVerifiedCache({
-    cacheRoot, approvedAssetRoot, proxy, upstreamCa, timeoutMs: limits.upstreamTimeoutMs,
+    cacheRoot, approvedAssetRoot, proxy, upstreamCa, timeoutMs: limits.upstreamTimeoutMs, staleCacheMs,
   });
   const tickets = new Map();
   const subjects = new Map();
@@ -192,6 +196,9 @@ export async function createDownloadService({
     ticket.requests++;
     activeGlobal++;
     quota.active++;
+    let reserved = false;
+    let quotaWindow = 0;
+    let sent = 0;
     try {
       let path;
       try {
@@ -205,6 +212,8 @@ export async function createDownloadService({
       if (!affordable()) return error(response, 429, 'download_limit');
       ticket.bytes += length;
       quota.bytes += length;
+      quotaWindow = quota.expires;
+      reserved = true;
 
       const headers = {
         'cache-control': 'no-store',
@@ -217,10 +226,29 @@ export async function createDownloadService({
       };
       if (range.partial) headers['content-range'] = `bytes ${range.start}-${range.end}/${sizeBytes}`;
       response.writeHead(range.partial ? 206 : 200, headers);
-      await pipeline(createReadStream(path, { start: range.start, end: range.end }), response, {
-        signal: AbortSignal.timeout(limits.transferTimeoutMs),
+      const meter = new Transform({
+        highWaterMark: 64 * 1024,
+        transform(chunk, _encoding, callback) {
+          sent += chunk.length;
+          callback(null, chunk);
+        },
       });
+      await pipeline(
+        createReadStream(path, { start: range.start, end: range.end, highWaterMark: 64 * 1024 }),
+        meter,
+        response,
+        { signal: AbortSignal.timeout(limits.transferTimeoutMs) },
+      );
     } finally {
+      if (reserved) {
+        const unused = Math.max(0, length - sent);
+        if (unused > 0) {
+          ticket.bytes = Math.max(0, ticket.bytes - unused);
+          if (quota.expires === quotaWindow) {
+            quota.bytes = Math.max(0, quota.bytes - unused);
+          }
+        }
+      }
       quota.active--;
       activeGlobal--;
     }

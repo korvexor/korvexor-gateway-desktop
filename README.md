@@ -61,6 +61,16 @@ Codex 和 Claude Desktop 的 Gateway API Key 各自保存在 Windows 凭据管�
 
 ## 客户端验证包
 
+Windows 本地测试可双击仓库根目录的 `Build-Windows.cmd`，也可执行以下命令。
+
+```powershell
+./scripts/build-windows-msi.ps1 -LocalBuild
+```
+
+本地交付位于 `releases/windows/<版本号>/`，包含 MSI、SHA-256、构建信息和 `Install.cmd`。双击 `Install.cmd` 安装会从一开始记录详细日志，失败时打开日志位置。修改完成后重新打包到同版本目录，生成的本地 MSI 允许替换同版本安装。构建日志位于 `target/build-logs/`。本地发布目录已加入 Git 忽略规则。
+
+安装目录包含主程序、`build-info.json`、`resources/`、`docs/` 和 `support/`。主程序保留在安装目录根部，凭据助手继续使用该路径。Tauri 界面资源和 Rust 依赖嵌入主程序。安装日志保存在 `%LOCALAPPDATA%\com.korvexor.gateway-desktop\logs\install`，也可运行安装目录中的 `support\open-logs.cmd` 查看。
+
 需要 Rust 和 Tauri 系统依赖。在 Windows x64 上使用 PowerShell、包含 SDK 的 WiX Toolset 3.14 和 .NET Framework 4.x 编译器构建 MSI，验证脚本另需 Node.js。脚本默认查找 Tauri 的 WiX 工具缓存，也可用 `-WixDirectory` 提供 `candle.exe` 所在目录。
 
 ```powershell
@@ -87,7 +97,9 @@ macOS 版本使用系统钥匙串。Codex 走配置和重启。Claude 当前走�
 
 在客户端卡片中使用「配置网关」或「修改配置」。已经保存 Key 时，可留空继续使用原 Key。Codex 使用 `korvexor/auto`，Claude 使用兼容其模型列表的 `korvexor/claude-auto`，均由 Gateway 自动选择模型。Claude 显示名为 `Auto`。已有 Windows Claude 配置可通过「修改配置 → 保存并重启」迁移。「连接测试」发送一条简短的测试消息。
 
-「下载 Codex」和「下载 Claude」使用各客户端已保存的 Key 申请下载，经由 [独立下载服务](installer-download/README.md) 获取安装包。下载完成后，同一按钮可打开系统安装，再检查安装结果。若 Gateway 下载暂不可用，提示中可以直接打开官方下载。Windows Codex 的官方下载指向 Microsoft Store 的 ChatGPT 桌面应用。
+「下载 Codex」和「下载 Claude」使用各客户端的 Key，经由 [独立下载服务](installer-download/README.md) 获取经过审核的完整安装文件。文件校验通过后保存在系统「下载」目录的 `Korvexor` 子目录中，点击「打开文件夹」后手动安装或覆盖更新。关闭或卸载本工具不删除这些下载文件。重复下载使用新目录，已有文件保持不变。Windows Codex 的目录包含原始 MSIX、对应离线许可证、`Install-Codex.cmd` 和安装说明；Claude 提供官方 MSIX。macOS 保留经过签名校验的原始 DMG/PKG。工具不会自动启动安装、提权或强制关闭客户端。
+
+生产下载依赖 Gateway 授权接口、下载服务和已核验的资产目录三者实际接通。仅通过本地测试不代表线上下载已可用。Windows 资产准备使用 `scripts/prepare-client-download.ps1`，Codex 封装额外需要 Python 3。资产与目录须经 Ops 审核后发布，不将生成文件提交到仓库或上传 GitHub。
 
 - [ChatGPT 桌面版下载](https://chatgpt.com/download/)
 - [Claude Desktop 下载](https://claude.com/download)

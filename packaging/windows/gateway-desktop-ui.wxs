@@ -10,13 +10,11 @@
       <Property Id="ARPNOMODIFY" Value="1" />
 
       <DialogRef Id="ErrorDlg" />
-      <DialogRef Id="FatalError" />
       <DialogRef Id="FilesInUse" />
       <DialogRef Id="MsiRMFilesInUse" />
       <DialogRef Id="PrepareDlg" />
       <DialogRef Id="ProgressDlg" />
       <DialogRef Id="ResumeDlg" />
-      <DialogRef Id="UserExit" />
 
       <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg">NOT Installed AND NOT EXISTING_INSTALLDIR</Publish>
       <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="GatewayInstallDlg">NOT Installed AND EXISTING_INSTALLDIR</Publish>
@@ -39,7 +37,60 @@
       <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="GatewayRemoveDlg" Order="3">1</Publish>
       <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg">NOT PATCH</Publish>
       <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2">PATCH</Publish>
-      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return">1</Publish>
+
+      <!-- Own the exit dialogs so no library EndDialog can run before log preservation. -->
+      <Dialog Id="GatewayFatalError" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="Title" Type="Text" X="20" Y="21" Width="330" Height="35" Text="{\WixUI_Font_Bigger}!(loc.GatewayFailedTitle)" />
+        <Control Id="Description" Type="Text" X="20" Y="63" Width="330" Height="44" Text="!(loc.GatewayFailedDescription)" />
+        <Control Id="Logs" Type="Text" X="20" Y="115" Width="330" Height="85" NoPrefix="yes" Text="!(loc.GatewayLogsDescription)" />
+        <Control Id="OpenLogs" Type="PushButton" X="20" Y="243" Width="92" Height="17" Text="!(loc.GatewayOpenLogs)">
+          <Publish Event="DoAction" Value="OpenGatewayInstallLogs" Order="1">1</Publish>
+          <Publish Event="SpawnDialog" Value="GatewayLogsUnavailableDlg" Order="2">GatewayInstallLogsOpened &lt;&gt; "1"</Publish>
+        </Control>
+        <Control Id="Finish" Type="PushButton" X="304" Y="243" Width="56" Height="17" Default="yes" Cancel="yes" Text="!(loc.WixUIFinish)">
+          <Publish Event="DoAction" Value="PreserveGatewayInstallLog" Order="1">1</Publish>
+          <Publish Event="EndDialog" Value="Exit" Order="2">1</Publish>
+        </Control>
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+      </Dialog>
+
+      <Dialog Id="GatewayUserExit" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="Title" Type="Text" X="20" Y="21" Width="330" Height="35" Text="{\WixUI_Font_Bigger}!(loc.GatewayCancelledTitle)" />
+        <Control Id="Description" Type="Text" X="20" Y="63" Width="330" Height="44" Text="!(loc.GatewayCancelledDescription)" />
+        <Control Id="Logs" Type="Text" X="20" Y="115" Width="330" Height="85" NoPrefix="yes" Text="!(loc.GatewayLogsDescription)" />
+        <Control Id="OpenLogs" Type="PushButton" X="20" Y="243" Width="92" Height="17" Text="!(loc.GatewayOpenLogs)">
+          <Publish Event="DoAction" Value="OpenGatewayInstallLogs" Order="1">1</Publish>
+          <Publish Event="SpawnDialog" Value="GatewayLogsUnavailableDlg" Order="2">GatewayInstallLogsOpened &lt;&gt; "1"</Publish>
+        </Control>
+        <Control Id="Finish" Type="PushButton" X="304" Y="243" Width="56" Height="17" Default="yes" Cancel="yes" Text="!(loc.WixUIFinish)">
+          <Publish Event="DoAction" Value="PreserveGatewayInstallLog" Order="1">1</Publish>
+          <Publish Event="EndDialog" Value="Exit" Order="2">1</Publish>
+        </Control>
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+      </Dialog>
+
+      <Dialog Id="GatewayExitDialog" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="Title" Type="Text" X="20" Y="21" Width="330" Height="35" Text="{\WixUI_Font_Bigger}!(loc.GatewayCompleteTitle)" />
+        <Control Id="Description" Type="Text" X="20" Y="63" Width="330" Height="44" Text="!(loc.GatewayCompleteDescription)" />
+        <Control Id="Logs" Type="Text" X="20" Y="115" Width="330" Height="85" NoPrefix="yes" Text="!(loc.GatewayLogsDescription)" />
+        <Control Id="OpenLogs" Type="PushButton" X="20" Y="243" Width="92" Height="17" Text="!(loc.GatewayOpenLogs)">
+          <Publish Event="DoAction" Value="OpenGatewayInstallLogs" Order="1">1</Publish>
+          <Publish Event="SpawnDialog" Value="GatewayLogsUnavailableDlg" Order="2">GatewayInstallLogsOpened &lt;&gt; "1"</Publish>
+        </Control>
+        <Control Id="Finish" Type="PushButton" X="304" Y="243" Width="56" Height="17" Default="yes" Cancel="yes" Text="!(loc.WixUIFinish)">
+          <Publish Event="DoAction" Value="PreserveGatewayInstallLog" Order="1">NOT (REMOVE = "ALL" AND GATEWAY_REMOVE_DATA = "1")</Publish>
+          <Publish Event="EndDialog" Value="Return" Order="2">1</Publish>
+        </Control>
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+      </Dialog>
+
+      <Dialog Id="GatewayLogsUnavailableDlg" Width="370" Height="210" Title="[ProductName] Setup">
+        <Control Id="Message" Type="Text" X="15" Y="15" Width="340" Height="65" Text="!(loc.GatewayLogsUnavailable)" />
+        <Control Id="TemporaryLog" Type="Text" X="15" Y="85" Width="340" Height="70" NoPrefix="yes" Text="[MsiLogFileLocation]" />
+        <Control Id="OK" Type="PushButton" X="157" Y="178" Width="56" Height="17" Default="yes" Cancel="yes" Text="OK">
+          <Publish Event="EndDialog" Value="Return">1</Publish>
+        </Control>
+      </Dialog>
 
       <Dialog Id="GatewayUnsafePathDlg" Width="300" Height="110" Title="[ProductName] Setup">
         <Control Id="Message" Type="Text" X="15" Y="13" Width="270" Height="53"
@@ -106,11 +157,19 @@
       </Dialog>
 
       <InstallUISequence>
+        <Show Dialog="GatewayFatalError" OnExit="error" />
+        <Show Dialog="GatewayUserExit" OnExit="cancel" />
+        <Show Dialog="GatewayExitDialog" OnExit="success" />
         <Show Dialog="MaintenanceWelcomeDlg" Before="ProgressDlg">Installed AND NOT RESUME AND NOT Preselected AND NOT PATCH AND REMOVE &lt;&gt; "ALL"</Show>
         <Show Dialog="ResumeDlg" Before="ProgressDlg">Installed AND (RESUME OR Preselected) AND NOT GatewayRemovalConfirmed</Show>
         <Custom Action="CheckGatewayData" Before="GatewayRemoveDlg">Installed AND REMOVE = "ALL" AND NOT GatewayRemovalConfirmed</Custom>
         <Show Dialog="GatewayRemoveDlg" Before="MaintenanceWelcomeDlg">Installed AND REMOVE = "ALL" AND NOT GatewayRemovalConfirmed AND NOT RESUME</Show>
       </InstallUISequence>
+      <AdminUISequence>
+        <Show Dialog="GatewayFatalError" OnExit="error" />
+        <Show Dialog="GatewayUserExit" OnExit="cancel" />
+        <Show Dialog="GatewayExitDialog" OnExit="success" />
+      </AdminUISequence>
     </UI>
     <UIRef Id="WixUI_Common" />
   </Fragment>

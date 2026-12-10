@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 switch ($env:KORVEXOR_DESKTOP_CLIENT) {
     'codex' {
         $knownPackages = @('OpenAI.Codex_2p2nqsd0c76g0', 'OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0')
@@ -12,7 +12,7 @@ switch ($env:KORVEXOR_DESKTOP_CLIENT) {
 $package = Get-AppxPackage | Where-Object { $_.PackageFamilyName -in $knownPackages } |
     Sort-Object { [array]::IndexOf($knownPackages, $_.PackageFamilyName) } | Select-Object -First 1
 if (!$package) { throw 'Official package not installed' }
-if ($env:KORVEXOR_DESKTOP_CLIENT -eq 'claude' -and $package.Version -lt [version]'4.16336.0.0') {
+if ($env:KORVEXOR_DESKTOP_CLIENT -eq 'claude' -and [version]$package.Version -lt [version]'4.16336.0.0') {
     throw 'This Claude Desktop package needs an update'
 }
 if ($env:KORVEXOR_DESKTOP_ACTION -eq 'detect') {
@@ -39,6 +39,68 @@ function Get-TargetProcess {
 function Start-Client {
     $explorer = Join-Path $env:SystemRoot 'explorer.exe'
     Start-Process -FilePath $explorer -ArgumentList "shell:AppsFolder\$($package.PackageFamilyName)!$appId" -WindowStyle Hidden
+}
+
+function Request-CodexQuitShortcut($process) {
+    # Codex's frameless window does not expose an accessible File menu. Its official
+    # Ctrl+Q command requests app.quit(), including the client's own quit confirmation.
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    $window = [Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+    if ($window.Current.ProcessId -ne $process.Id) { throw 'Codex quit shortcut blocked: identity' }
+    try { $window.SetFocus() } catch [InvalidOperationException] { }
+    if (!('KorvexorQuitShortcut' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Threading;
+public static class KorvexorQuitShortcut {
+    [StructLayout(LayoutKind.Sequential)] struct Keyboard { public ushort Key, Scan; public uint Flags, Time; public UIntPtr Extra; }
+    [StructLayout(LayoutKind.Sequential)] struct Mouse { public int X, Y; public uint Data, Flags, Time; public UIntPtr Extra; }
+    [StructLayout(LayoutKind.Explicit)] struct Payload {
+        [FieldOffset(0)] public Keyboard Keyboard;
+        [FieldOffset(0)] public Mouse Mouse;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct Input { public uint Type; public Payload Data; }
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
+    [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr window);
+    [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr window, int command);
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll", SetLastError=true)] static extern uint SendInput(uint count, Input[] inputs, int size);
+    static Input Key(ushort key, bool up) {
+        return new Input { Type = 1, Data = new Payload { Keyboard = new Keyboard { Key = key, Flags = up ? 2u : 0u } } };
+    }
+    public static string Request(IntPtr window, uint process) {
+        uint owner;
+        if (window == IntPtr.Zero || GetWindowThreadProcessId(window, out owner) == 0 || owner != process)
+            return "identity";
+        if (!IsWindowEnabled(window)) return "dialog";
+        if (IsIconic(window)) ShowWindowAsync(window, 9);
+        SetForegroundWindow(window);
+        for (int i = 0; i < 10 && GetForegroundWindow() != window; ++i) Thread.Sleep(50);
+        if (GetForegroundWindow() != window) return "focus";
+        // Never release or modify keys the user is currently holding.
+        foreach (int key in new[] { 0x10, 0x11, 0x12, 0x5B, 0x5C, 0x51 })
+            if ((GetAsyncKeyState(key) & 0x8000) != 0) return "keys";
+        GetWindowThreadProcessId(window, out owner);
+        if (owner != process || GetForegroundWindow() != window) return "focus";
+        var keys = new[] { Key(0x11, false), Key(0x51, false), Key(0x51, true), Key(0x11, true) };
+        uint sent = SendInput(4, keys, Marshal.SizeOf(typeof(Input)));
+        if (sent == 4) return "sent";
+        if (sent > 0) {
+            var release = new[] { Key(0x51, true), Key(0x11, true) };
+            SendInput(2, release, Marshal.SizeOf(typeof(Input)));
+        }
+        return "input";
+    }
+}
+'@
+    }
+    $result = [KorvexorQuitShortcut]::Request($process.MainWindowHandle, $process.Id)
+    if ($result -ne 'sent') { throw "Codex quit shortcut blocked: $result" }
+    return $true
 }
 
 function Invoke-ExitMenuItem($container, $menuItem, $processId) {
@@ -111,6 +173,11 @@ if ($running.Count -gt 0 -and $windows.Count -eq 0) {
 }
 foreach ($process in $windows) {
     if ($process.HasExited) { continue }
+    if ($env:KORVEXOR_DESKTOP_CLIENT -eq 'codex') {
+        $null = Request-CodexQuitShortcut $process
+        # Quit applies to the entire app; do not send a second shortcut to another window.
+        break
+    }
     if (!(Request-ClientQuit $process) -and !$process.CloseMainWindow() -and !$process.HasExited) {
         throw 'Client refused to quit'
     }

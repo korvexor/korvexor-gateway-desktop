@@ -7,6 +7,7 @@ const globalStatus = document.querySelector('#global-status');
 const version = document.querySelector('#app-version');
 const updateStatus = document.querySelector('#update-status');
 const installUpdate = document.querySelector('[data-action="install_update"]');
+const cancelUpdate = document.querySelector('[data-action="cancel_update"]');
 const keyDialog = document.querySelector('#key-editor');
 const keyField = document.querySelector('#client-key');
 const keyError = document.querySelector('#key-error');
@@ -15,6 +16,8 @@ const installs = new Map();
 const notes = new Map();
 let busy = false;
 let checkingUpdate = false;
+let updating = false;
+let updatePhase = '';
 let clients = [];
 let updateVersion;
 let confirmedAction;
@@ -54,8 +57,10 @@ function cardNote(info) {
 }
 
 function installerNote(install) {
-  const labels = { authorizing: '准备下载', downloading: '正在下载', verifying: '检查文件',
-    ready: '安装包就绪', waiting: '等待安装', installed: '安装完成' };
+  const labels = {
+    authorizing: '准备下载', downloading: '正在下载', verifying: '检查文件',
+    ready: '下载完成', cancelled: '已取消',
+  };
   const percent = install.phase === 'downloading' && install.total
     ? ` ${Math.min(100, Math.floor(install.received * 100 / install.total))}%` : '';
   const failed = install.phase === 'failed';
@@ -64,7 +69,7 @@ function installerNote(install) {
 }
 
 function saveInstallerResult(client, action, result) {
-  if (result.phase === 'failed') result.label = action === 'prepare_installer' ? '下载未完成' : '安装未完成';
+  if (result.phase === 'failed') result.label = '下载未完成';
   installs.set(client, result);
   return result;
 }
@@ -79,11 +84,16 @@ function render() {
   version.disabled = busy || checkingUpdate || !version.textContent;
   if (installUpdate) {
     installUpdate.disabled = busy || checkingUpdate;
-    installUpdate.hidden = !updateVersion;
+    installUpdate.hidden = !updateVersion || updating;
     if (updateVersion) {
       installUpdate.title = `更新到 v${updateVersion}`;
       installUpdate.setAttribute('aria-label', installUpdate.title);
     }
+  }
+  if (cancelUpdate) {
+    const canCancel = updating && updatePhase === 'downloading';
+    cancelUpdate.hidden = !canCancel;
+    cancelUpdate.disabled = !canCancel;
   }
   if (keyDialog?.open) {
     keyField.disabled = busy;
@@ -109,9 +119,7 @@ function render() {
     const note = cardNote(info);
     setText(card, '[data-note]', note?.label ?? '');
     setButtonLabel(card, 'apply', info.key_mask ? '修改配置' : '配置网关');
-    const downloadLabel = install?.phase === 'ready' ? '打开安装'
-      : install?.phase === 'waiting' ? '检查安装' : `下载 ${card.dataset.name}`;
-    setButtonLabel(card, 'prepare_installer', downloadLabel);
+    setButtonLabel(card, 'prepare_installer', `下载 ${card.dataset.name}`);
     for (const button of card.querySelectorAll('button')) {
       const action = button.dataset.action;
       button.disabled = busy;
@@ -131,8 +139,14 @@ function render() {
         case 'prepare_installer':
           button.disabled ||= !sandbox.hidden;
           break;
-        case 'cancel_installer':
-          button.hidden = install?.phase !== 'waiting';
+        case 'cancel_installer': {
+          const active = install && ['authorizing', 'downloading'].includes(install.phase);
+          button.hidden = !active;
+          button.disabled = !active;
+          break;
+        }
+        case 'open_installer':
+          button.hidden = install?.phase !== 'ready';
           break;
         case 'show_status':
           button.hidden = !note;
@@ -192,12 +206,28 @@ function confirmOperation(label, detail, run) {
   statusDialog.querySelector('[data-action="close_status"]').textContent = '取消';
 }
 
+async function hydrateSavedInstallers() {
+  if (!sandbox.hidden) return;
+  for (const info of clients) {
+    if (installs.has(info.client)) continue;
+    try {
+      const progress = await invoke('installer_progress', { client: info.client });
+      if (progress?.phase === 'ready' && !installs.has(info.client)) {
+        installs.set(info.client, progress);
+      }
+    } catch {
+      // Optional discovery must never fail the main status view.
+    }
+  }
+}
+
 async function refresh() {
   try {
     const status = await invoke('status');
     sandbox.hidden = !status.sandbox;
     clients = status.clients;
     globalStatus.textContent = '';
+    await hydrateSavedInstallers();
   } catch (error) {
     globalStatus.textContent = `状态回读失败 · ${error}`;
   }
@@ -224,10 +254,10 @@ async function installerAction(client, action, key) {
         }
       }, 350);
       result = await invoke(action, { client, key });
-    } else if (action === 'launch_installer') {
+    } else if (action === 'open_installer') {
       result = await invoke(action, { client });
     } else {
-      result = await invoke('check_installer', { client, cancel: action === 'cancel_installer' });
+      throw new Error('不支持的下载操作');
     }
     return saveInstallerResult(client, action, result);
   } finally {
@@ -260,15 +290,21 @@ async function checkForUpdates(manual = false) {
 }
 
 async function installAvailableUpdate() {
-  if (!updateVersion || checkingUpdate) return;
+  if (!updateVersion || checkingUpdate || busy) return;
   busy = true;
+  updating = true;
+  updatePhase = 'downloading';
+  let recheckAvailable = false;
   delete updateStatus.dataset.error;
   render();
   try {
     const progress = new window.__TAURI__.core.Channel(event => {
       if (event.phase === 'installing') {
+        updatePhase = 'installing';
         updateStatus.textContent = '正在安装更新…';
+        render();
       } else {
+        updatePhase = 'downloading';
         const percent = event.total ? ` ${Math.min(100, Math.floor(event.downloaded * 100 / event.total))}%` : '';
         updateStatus.textContent = `正在下载更新…${percent}`;
       }
@@ -277,12 +313,25 @@ async function installAvailableUpdate() {
     await invoke('install_update', { version: updateVersion, progress });
     updateVersion = undefined;
   } catch (error) {
-    updateStatus.textContent = String(error);
-    updateStatus.dataset.error = '';
+    const message = String(error);
+    if (message.includes('下载已取消')) {
+      delete updateStatus.dataset.error;
+      updateStatus.textContent = '已取消更新。';
+    } else {
+      updateStatus.textContent = message;
+      updateStatus.dataset.error = '';
+      if (message.includes('可用版本已变化')) {
+        updateVersion = undefined;
+        recheckAvailable = true;
+      }
+    }
   } finally {
     busy = false;
+    updating = false;
+    updatePhase = '';
     render();
   }
+  if (recheckAvailable) void checkForUpdates(false);
 }
 
 async function runWindowAction(action) {
@@ -309,7 +358,7 @@ async function performClientAction(card, action, key = null, fromEditor = false)
       const result = await installerAction(client, action, key);
       completed = result.phase !== 'failed';
       if (!completed && fromEditor) keyError.textContent = result.message;
-      if (!completed && !fromEditor && action !== 'cancel_installer') details = installerNote(result);
+      if (!completed && !fromEditor) details = installerNote(result);
     } else {
       notes.set(client, { label: action === 'test_inference' ? '正在测试' : '正在处理' });
       render();
@@ -337,7 +386,9 @@ async function performClientAction(card, action, key = null, fromEditor = false)
       showStatus(current);
     }
   } catch (error) {
-    if (action.endsWith('_installer')) {
+    if (action === 'open_installer') {
+      showStatus(info, { label: '无法打开文件夹', detail: String(error), error: true });
+    } else if (action.endsWith('_installer')) {
       const result = saveInstallerResult(client, action, { phase: 'failed', message: String(error) });
       if (!fromEditor) showStatus(info, installerNote(result));
     } else {
@@ -360,6 +411,27 @@ async function handle(event) {
   if (action === 'open_website') {
     try {
       await invoke(action);
+    } catch (error) {
+      globalStatus.textContent = String(error);
+    }
+    return;
+  }
+  if (action === 'cancel_update') {
+    if (!updating || updatePhase !== 'downloading') return;
+    updateStatus.textContent = '正在取消更新…';
+    try {
+      await invoke('cancel_update');
+    } catch (error) {
+      globalStatus.textContent = String(error);
+    }
+    return;
+  }
+  if (action === 'cancel_installer') {
+    const card = button.closest('[data-client]');
+    const client = card?.dataset.client;
+    if (!client) return;
+    try {
+      await invoke('cancel_installer', { client });
     } catch (error) {
       globalStatus.textContent = String(error);
     }
@@ -413,13 +485,7 @@ async function handle(event) {
     return confirmOperation(action === 'restart' ? '重启应用' : '恢复并重启',
       `请先保存 ${card.dataset.name} 中的工作。`, () => performClientAction(card, action));
   }
-  if (action === 'cancel_installer') {
-    return confirmOperation('结束任务', '请先关闭系统安装界面。', () => performClientAction(card, action));
-  }
   if (action === 'prepare_installer') {
-    const phase = installs.get(info.client)?.phase;
-    if (phase === 'ready') return performClientAction(card, 'launch_installer');
-    if (phase === 'waiting') return performClientAction(card, 'check_installer');
     if (!info.key_mask) return editKey(card, info, action);
   }
   await performClientAction(card, action);

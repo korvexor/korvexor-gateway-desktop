@@ -65,6 +65,34 @@ mod tests {
             temporary.path()
         ));
     }
+
+    #[test]
+    fn validates_resumed_update_range_and_size_bounds() {
+        use super::{UpdateRangePlan, validate_update_response};
+
+        assert_eq!(
+            validate_update_response(200, 0, None, None, Some(100), 1024),
+            Ok(UpdateRangePlan::Append { total: Some(100) })
+        );
+        assert_eq!(
+            validate_update_response(206, 40, Some(100), Some("bytes 40-99/100"), Some(60), 1024),
+            Ok(UpdateRangePlan::Append { total: Some(100) })
+        );
+        assert_eq!(
+            validate_update_response(200, 40, Some(100), None, Some(100), 1024),
+            Ok(UpdateRangePlan::RestartFromZero { total: Some(100) })
+        );
+        assert!(
+            validate_update_response(206, 40, Some(100), Some("bytes 41-99/100"), Some(59), 1024)
+                .is_err()
+        );
+        assert!(
+            validate_update_response(206, 40, Some(100), Some("bytes 40-99/101"), Some(60), 1024)
+                .is_err()
+        );
+        assert!(validate_update_response(200, 0, None, None, Some(2048), 1024).is_err());
+        assert!(validate_update_response(404, 0, None, None, Some(10), 1024).is_err());
+    }
 }
 
 use url::Url;
@@ -110,4 +138,64 @@ fn is_https_resource(url: &Url) -> bool {
         && url.password().is_none()
         && url.query().is_none()
         && url.fragment().is_none()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum UpdateRangePlan {
+    Append { total: Option<u64> },
+    RestartFromZero { total: Option<u64> },
+}
+
+pub(super) fn validate_update_response(
+    status: u16,
+    offset: u64,
+    expected_total: Option<u64>,
+    content_range: Option<&str>,
+    content_length: Option<u64>,
+    max_bytes: u64,
+) -> Result<UpdateRangePlan, String> {
+    if offset == 0 {
+        if status != 200 {
+            return Err("更新服务未返回完整的安装包".into());
+        }
+        if content_length.is_some_and(|length| length == 0 || length > max_bytes) {
+            return Err("更新包长度超出安全上限".into());
+        }
+        return Ok(UpdateRangePlan::Append {
+            total: content_length,
+        });
+    }
+    if status == 200 {
+        if content_length.is_some_and(|length| length == 0 || length > max_bytes) {
+            return Err("更新包长度超出安全上限".into());
+        }
+        return Ok(UpdateRangePlan::RestartFromZero {
+            total: content_length,
+        });
+    }
+    if status != 206 {
+        return Err("更新断点续传响应状态无效".into());
+    }
+    let range = content_range.ok_or("更新断点续传缺少范围信息")?;
+    let (span, total_str) = range
+        .strip_prefix("bytes ")
+        .and_then(|value| value.split_once('/'))
+        .ok_or("更新断点续传范围格式无效")?;
+    let (start_str, end_str) = span.split_once('-').ok_or("更新断点续传范围格式无效")?;
+    let start: u64 = start_str.parse().map_err(|_| "更新断点续传范围格式无效")?;
+    let end: u64 = end_str.parse().map_err(|_| "更新断点续传范围格式无效")?;
+    let total: u64 = total_str.parse().map_err(|_| "更新断点续传范围格式无效")?;
+    if total == 0
+        || total > max_bytes
+        || start != offset
+        || end + 1 != total
+        || expected_total.is_some_and(|known| known != total)
+    {
+        return Err("更新断点续传返回的范围与当前文件不一致".into());
+    }
+    let remaining = total - offset;
+    if content_length.is_some_and(|length| length != remaining) {
+        return Err("更新断点续传长度与范围不匹配".into());
+    }
+    Ok(UpdateRangePlan::Append { total: Some(total) })
 }

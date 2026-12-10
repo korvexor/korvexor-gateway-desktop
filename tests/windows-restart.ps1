@@ -1,11 +1,13 @@
-param([ValidateSet('success', 'refused', 'unknown', 'tray')][string]$Scenario)
+param([ValidateSet('success', 'refused', 'unknown', 'tray', 'codex-shortcut', 'codex-blocked')][string]$Scenario)
 $ErrorActionPreference = 'Stop'
 $env:KORVEXOR_DESKTOP_CLIENT = 'claude'
 $env:KORVEXOR_DESKTOP_ACTION = 'restart'
 $scriptPath = Join-Path $PSScriptRoot '../src/desktop/windows.ps1'
 $restart = [scriptblock]::Create([IO.File]::ReadAllText($scriptPath))
 
-if ($Scenario -eq 'tray') {
+if ($Scenario -in @('tray', 'codex-shortcut', 'codex-blocked')) {
+    $shortcut = $Scenario -in @('codex-shortcut', 'codex-blocked')
+    if ($shortcut) { $env:KORVEXOR_DESKTOP_CLIENT = 'codex' }
     $testName = 'KorvexorRestartFixture' + [guid]::NewGuid().ToString('N')
     $testFolder = Join-Path ([IO.Path]::GetTempPath()) $testName
     $null = [IO.Directory]::CreateDirectory($testFolder)
@@ -20,26 +22,25 @@ if ($Scenario -eq 'tray') {
   </runtime>
 </configuration>
 '@)
-        Add-Type -OutputAssembly $testExecutable -OutputType WindowsApplication `
-            -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @'
+        $fixtureSource = @'
 using System;
 using System.Windows.Forms;
 
 public static class RestartFixture {
     [STAThread]
     public static void Main() {
-        using (var app = new Form { Text = "Korvexor restart test fixture" }) {
+        using (var app = new ShortcutForm { Text = "Korvexor restart test fixture" }) {
             var menu = new MenuStrip();
             var file = new ToolStripMenuItem("File");
             var exit = new ToolStripMenuItem("Exit");
             menu.Items.Add(file);
             file.DropDownItems.Add(exit);
-            app.Controls.Add(menu);
+            if (!ShortcutForm.ShortcutOnly) app.Controls.Add(menu);
             app.MainMenuStrip = menu;
             bool quitting = false;
             exit.Click += (sender, args) => { quitting = true; app.Close(); };
             app.FormClosing += (sender, args) => {
-                if (quitting) return;
+                if (quitting || app.ShortcutQuit) return;
                 args.Cancel = true;
                 app.Hide();
             };
@@ -47,17 +48,34 @@ public static class RestartFixture {
         }
     }
 }
+public class ShortcutForm : Form {
+    public static bool ShortcutOnly = SHORTCUT_ONLY;
+    public bool ShortcutQuit;
+    protected override bool ProcessCmdKey(ref Message message, Keys keys) {
+        if (ShortcutOnly && keys == (Keys.Control | Keys.Q)) {
+            ShortcutQuit = true;
+            Close();
+            return true;
+        }
+        return base.ProcessCmdKey(ref message, keys);
+    }
+}
 '@
+        $fixtureSource = $fixtureSource.Replace('SHORTCUT_ONLY', $shortcut.ToString().ToLowerInvariant())
+        Add-Type -OutputAssembly $testExecutable -OutputType WindowsApplication `
+            -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition $fixtureSource
+        $fixtureFamily = if ($shortcut) { 'OpenAI.Codex_2p2nqsd0c76g0' } else { 'Claude_pzs8sxrjxfjjc' }
+        $fixtureApp = if ($shortcut) { 'App' } else { 'Claude' }
         function Get-AppxPackage {
-            [pscustomobject]@{PackageFamilyName='Claude_pzs8sxrjxfjjc'; Version=[version]'5.10.0.0'; PackageFullName='fixture'; InstallLocation=$testFolder}
+            [pscustomobject]@{PackageFamilyName=$fixtureFamily; Version=[version]'5.10.0.0'; PackageFullName='fixture'; InstallLocation=$testFolder}
         }
         function Get-AppxPackageManifest($Package) {
             [pscustomobject]@{Package=[pscustomobject]@{Applications=[pscustomobject]@{
-                Application=[pscustomobject]@{Id='Claude'; Executable="$testName.exe"}
+                Application=[pscustomobject]@{Id=$fixtureApp; Executable="$testName.exe"}
             }}}
         }
         function Start-Process($FilePath, $ArgumentList, $WindowStyle) {
-            if (!$started.original.HasExited -or $ArgumentList -notlike '*Claude_pzs8sxrjxfjjc!Claude') {
+            if (!$started.original.HasExited -or $ArgumentList -ne "shell:AppsFolder\$fixtureFamily!$fixtureApp") {
                 throw 'Unexpected launch order or target'
             }
             $started.replacement = Microsoft.PowerShell.Management\Start-Process -FilePath $testExecutable -PassThru
@@ -71,6 +89,21 @@ public static class RestartFixture {
             if ([DateTime]::UtcNow -ge $readyBy) { throw 'Test window failed to start' }
             Start-Sleep -Milliseconds 100
         } while ($true)
+        if ($Scenario -eq 'codex-blocked') {
+            $rejected = $false
+            try { & $restart } catch {
+                if ($_.Exception.Message -ne 'Codex quit shortcut blocked: focus') { throw }
+                $rejected = $true
+            }
+            if (!$rejected -or $started.original.HasExited -or $started.replacement) {
+                throw 'An unavailable interactive desktop must preserve the original process and refuse relaunch.'
+            }
+            if ([KorvexorQuitShortcut]::Request($started.original.MainWindowHandle, 0) -ne 'identity') {
+                throw 'Window ownership must be checked before sending any keyboard input.'
+            }
+            Write-Output 'Windows restart guard passed: inaccessible desktop and wrong window owner; original app preserved.'
+            return
+        }
         & $restart
         if (!$started.original.HasExited -or !$started.replacement -or $started.replacement.HasExited) {
             throw 'Expected the original app to quit through its menu and a replacement to start'
@@ -86,7 +119,7 @@ public static class RestartFixture {
         [IO.File]::Delete($testConfig)
         [IO.Directory]::Delete($testFolder)
     }
-    Write-Output 'Windows restart fixture passed (tray)'
+    Write-Output "Windows restart fixture passed ($Scenario)"
     return
 }
 

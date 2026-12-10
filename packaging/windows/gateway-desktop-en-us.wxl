@@ -1,4 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <WixLocalization Culture="en-US" xmlns="http://schemas.microsoft.com/wix/2006/localization">
-  <String Id="FatalErrorDescription2">Installation log: [MsiLogFileLocation]. Send this file to support to identify the failed step.</String>
+  <String Id="GatewayFailedTitle">Setup could not complete</String>
+  <String Id="GatewayFailedDescription">An error interrupted setup. Open the installation logs to identify the failed step before trying again.</String>
+  <String Id="GatewayCancelledTitle">Setup was cancelled</String>
+  <String Id="GatewayCancelledDescription">Setup was interrupted before it could complete. You can run setup again when you are ready.</String>
+  <String Id="GatewayCompleteTitle">Setup completed</String>
+  <String Id="GatewayCompleteDescription">The requested setup operation completed. Click Finish to close setup.</String>
+  <String Id="GatewayLogsDescription">Open logs saves a diagnostic snapshot and shows it in your logs folder: %LOCALAPPDATA%\com.korvexor.gateway-desktop\logs\install. Finish also saves a snapshot, except after uninstalling with data deletion selected. Review logs before sharing them with support.</String>
+  <String Id="GatewayOpenLogs">Open &amp;logs</String>
+  <String Id="GatewayLogsUnavailable">Setup could not save or open the logs folder. If available, copy the temporary log below before closing setup. For a complete persistent log, run Install.cmd supplied beside this MSI.</String>
 </WixLocalization>

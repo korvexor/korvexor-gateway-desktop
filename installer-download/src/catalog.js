@@ -1,7 +1,7 @@
 import { isIP } from 'node:net';
 
 const products = ['codex', 'claude'];
-const platforms = { windows: ['msix', 'msixbundle', 'msi', 'exe'], macos: ['dmg', 'pkg'] };
+const platforms = { windows: ['msix', 'msixbundle', 'msi', 'exe', 'zip'], macos: ['dmg', 'pkg'] };
 const archs = ['x64', 'arm64'];
 const sha256 = /^[a-fA-F0-9]{64}$/;
 const reservedWindowsName = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
@@ -62,11 +62,13 @@ export function readCatalog(catalog, limits, allowLoopbackHttp) {
       throw new Error('invalid installer metadata');
     }
     if (typeof signer !== 'string' || !(platform === 'windows' ? sha256 : /^[A-Z0-9]{10}$/).test(signer)
-      || ((installerType === 'dmg' || bundleId !== undefined)
+      || ((installerType === 'dmg' || (bundleId !== undefined && installerType !== 'zip'))
         && (typeof bundleId !== 'string' || !/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(bundleId)
           || bundleId.length > 180))) {
       throw new Error('invalid installer signing metadata');
     }
+    if (installerType === 'zip' && (product !== 'codex' || platform !== 'windows'
+      || bundleId !== 'OpenAI.Codex_2p2nqsd0c76g0')) throw new Error('invalid licensed bundle identity');
     const redirects = asset.redirectUrls ?? [];
     if (!Array.isArray(redirects) || redirects.length > 4) throw new Error('invalid installer redirects');
     const sourceUrls = [asset.sourceUrl, ...redirects].map((value) => {

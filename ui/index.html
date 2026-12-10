@@ -25,6 +25,7 @@
       <button class="quiet" data-action="open_website">官网 <span aria-hidden="true">↗</span></button>
       <button id="app-version" class="quiet version" data-action="check_update" title="检查更新" disabled></button>
       <button class="primary" data-action="install_update" hidden>更新</button>
+      <button class="quiet" data-action="cancel_update" hidden>取消更新</button>
     </div>
     <div class="window-controls" role="group" aria-label="窗口控制">
       <button class="window-button minimize" data-action="minimize_window" aria-label="最小化" title="最小化"></button>
@@ -47,8 +48,9 @@
         </div>
         <div class="client-footer">
           <button class="download-button" data-action="prepare_installer" disabled><svg aria-hidden="true"><use href="#icon-download"/></svg><span>下载 Codex</span></button>
+          <button class="quiet" data-action="cancel_installer" hidden>取消下载</button>
           <button class="quiet" data-action="download"><svg aria-hidden="true"><use href="#icon-link"/></svg><span>官方下载</span></button>
-          <button class="quiet" data-action="cancel_installer" hidden>结束任务</button>
+          <button class="quiet" data-action="open_installer" hidden>打开文件夹</button>
           <button class="quiet client-note" data-action="show_status" hidden><span data-note></span></button>
         </div>
       </article>
@@ -66,8 +68,9 @@
         </div>
         <div class="client-footer">
           <button class="download-button" data-action="prepare_installer" disabled><svg aria-hidden="true"><use href="#icon-download"/></svg><span>下载 Claude</span></button>
+          <button class="quiet" data-action="cancel_installer" hidden>取消下载</button>
           <button class="quiet" data-action="download"><svg aria-hidden="true"><use href="#icon-link"/></svg><span>官方下载</span></button>
-          <button class="quiet" data-action="cancel_installer" hidden>结束任务</button>
+          <button class="quiet" data-action="open_installer" hidden>打开文件夹</button>
           <button class="quiet client-note" data-action="show_status" hidden><span data-note></span></button>
         </div>
       </article>

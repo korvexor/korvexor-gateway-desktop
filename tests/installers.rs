@@ -25,6 +25,22 @@ fn a_grant_is_bound_to_the_requested_platform_and_artifact() {
 }
 
 #[test]
+fn renewed_tickets_must_still_describe_the_identical_installer() {
+    let original = grant();
+    let mut renewed = grant();
+    renewed.download_token = "replacement-ticket".into();
+    assert!(original.same_artifact(&renewed));
+    renewed.size_bytes += 1;
+    assert!(!original.same_artifact(&renewed));
+    renewed = grant();
+    renewed.signer = "f".repeat(64);
+    assert!(!original.same_artifact(&renewed));
+    renewed = grant();
+    renewed.version = "2.0.0".into();
+    assert!(!original.same_artifact(&renewed));
+}
+
+#[test]
 fn grants_reject_unsupported_routes_and_local_paths() {
     for url in [
         "http://downloads.example.test/v1/installers",
@@ -60,10 +76,84 @@ fn grants_require_a_valid_platform_identity_and_matching_file_type() {
 }
 
 #[test]
+fn licensed_codex_bundle_is_restricted_to_its_official_windows_identity() {
+    let mut bundle = grant();
+    bundle.download_url = bundle.download_url.replace("/claude/", "/codex/");
+    bundle.filename = "Codex-windows-x64.zip".into();
+    bundle.installer_type = "zip".into();
+    bundle.bundle_id = Some("OpenAI.Codex_2p2nqsd0c76g0".into());
+    assert!(bundle.validate("codex", "windows", "x64").is_ok());
+    bundle.bundle_id = Some("another.product".into());
+    assert!(bundle.validate("codex", "windows", "x64").is_err());
+    bundle.bundle_id = None;
+    assert!(bundle.validate("codex", "windows", "x64").is_err());
+}
+
+#[test]
+fn codex_bundle_extracts_only_two_fixed_files_without_overwriting_existing_data() {
+    use gateway_desktop::installers::extract_codex_bundle;
+    use std::io::Write;
+    fn archive(names: &[&str]) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for name in names {
+            writer
+                .start_file(
+                    *name,
+                    zip::write::SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Stored),
+                )
+                .unwrap();
+            writer.write_all(b"fixture").unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+    let good = archive(&["application.msix", "license.xml"]);
+    let directory = tempfile::tempdir().unwrap();
+    let (package, license) = extract_codex_bundle(Cursor::new(&good), directory.path()).unwrap();
+    assert_eq!(std::fs::read(package).unwrap(), b"fixture");
+    assert_eq!(std::fs::read(license).unwrap(), b"fixture");
+    assert!(extract_codex_bundle(Cursor::new(&good), directory.path()).is_err());
+    for names in [
+        vec!["../application.msix", "license.xml"],
+        vec!["application.msix"],
+        vec!["application.msix", "license.xml", "run.cmd"],
+        vec!["application.msix", "unexpected.xml"],
+    ] {
+        let fresh = tempfile::tempdir().unwrap();
+        assert!(extract_codex_bundle(Cursor::new(archive(&names)), fresh.path()).is_err());
+    }
+}
+
+#[test]
 fn a_missing_installer_or_download_permission_has_an_official_fallback() {
     use gateway_desktop::installers::installer_authorization_failure;
 
     assert!(installer_authorization_failure(404).contains("官方下载"));
-    assert!(installer_authorization_failure(503).contains("官方下载"));
-    assert!(installer_authorization_failure(403).contains("未获得下载授权"));
+    assert!(installer_authorization_failure(503).contains("下载服务尚未就绪"));
+    assert!(installer_authorization_failure(403).contains("下载权限"));
+    assert!(installer_authorization_failure(401).contains("Key 无效"));
+    assert!(installer_authorization_failure(502).contains("下载服务连接失败"));
+}
+
+#[test]
+fn verified_downloads_survive_app_shutdown_and_never_publish_corrupt_content() {
+    use gateway_desktop::installers::save_verified_installer;
+    let downloads = tempfile::tempdir().unwrap();
+    let expected = grant();
+    assert!(save_verified_installer(Cursor::new(b"bad"), &expected, downloads.path()).is_err());
+    assert!(!downloads.path().join("Korvexor").exists());
+    let saved = save_verified_installer(Cursor::new(b"abc"), &expected, downloads.path()).unwrap();
+    let directory = saved.directory.clone();
+    drop(saved);
+    assert_eq!(
+        std::fs::read(directory.join("Claude.msix")).unwrap(),
+        b"abc"
+    );
+    let receipt = std::fs::read_to_string(directory.join("download.json")).unwrap();
+    assert!(!receipt.contains(&expected.download_token));
+    assert!(!receipt.contains("downloadToken"));
+    let another =
+        save_verified_installer(Cursor::new(b"abc"), &expected, downloads.path()).unwrap();
+    assert_ne!(directory, another.directory);
+    assert!(directory.join("Claude.msix").exists());
 }

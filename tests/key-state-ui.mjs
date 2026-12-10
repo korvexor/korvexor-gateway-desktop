@@ -12,14 +12,22 @@ function clientCard(client, name) {
   const note = element();
   const credential = element();
   const model = element();
-  const buttons = ['apply', 'prepare_installer', 'show_status'].map(action => element({ dataset: { action } }));
+  const buttons = ['apply', 'prepare_installer', 'cancel_installer', 'open_installer', 'show_status']
+    .map(action => element({
+      dataset: { action },
+      hidden: action === 'cancel_installer' || action === 'open_installer',
+    }));
+  const buttonMap = Object.fromEntries(buttons.map(button => [button.dataset.action, button]));
+  const labels = Object.fromEntries(buttons.map(button => [button.dataset.action, element()]));
   const card = { dataset: { client, name }, querySelectorAll: () => buttons,
-    querySelector: selector => ({ '[data-status]': status, '[data-note]': note, '[data-credential]': credential, '[data-model]': model })[selector],
+    querySelector: selector => labels[selector.match(/^\[data-action="([^"]+)"\] span$/)?.[1]] ??
+      ({ '[data-status]': status, '[data-note]': note, '[data-credential]': credential, '[data-model]': model })[selector],
   };
-  return { card, status, note, credential, model };
+  return { card, status, note, credential, model, labels, buttons: buttonMap };
 }
 
-async function boot({ refreshFails = false, saved = false, downloadFails = false,
+async function boot({ refreshFails = false, saved = false, downloadFails = false, installed = true,
+  installerPhase = 'ready', prepareHook, savedProgress, installUpdateHook,
   update = { state: 'current', message: '当前暂无可用更新' } } = {}) {
   const codex = clientCard('codex', 'Codex');
   const claude = clientCard('claude', 'Claude');
@@ -48,6 +56,7 @@ async function boot({ refreshFails = false, saved = false, downloadFails = false
   const globals = {
     '#sandbox': element({ hidden: true }), '#global-status': element(), '#app-version': element(),
     '#update-status': element(), '[data-action="install_update"]': element({ hidden: true }),
+    '[data-action="cancel_update"]': element({ hidden: true }),
     '#key-editor': editor, '#client-key': key, '#key-submit': keySubmit, '#key-error': keyError,
     '#client-status': statusDialog, '#client-status-title': element(), '#client-status-detail': element(),
     '#client-profile': element(), '#profile-path': element(),
@@ -56,7 +65,7 @@ async function boot({ refreshFails = false, saved = false, downloadFails = false
   const listeners = {};
   const calls = [];
   let inspections = 0;
-  const initial = { client: 'codex', installed: true, configured: saved, automatic: true,
+  const initial = { client: 'codex', installed, configured: saved, automatic: true,
     key_mask: saved ? '••••A001' : null };
   const other = { ...initial, client: 'claude', configured: false, key_mask: null };
   const context = vm.createContext({
@@ -72,10 +81,20 @@ async function boot({ refreshFails = false, saved = false, downloadFails = false
       }
       if (command === 'operate') return args.action === 'test_inference'
         ? { state: 'verified' } : { state: 'restart_pending', message: '配置已写入，客户端仍在运行。' };
-      if (command === 'prepare_installer') return downloadFails
-        ? { phase: 'failed', message: '当前暂无安装包，可使用官方下载。' } : { phase: 'ready', message: '下载成功。' };
-      if (command === 'launch_installer') return { phase: 'waiting', message: '请完成安装。' };
-      if (command === 'open_download' || command === 'install_update') return;
+      if (command === 'prepare_installer') {
+        if (prepareHook) return prepareHook(args);
+        return downloadFails
+          ? { phase: 'failed', message: '当前暂无安装包，可使用官方下载。' } : { phase: installerPhase, message: '安装计划已检查。' };
+      }
+      if (command === 'cancel_installer') return true;
+      if (command === 'cancel_update') return;
+      if (command === 'installer_progress') return savedProgress?.[args.client] ?? null;
+      if (command === 'open_installer') return { phase: 'ready', message: '已打开下载目录。' };
+      if (command === 'install_update') {
+        if (installUpdateHook) return installUpdateHook(args);
+        return;
+      }
+      if (command === 'open_download') return;
       if (inspections++ === 0) return { sandbox: false, clients: [initial, other] };
       if (refreshFails) throw new Error('fixture-status-unavailable');
       return { sandbox: false, clients: [{ ...initial, configured: true, configuration_state: 'configured',
@@ -97,6 +116,16 @@ async function boot({ refreshFails = false, saved = false, downloadFails = false
     submit: () => listeners.submit({ target: form, preventDefault() {} }),
   };
 }
+
+test('installed and missing clients can both download full packages for manual installation', async () => {
+  const missing = await boot({ installed: false });
+  assert.equal(missing.codex.labels.prepare_installer.textContent, '下载 Codex');
+  const existing = await boot({ saved: true });
+  assert.equal(existing.codex.labels.prepare_installer.textContent, '下载 Codex');
+  await existing.click(existing.codex, 'prepare_installer');
+  assert.equal(existing.codex.note.textContent, '下载完成');
+  assert.equal(existing.calls.filter(call => call.command === 'launch_installer').length, 0);
+});
 
 test('a single configuration editor opens on demand and cancels without retaining the draft', async () => {
   const view = await boot();
@@ -151,15 +180,18 @@ test('a refresh failure leaves the completed action result visible', async () =>
   assert.match(view.globals['#global-status'].textContent, /fixture-status-unavailable/);
 });
 
-test('download authority uses the stored Key and the same button opens the prepared installer', async () => {
+test('download uses the saved Key and only opens the folder when explicitly requested', async () => {
   const view = await boot({ saved: true });
   await view.click(view.codex, 'prepare_installer');
   const { args } = view.calls.find(call => call.command === 'prepare_installer');
   assert.equal(args.client, 'codex');
   assert.equal(args.key, null);
   assert.equal(view.editor.open, false);
-  await view.click(view.codex, 'prepare_installer');
-  assert.equal(view.calls.find(call => call.command === 'launch_installer').args.client, 'codex');
+  assert.equal(view.statusDialog.open, false);
+  assert.equal(view.calls.some(call => call.command === 'launch_installer'), false);
+  await view.click(view.codex, 'open_installer');
+  assert.equal(view.calls.find(call => call.command === 'open_installer').args.client, 'codex');
+  assert.equal(view.calls.filter(call => call.command === 'prepare_installer').length, 1);
 });
 
 test('a failed download remains a card status and does not reopen the Key editor', async () => {
@@ -232,4 +264,58 @@ test('startup stays quiet when the update service is unavailable and the version
   await view.click(null, 'check_update');
   assert.equal(view.calls.filter(call => call.command === 'check_update').length, 2);
   assert.match(view.globals['#update-status'].textContent, /offline fixture/);
+});
+
+test('in-flight download can be cancelled while busy and finishes as cancelled without error dialog', async () => {
+  let resolveDownload;
+  const view = await boot({
+    saved: true,
+    prepareHook: () => new Promise(resolve => { resolveDownload = resolve; }),
+  });
+  const pending = view.click(view.codex, 'prepare_installer');
+  await new Promise(resolve => setImmediate(resolve));
+  await view.click(view.codex, 'cancel_installer');
+  assert.equal(view.calls.filter(call => call.command === 'cancel_installer').length, 1);
+  resolveDownload({ phase: 'cancelled', message: '已取消本次下载。' });
+  await pending;
+  assert.equal(view.codex.note.textContent, '已取消');
+  assert.equal(view.statusDialog.open, false);
+});
+
+test('startup hydrates previously saved installer folder so open button appears after restart', async () => {
+  const view = await boot({
+    savedProgress: {
+      codex: { phase: 'ready', message: '版本 26.1201.5006.0 已保存到 D:/Downloads/Korvexor/codex。' },
+    },
+  });
+  assert.equal(view.codex.note.textContent, '下载完成');
+  assert.equal(view.codex.buttons.open_installer.hidden, false);
+  assert.equal(view.claude.buttons.open_installer.hidden, true);
+});
+
+test('in-flight self-update can be cancelled while busy and stale update version triggers automatic recheck', async () => {
+  let rejectUpdate;
+  const view = await boot({
+    update: { state: 'available', version: '0.1.12', message: '可更新到 0.1.12' },
+    installUpdateHook: () => new Promise((_, reject) => { rejectUpdate = reject; }),
+  });
+  await view.click(null, 'install_update');
+  const installing = view.click(null, 'confirm_action', view.statusDialog);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(view.globals['[data-action="cancel_update"]'].hidden, false);
+  await view.click(null, 'cancel_update');
+  assert.equal(view.calls.filter(call => call.command === 'cancel_update').length, 1);
+  rejectUpdate('下载已取消');
+  await installing;
+  assert.equal(view.globals['#update-status'].textContent, '已取消更新。');
+  assert.equal('error' in view.globals['#update-status'].dataset, false);
+
+  const stale = await boot({
+    update: { state: 'available', version: '0.1.12', message: '可更新到 0.1.12' },
+    installUpdateHook: () => Promise.reject('可用版本已变化，请重新检查更新'),
+  });
+  await stale.click(null, 'install_update');
+  await stale.click(null, 'confirm_action', stale.statusDialog);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(stale.calls.filter(call => call.command === 'check_update').length, 2);
 });

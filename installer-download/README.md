@@ -23,10 +23,12 @@
 - `sourceUrl` 为已审核的官方资产 URL。`redirectUrls` 中逐一列出允许跟进的完整 URL，最多四个。重定向目标同样需要属于该产品已审核的源站。
 - `version` 填写安装后的厂商版本号。
 - `filename`、`sizeBytes` 与 `sha256` 对应已核验的安装包文件、字节数和 SHA-256 摘要。
-- `installerType` 在 Windows 使用 `msix`、`msixbundle`、`msi` 或 `exe`，在 macOS 使用 `dmg` 或 `pkg`。
+- `installerType` 在 Windows 支持 `msix`、`msixbundle`、`msi`、`exe`，以及 Codex 专用的 `zip`；在 macOS 使用 `dmg` 或 `pkg`。当前桌面交付适配 Windows Claude MSIX 和 Codex 离线 ZIP。
 - `signer` 在 Windows 填写签名证书的 SHA-256 指纹，在 macOS 填写 Apple 开发者团队 ID。`dmg` 资产必须提供应用的 `bundleId`。
 
 从厂商发布渠道确认 URL、完整文件、版本和签名，再填写目录。更新安装包时，审核新版本的全部元数据并重启进程加载目录。运行中每条资产的地址由产品、平台、架构及摘要确定。上游调整响应内容、超时或完整性不符时返回 502，可用有效票据按额度重试。
+
+Codex Windows `zip` 只允许 `bundleId=OpenAI.Codex_2p2nqsd0c76g0`，采用 ZIP Stored，且恰好包含 `application.msix` 和 `license.xml` 两个文件。`signer` 对应内部原始 MSIX 的厂商签名证书，`sha256/sizeBytes` 对应完整 ZIP。必须启用 `INSTALLER_APPROVED_ASSET_ROOT`；该 ZIP 由审核环境组合官方原文件，`sourceUrl` 留存原 MSIX 官方来源，不将该来源作为 ZIP 的在线回退。桌面导出原始文件并添加内置的手动安装入口，不执行下载内容。
 
 ## 请求及限额
 
@@ -34,6 +36,6 @@ Gateway 使用内部 Bearer 凭据发送 JSON，字段为 `product`、`platform`
 
 首个下载请求将资产写入进程私有缓存，验证大小和 SHA-256 后才可提供任何文件内容。缓存命中可直接读文件和提供单段 `Range`，并使用基于摘要的强 ETag 处理 `If-Range`。票据签发与下载响应均使用 `Cache-Control: no-store`。
 
-默认票据有效期为 5 分钟，每票据最多尝试 16 次下载，累计下载额度为资产大小的两倍。每个主体每小时最多签发 8 张票据和请求 3 GiB。下载开始发送文件时按所请求的字节数计入额度，包括中断的传输。单主体最多同时处理 2 个下载，全服务最多 16 个。单个资产上限 1 GiB，缓存目录上限 4 GiB，上游与下行阶段的超时分别为 3 分钟和 5 分钟。
+默认票据有效期为 5 分钟，每票据最多尝试 16 次下载，累计下载额度为资产大小的两倍。每个主体每小时最多签发 8 张票据和请求 3 GiB。下载开始发送文件时按所请求的字节数计入额度，包括中断的传输。单主体最多同时处理 2 个下载，全服务最多 16 个。单个资产上限 1 GiB，缓存目录上限 4 GiB，上游冷缓存最长 3 分钟，下行最长 60 分钟。已开始的传输可继续完成；续传时票据已到期，桌面重新申请票据，并确认摘要、长度、签名和版本完全一致后继续，避免混合不同版本。
 
 按运行容量可使用 `INSTALLER_LIMITS` 传入 JSON 对象，支持 `ticketTtlMs`、`ticketRequests`、`subjectWindowMs`、`subjectTickets`、`subjectBytes`、`subjectLimit`、`activeGlobal`、`activeSubject`、`assetBytes`、`catalogBytes`、`upstreamTimeoutMs` 和 `transferTimeoutMs`。限额耗尽返回 429。入口的下载响应超时应覆盖上游与下行所需时间。

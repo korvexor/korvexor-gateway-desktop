@@ -245,6 +245,17 @@ impl Desktop {
         matches!(self.location, Location::Sandbox { .. })
     }
 
+    pub fn ensure_update_safe(&self) -> Result<(), String> {
+        let _lock = operation_lock(self.data(), TRANSACTION_LOCK)?;
+        for client in [Client::Codex, Client::Claude] {
+            let record = self.read_record(client)?;
+            if record.phase != Phase::Idle {
+                return Err("有尚未完成的客户端配置或恢复事务，请先处理后再升级桌面工具".into());
+            }
+        }
+        Ok(())
+    }
+
     pub fn installed_version(&self, _client: Client) -> Result<String, String> {
         match &self.location {
             Location::Sandbox { .. } => Err("隔离环境不读取已安装版本".into()),
@@ -1441,5 +1452,28 @@ mod tests {
         assert!(desktop.read_key(client, KeySlot::Active).unwrap().is_none());
         drop(held);
         assert!(desktop.apply(client, "test-key").is_ok());
+    }
+
+    #[test]
+    fn update_is_blocked_while_lock_is_held_or_client_transaction_is_incomplete() {
+        let mut desktop = Desktop::sandbox().unwrap();
+        assert!(desktop.ensure_update_safe().is_ok());
+
+        let held = operation_lock(desktop.data(), TRANSACTION_LOCK).unwrap();
+        assert!(desktop.ensure_update_safe().is_err());
+        drop(held);
+        assert!(desktop.ensure_update_safe().is_ok());
+
+        desktop.apply(Client::Codex, "test-key").unwrap();
+        desktop.faults.borrow_mut().quit_timeout = true;
+        assert_eq!(
+            desktop.restore(Client::Codex).unwrap().state,
+            "restart_pending"
+        );
+        assert!(desktop.ensure_update_safe().is_err());
+
+        desktop.faults.borrow_mut().quit_timeout = false;
+        assert_eq!(desktop.restart(Client::Codex).state, "restored");
+        assert!(desktop.ensure_update_safe().is_ok());
     }
 }

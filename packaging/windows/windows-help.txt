@@ -1,0 +1,31 @@
+Korvexor Gateway Desktop
+
+Program files
+  korvexor-gateway-desktop.exe   Application and credential helper
+  build-info.json              Version, source revision and executable checksum
+  resources\gateway-logo.ico  Application icon
+  docs\windows-help.txt       This guide
+  support\open-logs.cmd       Open this Windows user's diagnostic log folder
+
+User data
+  %APPDATA%\com.korvexor.gateway-desktop
+    Per-client state and recovery records
+  %LOCALAPPDATA%\com.korvexor.gateway-desktop\EBWebView
+    WebView browser data
+  %LOCALAPPDATA%\com.korvexor.gateway-desktop\logs\install
+    Installer diagnostics
+  Gateway keys are stored in Windows Credential Manager.
+
+Installation diagnostics
+  Start installation with Install.cmd next to the MSI for a persistent log
+  from the start of Windows Installer. On failure the log is selected in Explorer.
+  The MSI wizard also provides an Open logs button.
+
+Uninstall
+  Use Uninstall Korvexor Gateway Desktop in the Start menu for the full wizard.
+  The optional data cleanup removes the current user's saved keys and app data
+  after connected clients have restored their original configuration.
+
+Local testing
+  Local builds allow replacing an installed build of the same version.
+  Configuration and credentials are retained during installation updates.

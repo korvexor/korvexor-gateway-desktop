@@ -1,10 +1,12 @@
 use super::{AppActivity, Shared};
 use gateway_desktop::desktop::Client;
-use gateway_desktop::installers::{PreparedInstaller, download_installer};
+use gateway_desktop::installers::transfer::CANCELLED_ERROR;
+use gateway_desktop::installers::{SavedInstaller, download_installer, latest_saved_installer};
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::State;
+use tauri::{Manager, State};
 
 #[derive(Clone, Serialize)]
 pub(super) struct InstallProgress {
@@ -25,41 +27,95 @@ impl InstallProgress {
     }
 }
 
-type Jobs = Arc<Mutex<BTreeMap<&'static str, Job>>>;
-
 struct Job {
     progress: InstallProgress,
-    prepared: Option<PreparedInstaller>,
+    saved: Option<SavedInstaller>,
+    cancel: Option<Arc<AtomicBool>>,
 }
+type Jobs = Arc<Mutex<BTreeMap<&'static str, Job>>>;
 
 #[derive(Default)]
 pub(super) struct InstallerState(Jobs);
 
 impl InstallerState {
     pub(super) fn ensure_update_safe(&self) -> Result<(), String> {
-        let jobs = self.0.lock().map_err(|_| "无法读取安装进度")?;
-        if jobs.values().any(|job| job.progress.phase == "waiting") {
-            return Err("请先完成或结束客户端安装任务".into());
+        let jobs = self.0.lock().map_err(|_| "无法读取下载进度")?;
+        if jobs.values().any(|job| {
+            matches!(
+                job.progress.phase.as_str(),
+                "authorizing" | "downloading" | "verifying"
+            )
+        }) {
+            return Err("请先等待客户端下载完成".into());
         }
         Ok(())
     }
 }
 
+fn ready_progress(saved: &SavedInstaller) -> InstallProgress {
+    InstallProgress::new(
+        "ready",
+        &format!(
+            "版本 {} 已保存到 {}。打开文件夹后手动安装。",
+            saved.version,
+            saved.directory.display()
+        ),
+        0,
+        None,
+    )
+}
+
 #[tauri::command]
 pub(super) fn installer_progress(
+    app: tauri::AppHandle,
     installers: State<'_, InstallerState>,
     client: Client,
 ) -> Result<Option<InstallProgress>, String> {
-    Ok(installers
-        .0
-        .lock()
-        .map_err(|_| "无法读取安装进度")?
-        .get(client.id())
-        .map(|job| job.progress.clone()))
+    {
+        let pending = installers.0.lock().map_err(|_| "无法读取下载进度")?;
+        if let Some(job) = pending.get(client.id()) {
+            return Ok(Some(job.progress.clone()));
+        }
+    }
+    let Ok(downloads) = app.path().download_dir() else {
+        return Ok(None);
+    };
+    let Some(saved) = latest_saved_installer(&downloads, client.id()) else {
+        return Ok(None);
+    };
+    let progress = ready_progress(&saved);
+    let mut pending = installers.0.lock().map_err(|_| "无法读取下载进度")?;
+    let entry = pending.entry(client.id()).or_insert_with(|| Job {
+        progress: progress.clone(),
+        saved: Some(saved),
+        cancel: None,
+    });
+    Ok(Some(entry.progress.clone()))
+}
+
+#[tauri::command]
+pub(super) fn cancel_installer(
+    installers: State<'_, InstallerState>,
+    client: Client,
+) -> Result<bool, String> {
+    let mut pending = installers.0.lock().map_err(|_| "无法读取下载状态")?;
+    if let Some(job) = pending.get_mut(client.id())
+        && let Some(cancel) = &job.cancel
+        && matches!(
+            job.progress.phase.as_str(),
+            "authorizing" | "downloading" | "verifying"
+        )
+    {
+        cancel.store(true, Ordering::Release);
+        job.progress.message = "正在取消下载".into();
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 #[tauri::command]
 pub(super) async fn prepare_installer(
+    app: tauri::AppHandle,
     desktop: State<'_, Shared>,
     installers: State<'_, InstallerState>,
     activity: State<'_, AppActivity>,
@@ -67,152 +123,124 @@ pub(super) async fn prepare_installer(
     key: Option<String>,
 ) -> Result<InstallProgress, String> {
     let guard = activity.begin()?;
+    let downloads = app
+        .path()
+        .download_dir()
+        .map_err(|_| "无法定位系统下载文件夹")?;
     let desktop = Arc::clone(desktop.inner());
     let jobs = Arc::clone(&installers.0);
-    tauri::async_runtime::spawn_blocking(move || {
-        let _guard = guard;
-        let key = {
-            let desktop = desktop.lock().map_err(|_| "桌面服务不可用")?;
-            if desktop.is_sandbox() {
-                return Err("隔离开发模式不执行实际下载安装".into());
-            }
-            desktop.download_key(client, key.as_deref())?
-        };
-        {
-            let mut pending = jobs.lock().map_err(|_| "无法记录安装进度")?;
-            if pending.get(client.id()).is_some_and(|job| {
-                matches!(
-                    job.progress.phase.as_str(),
-                    "authorizing" | "downloading" | "verifying" | "launching" | "waiting"
-                )
-            }) {
-                return Err("已经有一个此客户端的安装任务正在处理".into());
-            }
-            pending.insert(
-                client.id(),
-                Job {
-                    progress: InstallProgress::new("authorizing", "正在申请下载授权", 0, None),
-                    prepared: None,
-                },
-            );
+    let _guard = guard;
+    let key = tauri::async_runtime::spawn_blocking(move || {
+        let desktop = desktop.lock().map_err(|_| "桌面服务不可用")?;
+        if desktop.is_sandbox() {
+            return Err("隔离开发模式不执行实际下载".into());
         }
-        let result = download_installer(client, &key, |phase, received, total| {
-            if let Ok(mut pending) = jobs.lock()
+        desktop.download_key(client, key.as_deref())
+    })
+    .await
+    .map_err(|_| "下载任务异常结束")??;
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut pending = jobs.lock().map_err(|_| "无法记录下载进度")?;
+        if pending.get(client.id()).is_some_and(|job| {
+            matches!(
+                job.progress.phase.as_str(),
+                "authorizing" | "downloading" | "verifying"
+            )
+        }) {
+            return Err("此客户端正在下载".into());
+        }
+        pending.insert(
+            client.id(),
+            Job {
+                progress: InstallProgress::new("authorizing", "正在准备下载", 0, None),
+                saved: None,
+                cancel: Some(Arc::clone(&cancel)),
+            },
+        );
+    }
+    let jobs_progress = Arc::clone(&jobs);
+    let cancel_progress = Arc::clone(&cancel);
+    let result = download_installer(
+        client,
+        &key,
+        &downloads,
+        Arc::clone(&cancel),
+        move |phase, received, total| {
+            if let Ok(mut pending) = jobs_progress.lock()
                 && let Some(job) = pending.get_mut(client.id())
             {
-                let message = match phase {
-                    "downloading" => "正在下载厂商安装包",
-                    "verifying" => "正在校验安装包完整性与签名",
-                    _ => "正在申请下载授权",
+                let message = if cancel_progress.load(Ordering::Acquire) {
+                    "正在取消下载"
+                } else {
+                    match phase {
+                        "downloading" => "正在下载官方安装文件",
+                        "verifying" => "正在校验并保存文件",
+                        _ => "正在准备下载",
+                    }
                 };
                 job.progress = InstallProgress::new(phase, message, received, total);
             }
-        });
-        let mut pending = jobs.lock().map_err(|_| "无法记录安装进度")?;
-        let job = pending.get_mut(client.id()).ok_or("安装任务已丢失")?;
-        match result {
-            Ok(package) => {
-                job.progress.phase = "ready".into();
-                job.progress.message = format!("{} 校验通过，可交给系统安装", package.filename());
-                job.prepared = Some(package);
-            }
-            Err(error) => {
-                job.progress.phase = "failed".into();
-                job.progress.message = error;
-            }
+        },
+    )
+    .await;
+    let mut pending = jobs.lock().map_err(|_| "无法记录下载进度")?;
+    let job = pending.get_mut(client.id()).ok_or("下载任务已丢失")?;
+    job.cancel = None;
+    match result {
+        Ok(saved) => {
+            job.progress = ready_progress(&saved);
+            job.saved = Some(saved);
         }
-        Ok(job.progress.clone())
-    })
-    .await
-    .map_err(|_| "安装包准备任务异常结束")?
-}
-
-#[tauri::command]
-pub(super) async fn launch_installer(
-    installers: State<'_, InstallerState>,
-    activity: State<'_, AppActivity>,
-    client: Client,
-) -> Result<InstallProgress, String> {
-    let guard = activity.begin()?;
-    let jobs = Arc::clone(&installers.0);
-    tauri::async_runtime::spawn_blocking(move || {
-        let _guard = guard;
-        let package = {
-            let mut pending = jobs.lock().map_err(|_| "无法记录安装进度")?;
-            let job = pending.get_mut(client.id()).ok_or("请先准备安装包")?;
-            if job.progress.phase != "ready" {
-                return Err("安装包当前无法启动".into());
-            }
-            let package = job.prepared.take().ok_or("请先准备安装包")?;
-            job.progress.phase = "launching".into();
-            job.progress.message = "正在重新核对安装包并打开系统安装流程".into();
-            package
-        };
-        let result = package.launch();
-        let mut pending = jobs.lock().map_err(|_| "无法记录安装进度")?;
-        let job = pending.get_mut(client.id()).ok_or("安装任务已丢失")?;
-        match result {
-            Ok(()) => {
-                job.progress.phase = "waiting".into();
-                job.progress.message = "请在系统界面完成安装，然后点击检查安装".into();
-                job.prepared = Some(package);
-            }
-            Err(error) => {
-                job.progress.phase = "failed".into();
-                job.progress.message = error;
-            }
+        Err(error) if error == CANCELLED_ERROR => {
+            job.progress.phase = "cancelled".into();
+            job.progress.message = "已取消本次下载。".into();
         }
-        Ok(job.progress.clone())
-    })
-    .await
-    .map_err(|_| "系统安装任务异常结束")?
-}
-
-#[tauri::command]
-pub(super) async fn check_installer(
-    desktop: State<'_, Shared>,
-    installers: State<'_, InstallerState>,
-    activity: State<'_, AppActivity>,
-    client: Client,
-    cancel: Option<bool>,
-) -> Result<InstallProgress, String> {
-    let guard = activity.begin()?;
-    let desktop = Arc::clone(desktop.inner());
-    let jobs = Arc::clone(&installers.0);
-    tauri::async_runtime::spawn_blocking(move || {
-        let _guard = guard;
-        let detected = desktop
-            .lock()
-            .map_err(|_| "桌面服务不可用")?
-            .installed_version(client);
-        let mut pending = jobs.lock().map_err(|_| "无法读取安装进度")?;
-        let job = pending.get_mut(client.id()).ok_or("未找到安装任务")?;
-        if job.progress.phase != "waiting" {
-            return Ok(job.progress.clone());
-        }
-        if cancel == Some(true) {
-            job.prepared = None;
+        Err(error) => {
             job.progress.phase = "failed".into();
-            job.progress.message = "已结束此下载任务，可重新准备安装包".into();
-            return Ok(job.progress.clone());
+            job.progress.message = error;
         }
-        let version = job.prepared.as_ref().ok_or("安装任务数据不完整")?.version();
-        match detected {
-            Ok(installed) if installed == version => {
-                job.progress.phase = "installed".into();
-                job.progress.message = format!("已检测到客户端版本 {installed}");
-                job.prepared = None;
-            }
-            Ok(installed) => {
-                job.progress.message =
-                    format!("检测到版本 {installed}，等待安装目标版本 {version}");
-            }
-            Err(_) => {
-                job.progress.message = format!("尚未检测到版本 {version}，请完成系统安装后重试");
-            }
+    }
+    Ok(job.progress.clone())
+}
+
+#[tauri::command]
+pub(super) fn open_installer(
+    app: tauri::AppHandle,
+    installers: State<'_, InstallerState>,
+    client: Client,
+) -> Result<InstallProgress, String> {
+    let mut pending = installers.0.lock().map_err(|_| "无法读取下载记录")?;
+    let existing_dir = pending
+        .get(client.id())
+        .and_then(|job| job.saved.as_ref())
+        .map(|saved| saved.directory.clone());
+    let directory = match existing_dir {
+        Some(dir) if dir.is_dir() => dir,
+        _ => {
+            let downloads = app
+                .path()
+                .download_dir()
+                .map_err(|_| "无法定位系统下载文件夹")?;
+            let saved = latest_saved_installer(&downloads, client.id())
+                .ok_or("下载文件夹已被移动，请从系统下载目录查找，或重新下载")?;
+            let dir = saved.directory.clone();
+            let progress = ready_progress(&saved);
+            pending.insert(
+                client.id(),
+                Job {
+                    progress,
+                    saved: Some(saved),
+                    cancel: None,
+                },
+            );
+            dir
         }
-        Ok(job.progress.clone())
-    })
-    .await
-    .map_err(|_| "客户端安装检查异常结束")?
+    };
+    open::that_detached(&directory).map_err(|_| "无法打开下载文件夹")?;
+    Ok(pending
+        .get(client.id())
+        .expect("saved job present")
+        .progress
+        .clone())
 }

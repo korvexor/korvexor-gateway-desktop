@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from 'node:fs/promises';
 import { createServer, request } from 'node:http';
 import { createServer as createTlsServer } from 'node:https';
 import { connect, createServer as createTcpServer } from 'node:net';
@@ -17,6 +17,26 @@ const digest = createHash('sha256').update(installer).digest('hex');
 const grantPath = '/internal/v1/download-authorizations';
 const assetPath = `/v1/installers/codex/windows/x64/${digest}`;
 const selection = { product: 'codex', platform: 'windows', arch: 'x64', subject: 'key:sample' };
+
+test('licensed Codex bundles require approved storage and the official package family', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'licensed-installer-test-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, digest + '.installer'), installer);
+  const licensed = (catalog) => {
+    Object.assign(catalog.assets[0], { installerType: 'zip', filename: 'Codex-windows-x64.zip', bundleId: 'OpenAI.Codex_2p2nqsd0c76g0' });
+    return catalog;
+  };
+  const { service } = await fixture(t, { approvedAssetRoot: root, catalog: licensed });
+  const result = await grant(service);
+  assert.equal(result.installerType, 'zip');
+  assert.equal(result.bundleId, 'OpenAI.Codex_2p2nqsd0c76g0');
+  assert.equal((await download(service, result.downloadToken)).status, 200);
+  await assert.rejects(fixture(t, { catalog: licensed }), /approved/);
+  await assert.rejects(fixture(t, { approvedAssetRoot: root, catalog: (catalog) => {
+    licensed(catalog).assets[0].bundleId = 'wrong.family';
+    return catalog;
+  }}), /identity/);
+});
 
 test('refuses plaintext proxy credentials outside the loopback interface', async () => {
   await assert.rejects(createDownloadService({
@@ -69,6 +89,8 @@ async function fixture(t, options = {}) {
     internalToken: password,
     catalog: options.catalog?.({ origins, assets: [entry] }) ?? { origins, assets: [entry] },
     allowLoopbackHttp: true,
+    cacheRoot: options.cacheRoot,
+    staleCacheMs: options.staleCacheMs,
     approvedAssetRoot: options.approvedAssetRoot,
     now: options.now,
     limits: options.limits,
@@ -530,4 +552,87 @@ test('refuses production origins that use HTTP and assets from unapproved origin
       }],
     },
   }), /unapproved official origin/);
+});
+
+test('refunds unsent bytes after aborted transfers so flaky Range resumes do not exhaust quota', async (t) => {
+  const payload = Buffer.alloc(1024 * 1024, 0x5a);
+  const payloadDigest = createHash('sha256').update(payload).digest('hex');
+  const payloadPath = `/v1/installers/codex/windows/x64/${payloadDigest}`;
+  const { service } = await fixture(t, {
+    upstream: (_req, res) => res.end(payload),
+    catalog: ({ origins, assets }) => ({
+      origins,
+      assets: [{ ...assets[0], sha256: payloadDigest, sizeBytes: payload.length }],
+    }),
+    limits: { subjectBytes: 2 * payload.length, assetBytes: 2 * payload.length, catalogBytes: 2 * payload.length },
+  });
+  const { downloadToken } = await grant(service);
+  const readPartialAndAbort = (offset) => new Promise((resolve, reject) => {
+    const req = request(service + payloadPath, {
+      headers: { authorization: `Bearer ${downloadToken}`, range: `bytes=${offset}-` },
+    }, (res) => {
+      if (res.statusCode !== 206) {
+        reject(new Error(`expected 206, got ${res.statusCode}`));
+        return;
+      }
+      res.once('data', (chunk) => {
+        req.destroy();
+        resolve(chunk.length);
+      });
+    });
+    req.on('error', () => {});
+    req.end();
+  });
+
+  let offset = 0;
+  for (let drop = 0; drop < 4; drop++) {
+    offset += await readPartialAndAbort(offset);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.ok(offset > 0 && offset < payload.length);
+  const remainder = await download(service, downloadToken, { path: payloadPath, range: `bytes=${offset}-` });
+  assert.equal(remainder.status, 206);
+  const rest = Buffer.from(await remainder.arrayBuffer());
+  assert.equal(offset + rest.length, payload.length);
+});
+
+test('re-stages the asset when a cached file is removed outside the service', async (t) => {
+  const cacheRoot = await mkdtemp(join(tmpdir(), 'korvexor-cache-evict-test-'));
+  t.after(() => rm(cacheRoot, { recursive: true, force: true }));
+  const { service, upstreamRequests } = await fixture(t, { cacheRoot });
+  const { downloadToken } = await grant(service);
+  const first = await download(service, downloadToken);
+  assert.equal(first.status, 200);
+  assert.deepEqual(Buffer.from(await first.arrayBuffer()), installer);
+  assert.equal(upstreamRequests(), 1);
+
+  for (const dir of await readdir(cacheRoot)) {
+    for (const file of await readdir(join(cacheRoot, dir))) {
+      await rm(join(cacheRoot, dir, file), { force: true });
+    }
+  }
+  const second = await download(service, downloadToken);
+  assert.equal(second.status, 200);
+  assert.deepEqual(Buffer.from(await second.arrayBuffer()), installer);
+  assert.equal(upstreamRequests(), 2);
+});
+
+test('sweeps stale installer cache directories on startup without touching fresh or unrelated entries', async (t) => {
+  const cacheRoot = await mkdtemp(join(tmpdir(), 'korvexor-cache-sweep-test-'));
+  t.after(() => rm(cacheRoot, { recursive: true, force: true }));
+  const staleDir = join(cacheRoot, 'korvexor-installers-stale');
+  const freshDir = join(cacheRoot, 'korvexor-installers-fresh');
+  const unrelated = join(cacheRoot, 'keep-me');
+  await mkdir(staleDir);
+  await writeFile(join(staleDir, 'orphan.installer'), 'old');
+  const oldDate = new Date(Date.now() - 2 * 60 * 60_000);
+  await utimes(staleDir, oldDate, oldDate);
+  await mkdir(freshDir);
+  await mkdir(unrelated);
+
+  await fixture(t, { cacheRoot, staleCacheMs: 60 * 60_000 });
+  const remaining = await readdir(cacheRoot);
+  assert.equal(remaining.includes('korvexor-installers-stale'), false);
+  assert.equal(remaining.includes('korvexor-installers-fresh'), true);
+  assert.equal(remaining.includes('keep-me'), true);
 });

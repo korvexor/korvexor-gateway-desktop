@@ -4,7 +4,17 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::time::Duration;
 
-pub(super) fn verify(path: &Path, grant: &InstallerGrant) -> Result<(), String> {
+pub(super) fn verify_staged(
+    path: &Path,
+    _license_path: Option<&Path>,
+    _product: &str,
+    _arch: &str,
+    grant: &InstallerGrant,
+) -> Result<(), String> {
+    verify(path, grant)
+}
+
+fn verify(path: &Path, grant: &InstallerGrant) -> Result<(), String> {
     match grant.installer_type.as_str() {
         "dmg" => verify_disk_image(path, grant),
         "pkg" => {
@@ -116,15 +126,4 @@ fn checked(command: &mut Command) -> Result<Output, String> {
         .ok()
         .filter(|output| output.status.success())
         .ok_or_else(|| "macOS 无法验证安装包的签名或安全策略".into())
-}
-
-pub(super) fn launch(path: &Path, _grant: &InstallerGrant) -> Result<(), String> {
-    bounded_output(
-        Command::new("/usr/bin/open").arg(path),
-        Duration::from_secs(10),
-    )
-    .ok()
-    .filter(|output| output.status.success())
-    .map(|_| ())
-    .ok_or_else(|| "系统未能打开已校验的安装包".into())
 }

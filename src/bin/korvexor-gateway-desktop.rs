@@ -121,11 +121,14 @@ fn main() {
         }
     }));
 
-    let builder = builder.manage(AppActivity::default()).setup(|app| {
-        app.manage(Arc::new(Mutex::new(create_desktop(app)?)));
-        update_commands::configure(app.handle())?;
-        Ok(())
-    });
+    let builder = builder
+        .manage(AppActivity::default())
+        .manage(update_commands::UpdateCancel::default())
+        .setup(|app| {
+            app.manage(Arc::new(Mutex::new(create_desktop(app)?)));
+            update_commands::configure(app.handle())?;
+            Ok(())
+        });
     #[cfg(all(
         feature = "live",
         any(windows, target_os = "macos"),
@@ -141,10 +144,11 @@ fn main() {
             app_version,
             update_commands::check_update,
             update_commands::install_update,
+            update_commands::cancel_update,
             install_commands::installer_progress,
             install_commands::prepare_installer,
-            install_commands::launch_installer,
-            install_commands::check_installer
+            install_commands::cancel_installer,
+            install_commands::open_installer
         ]);
     #[cfg(not(all(
         feature = "live",
@@ -158,7 +162,8 @@ fn main() {
         open_website,
         app_version,
         update_commands::check_update,
-        update_commands::install_update
+        update_commands::install_update,
+        update_commands::cancel_update
     ]);
     let app = builder
         .on_window_event(|window, event| {

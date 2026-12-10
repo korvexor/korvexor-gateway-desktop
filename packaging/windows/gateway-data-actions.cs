@@ -164,7 +164,8 @@ public static class GatewayDataActions
         {
             foreach (string path in Directory.EnumerateFileSystemEntries(local))
             {
-                if (Path.GetFileName(path) != "EBWebView" || !IsDirectory(path)) return false;
+                string name = Path.GetFileName(path);
+                if ((name != "EBWebView" && name != "logs") || !IsDirectory(path)) return false;
                 CheckTree(path);
             }
         }
@@ -216,6 +217,8 @@ public static class GatewayDataActions
     {
         string webView = Path.Combine(local, "EBWebView");
         if (IsDirectory(webView)) Directory.Delete(webView, true);
+        string logs = Path.Combine(local, "logs");
+        if (IsDirectory(logs)) Directory.Delete(logs, true);
         RemoveEmptyFolder(local);
         foreach (string client in Clients)
         {

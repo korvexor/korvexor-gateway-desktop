@@ -60,6 +60,15 @@ function Invoke-TestInstaller {
 
 function Test-InstalledLinksAndRegistration([string] $directory) {
     $exe = (Resolve-Path -LiteralPath (Join-Path $directory 'korvexor-gateway-desktop.exe')).Path
+    foreach ($file in @('build-info.json', 'resources/gateway-logo.ico', 'docs/windows-help.txt', 'support/open-logs.cmd')) {
+        if (!(Test-Path -LiteralPath (Join-Path $directory $file) -PathType Leaf)) {
+            throw "Installed product file is missing: $file"
+        }
+    }
+    $information = Get-Content -Raw -LiteralPath (Join-Path $directory 'build-info.json') | ConvertFrom-Json
+    if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -ne $information.executableSha256) {
+        throw 'Installed executable checksum does not match its build information.'
+    }
     $shell = New-Object -ComObject WScript.Shell
     foreach ($path in $links) {
         if (!(Test-Path -LiteralPath $path -PathType Leaf) -or

@@ -27,7 +27,9 @@ test('Windows MSI offers a directory picker on fresh installs and interactive re
   assert.match(wizard, /Dialog="InstallDirDlg" Control="ChangeFolder"[^>]*Value="BrowseDlg"/);
   assert.match(wizard, /\[INSTALLDIR\]/);
   assert.match(project, /<Property Id="WIXUI_INSTALLDIR" Value="INSTALLDIR"/);
-  assert.match(project, /Action="ValidateGatewayInstallDirectory" After="CostFinalize"/);
+  assert.match(project, /Id="ValidateGatewayInstallDirectory"[^>]*Execute="deferred"[^>]*Impersonate="no"/);
+  assert.match(project, /SetProperty Id="ValidateGatewayInstallDirectory" Value="\[INSTALLDIR\]"[^>]*Sequence="execute"/);
+  assert.match(project, /Action="ValidateGatewayInstallDirectory" After="InstallInitialize"/);
   assert.match(wizard, /Dialog="InstallDirDlg" Control="Next"[^>]*Value="CheckGatewayInstallDirectory"/);
 });
 

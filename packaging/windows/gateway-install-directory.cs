@@ -18,7 +18,8 @@ public static class GatewayInstallDirectory
     [CustomAction]
     public static ActionResult ValidateGatewayInstallDirectory(Session session)
     {
-        if (Check(session)) return ActionResult.Success;
+        // Deferred actions receive only the frozen install path, without MSI directory APIs.
+        if (Check(session, true)) return ActionResult.Success;
         using (var error = new Record(0))
         {
             error.FormatString = InvalidPathMessage;
@@ -27,9 +28,9 @@ public static class GatewayInstallDirectory
         return ActionResult.Failure;
     }
 
-    private static bool Check(Session session)
+    private static bool Check(Session session, bool deferred = false)
     {
-        try { return IsSafe(session.GetTargetPath("INSTALLDIR")); }
+        try { return IsSafe(deferred ? session["CustomActionData"] : session.GetTargetPath("INSTALLDIR")); }
         catch (Exception error)
         {
             session.Log("Gateway Desktop could not validate its installation directory: {0}.", error.GetType().Name);

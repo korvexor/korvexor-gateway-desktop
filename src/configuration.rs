@@ -13,6 +13,7 @@ const JOURNAL: &str = ".korvexor-desktop.json";
 const PROVIDER_NAME: &str = "Korvexor";
 const WIRE_API: &str = "responses";
 const CATALOG_URL: &str = "model_catalog_url";
+const CATALOG_JSON: &str = "model_catalog_json";
 const HELPER_ARGS: [&str; 2] = ["--credential", "codex"];
 
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
@@ -22,12 +23,16 @@ struct Provider {
     helper: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     catalog_url: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    clears_catalog_json: bool,
 }
 
 #[derive(Deserialize, Serialize)]
 struct Journal {
     original_model: Option<String>,
     original_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    original_catalog_json: Option<String>,
     had_file: bool,
     had_providers: bool,
     applied: Provider,
@@ -43,6 +48,8 @@ struct PendingBinding {
     // Keep the original binding digest valid for interrupted transactions from older versions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     before_catalog: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before_catalog_json: Option<[u8; 32]>,
     requested: Provider,
 }
 
@@ -57,6 +64,11 @@ impl Journal {
             }
             if let Some(before_catalog) = pending.before_catalog
                 && catalog_digest(doc)? != before_catalog
+            {
+                return Err("Codex 的待恢复模型目录与当前内容冲突，已保留现有文件".into());
+            }
+            if let Some(before_catalog_json) = pending.before_catalog_json
+                && catalog_json_digest(doc)? != before_catalog_json
             {
                 return Err("Codex 的待恢复模型目录与当前内容冲突，已保留现有文件".into());
             }
@@ -114,11 +126,27 @@ pub(crate) fn apply_codex_with_catalog(
         Some(_) => managed_catalog.map(str::to_owned),
         None => None,
     };
+    // A top-level `model_catalog_json` forces Codex into a static local catalog and bypasses
+    // `model_providers.korvexor.model_catalog_url`. Stash and clear it while remote catalog is active.
+    let captured_catalog_json = if catalog_url.is_some() {
+        capture(&current, CATALOG_JSON)?
+    } else {
+        None
+    };
+    let clears_catalog_json = catalog_url.is_some()
+        && (captured_catalog_json.is_some()
+            || existing
+                .as_ref()
+                .is_some_and(|journal| journal.original_catalog_json.is_some())
+            || applied
+                .as_ref()
+                .is_some_and(|provider| provider.clears_catalog_json));
     let requested = Provider {
         base_url: format!("{}/v1", root.trim_end_matches('/')),
         model: model.to_owned(),
         helper: helper.to_str().ok_or("凭据助手路径无法编码")?.to_owned(),
         catalog_url,
+        clears_catalog_json,
     };
 
     let mut merged = current.clone();
@@ -128,6 +156,10 @@ pub(crate) fn apply_codex_with_catalog(
     let mut journal = match existing.zip(applied) {
         Some((mut journal, last)) => {
             write_tracking |= journal.pending.is_some() || journal.pending_model.is_some();
+            if journal.original_catalog_json.is_none() && captured_catalog_json.is_some() {
+                journal.original_catalog_json = captured_catalog_json;
+                write_tracking = true;
+            }
             journal.applied = last;
             journal.pending = None;
             journal.pending_model = None;
@@ -136,6 +168,7 @@ pub(crate) fn apply_codex_with_catalog(
         None => Journal {
             original_model: capture(&current, "model")?,
             original_provider: capture(&current, "model_provider")?,
+            original_catalog_json: captured_catalog_json,
             had_file: source.is_some(),
             had_providers: current.contains_key("model_providers"),
             applied: requested.clone(),
@@ -150,6 +183,10 @@ pub(crate) fn apply_codex_with_catalog(
                 .catalog_url
                 .as_ref()
                 .map(|_| catalog_digest(&current))
+                .transpose()?,
+            before_catalog_json: requested
+                .clears_catalog_json
+                .then(|| catalog_json_digest(&current))
                 .transpose()?,
             requested: requested.clone(),
         });
@@ -168,6 +205,9 @@ pub(crate) fn apply_codex_with_catalog(
 
 fn merge_codex_configuration(doc: &mut DocumentMut, requested: &Provider) -> Result<(), String> {
     require_strings(doc.as_table(), &["model", "model_provider"])?;
+    if requested.clears_catalog_json {
+        require_strings(doc.as_table(), &[CATALOG_JSON])?;
+    }
     if !doc.contains_key("model_providers") {
         let mut providers = Table::new();
         providers.set_implicit(true);
@@ -206,6 +246,9 @@ fn merge_codex_configuration(doc: &mut DocumentMut, requested: &Provider) -> Res
     );
     set_value(doc.as_table_mut(), "model", Value::from(&requested.model));
     set_value(doc.as_table_mut(), "model_provider", Value::from(PROVIDER));
+    if requested.clears_catalog_json {
+        doc.remove(CATALOG_JSON);
+    }
     Ok(())
 }
 
@@ -227,6 +270,16 @@ pub fn restore_codex(dir: &Path) -> Result<(), String> {
             &mut doc,
             "model_provider",
             journal.original_provider.as_deref(),
+        )?;
+    }
+    if applied.clears_catalog_json
+        && doc.get(CATALOG_JSON).is_none()
+        && journal.original_catalog_json.is_some()
+    {
+        restore_item(
+            &mut doc,
+            CATALOG_JSON,
+            journal.original_catalog_json.as_deref(),
         )?;
     }
     restore_managed_provider(&mut doc, &applied, journal.had_providers)?;
@@ -413,9 +466,16 @@ fn matches_original(doc: &DocumentMut, journal: &Journal) -> Result<bool, String
         .as_deref()
         .map(|raw| captured_item("model_provider", raw))
         .transpose()?;
+    let catalog_json = journal
+        .original_catalog_json
+        .as_deref()
+        .map(|raw| captured_item(CATALOG_JSON, raw))
+        .transpose()?;
     Ok(configured_provider(doc)?.is_none()
         && same_value(doc, "model", model.as_ref())
-        && same_value(doc, "model_provider", provider.as_ref()))
+        && same_value(doc, "model_provider", provider.as_ref())
+        && (journal.original_catalog_json.is_none()
+            || same_value(doc, CATALOG_JSON, catalog_json.as_ref())))
 }
 
 fn same_value(doc: &DocumentMut, name: &str, expected: Option<&Item>) -> bool {
@@ -450,6 +510,7 @@ fn matches_applied(doc: &DocumentMut, expected: &Provider) -> bool {
             .catalog_url
             .as_ref()
             .is_none_or(|url| provider.get(CATALOG_URL).and_then(Item::as_str) == Some(url))
+        && (!expected.clears_catalog_json || doc.get(CATALOG_JSON).is_none())
         && supports_helper_auth(provider)
         && matches_helper(auth, expected)
 }
@@ -491,6 +552,12 @@ fn catalog_digest(doc: &DocumentMut) -> Result<[u8; 32], String> {
     let field = configured_provider(doc)?.and_then(|provider| provider.get(CATALOG_URL));
     let serialized = serde_json::to_vec(&field.map(ToString::to_string))
         .map_err(|_| "无法记录 Codex 模型目录状态")?;
+    Ok(Sha256::digest(serialized).into())
+}
+
+fn catalog_json_digest(doc: &DocumentMut) -> Result<[u8; 32], String> {
+    let serialized = serde_json::to_vec(&doc.get(CATALOG_JSON).map(ToString::to_string))
+        .map_err(|_| "无法记录 Codex 本地模型目录状态")?;
     Ok(Sha256::digest(serialized).into())
 }
 
@@ -697,6 +764,7 @@ mod tests {
         let configured = || {
             let doc = parse(Some(&fs::read_to_string(&file).unwrap())).unwrap();
             assert_eq!(doc["model"].as_str(), Some(AUTO_MODEL));
+            assert!(doc.get(CATALOG_JSON).is_none());
             assert_eq!(
                 doc["model_providers"]["korvexor"]["model_catalog_url"].as_str(),
                 Some(expected)
@@ -758,6 +826,7 @@ mod tests {
             journal.pending = Some(PendingBinding {
                 before: binding_digest(&config).unwrap(),
                 before_catalog: Some(catalog_digest(&config).unwrap()),
+                before_catalog_json: None,
                 requested: requested.clone(),
             });
             write_journal(&journal_path, &journal).unwrap();
@@ -802,10 +871,12 @@ mod tests {
                 base_url: journal.applied.base_url.clone(),
                 model: AUTO_MODEL.to_owned(),
                 catalog_url: None,
+                clears_catalog_json: false,
             };
             journal.pending = Some(PendingBinding {
                 before: binding_digest(&doc).unwrap(),
                 before_catalog: None,
+                before_catalog_json: None,
                 requested: requested.clone(),
             });
             write_journal(&journal_path, &journal).unwrap();
@@ -840,16 +911,19 @@ mod tests {
             base_url: "https://example.com/v1".into(),
             model: AUTO_MODEL.into(),
             catalog_url: None,
+            clears_catalog_json: false,
         };
         let journal = Journal {
             original_model: None,
             original_provider: None,
+            original_catalog_json: None,
             had_file: false,
             had_providers: false,
             applied: requested.clone(),
             pending: Some(PendingBinding {
                 before: binding_digest(&DocumentMut::new()).unwrap(),
                 before_catalog: None,
+                before_catalog_json: None,
                 requested,
             }),
             pending_model: None,
@@ -861,5 +935,172 @@ mod tests {
         assert!(apply_codex(dir.path(), "https://example.com", AUTO_MODEL, &helper).is_err());
         assert!(restore_codex(dir.path()).is_err());
         assert_eq!(fs::read_to_string(file).unwrap(), foreign);
+    }
+
+    #[test]
+    fn clears_cc_switch_model_catalog_json_on_fresh_apply_and_migrates_v0_1_12_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(CONFIG);
+        let journal_path = dir.path().join(JOURNAL);
+        let helper = dir.path().join("korvexor-gateway-desktop.exe");
+        let original = concat!(
+            "model_provider = \"custom\"\n",
+            "model = \"MiniMax-M3\"\n",
+            "model_reasoning_effort = \"high\"\n",
+            "model_catalog_json = \"cc-switch-model-catalog.json\"\n",
+            "[model_providers.custom]\n",
+            "name = \"minimax\"\n",
+            "base_url = \"https://api.minimaxi.com/v1\"\n",
+            "wire_api = \"responses\"\n",
+        );
+        fs::write(&file, original).unwrap();
+
+        // Fresh apply removes conflicting model_catalog_json and restores it cleanly on restore.
+        apply_codex_with_catalog(dir.path(), "https://api.korvexor.cn", AUTO_MODEL, &helper, true)
+            .unwrap();
+        let applied_doc = parse(Some(&fs::read_to_string(&file).unwrap())).unwrap();
+        assert_eq!(applied_doc["model"].as_str(), Some(AUTO_MODEL));
+        assert_eq!(applied_doc["model_provider"].as_str(), Some(PROVIDER));
+        assert!(applied_doc.get(CATALOG_JSON).is_none());
+        assert_eq!(
+            applied_doc["model_providers"]["korvexor"][CATALOG_URL].as_str(),
+            Some("https://api.korvexor.cn/v1/codex-models")
+        );
+        assert_eq!(
+            codex_configured_model(dir.path()).unwrap().as_deref(),
+            Some(AUTO_MODEL)
+        );
+        restore_codex(dir.path()).unwrap();
+        let restored = parse(Some(&fs::read_to_string(&file).unwrap())).unwrap();
+        assert_eq!(restored["model"].as_str(), Some("MiniMax-M3"));
+        assert_eq!(restored["model_provider"].as_str(), Some("custom"));
+        assert_eq!(
+            restored[CATALOG_JSON].as_str(),
+            Some("cc-switch-model-catalog.json")
+        );
+
+        // Simulate a v0.1.12 upgrade where model_catalog_url was written but model_catalog_json was left behind.
+        let v0112_config = concat!(
+            "model_provider = \"korvexor\"\n",
+            "model = \"korvexor/auto\"\n",
+            "model_catalog_json = \"cc-switch-model-catalog.json\"\n",
+            "[model_providers.custom]\n",
+            "name = \"minimax\"\n",
+            "[model_providers.korvexor]\n",
+            "name = \"Korvexor\"\n",
+            "base_url = \"https://api.korvexor.cn/v1\"\n",
+            "wire_api = \"responses\"\n",
+            "model_catalog_url = \"https://api.korvexor.cn/v1/codex-models\"\n",
+            "[model_providers.korvexor.auth]\n",
+            "command = \"",
+        )
+        .to_owned()
+            + &helper.to_str().unwrap().replace('\\', "\\\\")
+            + "\"\nargs = [\"--credential\", \"codex\"]\n";
+        fs::write(&file, &v0112_config).unwrap();
+        let v0112_journal = serde_json::json!({
+            "original_model": " \"MiniMax-M3\"",
+            "original_provider": " \"custom\"",
+            "had_file": true,
+            "had_providers": true,
+            "applied": {
+                "base_url": "https://api.korvexor.cn/v1",
+                "model": "korvexor/auto",
+                "helper": helper.to_str().unwrap(),
+                "catalog_url": "https://api.korvexor.cn/v1/codex-models"
+            }
+        });
+        fs::write(&journal_path, v0112_journal.to_string()).unwrap();
+
+        // Reading v0.1.12 status stays backwards-compatible (no spurious conflict error).
+        assert_eq!(
+            codex_configured_model(dir.path()).unwrap().as_deref(),
+            Some(AUTO_MODEL)
+        );
+        // Re-applying migrates the config, stashes original_catalog_json, and clears model_catalog_json.
+        apply_codex_with_catalog(dir.path(), "https://api.korvexor.cn", AUTO_MODEL, &helper, true)
+            .unwrap();
+        let migrated = parse(Some(&fs::read_to_string(&file).unwrap())).unwrap();
+        assert!(migrated.get(CATALOG_JSON).is_none());
+        assert_eq!(
+            migrated["model_providers"]["korvexor"][CATALOG_URL].as_str(),
+            Some("https://api.korvexor.cn/v1/codex-models")
+        );
+        // Restoring recovers cc-switch-model-catalog.json along with original provider/model.
+        restore_codex(dir.path()).unwrap();
+        let restored = parse(Some(&fs::read_to_string(&file).unwrap())).unwrap();
+        assert_eq!(restored["model"].as_str(), Some("MiniMax-M3"));
+        assert_eq!(restored["model_provider"].as_str(), Some("custom"));
+        assert_eq!(
+            restored[CATALOG_JSON].as_str(),
+            Some("cc-switch-model-catalog.json")
+        );
+    }
+
+    #[test]
+    fn restore_preserves_later_manual_model_catalog_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(CONFIG);
+        let helper = dir.path().join("credential-helper");
+        fs::write(
+            &file,
+            "model = \"original\"\nmodel_catalog_json = \"old.json\"\n",
+        )
+        .unwrap();
+        apply_codex_with_catalog(dir.path(), "https://example.com", AUTO_MODEL, &helper, true)
+            .unwrap();
+        let mut edited = parse(Some(&fs::read_to_string(&file).unwrap())).unwrap();
+        edited[CATALOG_JSON] = value("manual-later.json");
+        fs::write(&file, edited.to_string()).unwrap();
+
+        restore_codex(dir.path()).unwrap();
+        let restored = parse(Some(&fs::read_to_string(&file).unwrap())).unwrap();
+        assert_eq!(restored["model"].as_str(), Some("original"));
+        assert_eq!(restored[CATALOG_JSON].as_str(), Some("manual-later.json"));
+    }
+
+    #[test]
+    fn interrupted_catalog_json_clear_recovers_or_flags_external_edit() {
+        for write_state in ["pending", "committed", "external"] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join(CONFIG);
+            let journal_path = dir.path().join(JOURNAL);
+            let helper = dir.path().join("credential-helper");
+            let original = "model = \"original\"\nmodel_catalog_json = \"cc-switch.json\"\n";
+            fs::write(&file, original).unwrap();
+            apply_codex(dir.path(), "https://example.com", AUTO_MODEL, &helper).unwrap();
+            let mut config = parse(read(&file).unwrap().as_deref()).unwrap();
+            let mut journal = read_journal(&journal_path).unwrap().unwrap();
+            journal.original_catalog_json = capture(&config, CATALOG_JSON).unwrap();
+            let requested = Provider {
+                catalog_url: Some("https://example.com/v1/codex-models".into()),
+                clears_catalog_json: true,
+                ..journal.applied.clone()
+            };
+            journal.pending = Some(PendingBinding {
+                before: binding_digest(&config).unwrap(),
+                before_catalog: Some(catalog_digest(&config).unwrap()),
+                before_catalog_json: Some(catalog_json_digest(&config).unwrap()),
+                requested: requested.clone(),
+            });
+            write_journal(&journal_path, &journal).unwrap();
+            match write_state {
+                "committed" => merge_codex_configuration(&mut config, &requested).unwrap(),
+                "external" => {
+                    config[CATALOG_JSON] = value("externally-changed.json");
+                }
+                _ => {}
+            }
+            fs::write(&file, config.to_string()).unwrap();
+            if write_state == "external" {
+                assert!(restore_codex(dir.path()).is_err());
+                assert_eq!(fs::read_to_string(file).unwrap(), config.to_string());
+            } else {
+                restore_codex(dir.path()).unwrap();
+                let restored = parse(Some(&fs::read_to_string(&file).unwrap())).unwrap();
+                assert_eq!(restored["model"].as_str(), Some("original"));
+                assert_eq!(restored[CATALOG_JSON].as_str(), Some("cc-switch.json"));
+            }
+        }
     }
 }

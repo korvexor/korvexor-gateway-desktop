@@ -91,30 +91,13 @@ impl AccountSummary {
     }
 
     pub fn basic_fallback(email: &str) -> Self {
+        let trimmed = email.trim();
         Self {
             signed_in: true,
-            email: Some(email.trim().to_owned()),
-            tenant_id: None,
-            tenant_name: None,
-            tier: None,
+            email: (!trimmed.is_empty()).then(|| trimmed.to_owned()),
             workspace_mode: "basic".into(),
-            call_ready: false,
-            has_byok_credential: false,
-            has_gateway_api_key: false,
-            trial_enabled: false,
-            trial_provisioned: false,
-            trial_total_tokens: 0,
-            trial_used_tokens: 0,
-            trial_remaining_tokens: 0,
-            trial_expire_at: None,
-            trial_exhausted: false,
-            requests_30d: 0,
-            saved_tokens_30d: 0,
-            saved_pct_30d: 0.0,
-            console_url: CONSOLE_ROOT.into(),
-            upgrade_url: UPGRADE_URL.into(),
-            bind_provider_url: BIND_PROVIDER_URL.into(),
             degraded: true,
+            ..Self::signed_out()
         }
     }
 }
@@ -170,6 +153,21 @@ pub enum ParsedLogin {
         web_login_url: String,
         message: String,
     },
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum RefreshFetch {
+    Refreshed(AccountSession),
+    Unauthorized,
+}
+
+impl fmt::Debug for RefreshFetch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refreshed(session) => f.debug_tuple("Refreshed").field(session).finish(),
+            Self::Unauthorized => write!(f, "Unauthorized"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -242,7 +240,7 @@ pub fn validate_verify_code(raw: &str) -> Result<String, String> {
 
 pub fn validate_external_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return Err("不允许打开该链接".into());
     }
     let parsed = Url::parse(trimmed).map_err(|_| "链接格式无效".to_string())?;
@@ -284,10 +282,13 @@ fn unwrap_data(root: &Value) -> &Value {
 }
 
 fn non_empty_str<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
-    keys.iter()
-        .find_map(|key| value.get(*key).and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    keys.iter().find_map(|key| {
+        value
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
 }
 
 fn string_or_number(value: &Value, keys: &[&str]) -> Option<String> {
@@ -329,7 +330,9 @@ fn f64_field(value: &Value, keys: &[&str]) -> Option<f64> {
     for key in keys {
         match value.get(*key) {
             Some(Value::Number(n)) => {
-                if let Some(v) = n.as_f64().filter(|v| v.is_finite()) {
+                if let Some(v) = n.as_f64()
+                    && v.is_finite()
+                {
                     return Some(v);
                 }
             }
@@ -436,6 +439,9 @@ fn combined_error_text(meta: &ErrorMeta) -> String {
 }
 
 fn is_email_conflict(status: u16, meta: &ErrorMeta) -> bool {
+    if status >= 500 {
+        return false;
+    }
     if status == 409 || meta.code.as_deref() == Some("20003") {
         return true;
     }
@@ -454,7 +460,10 @@ fn is_email_conflict(status: u16, meta: &ErrorMeta) -> bool {
     .any(|needle| text.contains(needle))
 }
 
-fn is_turnstile_required(meta: &ErrorMeta) -> bool {
+fn is_turnstile_required(status: u16, meta: &ErrorMeta) -> bool {
+    if status >= 500 {
+        return false;
+    }
     if meta.captcha_required || meta.code.as_deref() == Some("20008") {
         return true;
     }
@@ -470,7 +479,10 @@ fn is_turnstile_required(meta: &ErrorMeta) -> bool {
     .any(|needle| text.contains(needle))
 }
 
-fn is_verify_required(meta: &ErrorMeta) -> bool {
+fn is_verify_required(status: u16, meta: &ErrorMeta) -> bool {
+    if status >= 500 {
+        return false;
+    }
     if meta.email_verification_required || meta.code.as_deref() == Some("20009") {
         return true;
     }
@@ -490,6 +502,10 @@ fn is_verify_required(meta: &ErrorMeta) -> bool {
     .any(|needle| text.contains(needle))
 }
 
+fn is_valid_token(token: &str) -> bool {
+    !token.is_empty() && token.chars().all(|c| c.is_ascii_graphic())
+}
+
 fn resolve_auth_email(fallback_email: &str, payload: &Value) -> String {
     payload
         .get("user")
@@ -500,8 +516,10 @@ fn resolve_auth_email(fallback_email: &str, payload: &Value) -> String {
 }
 
 fn extract_auth_session(fallback_email: &str, payload: &Value) -> Option<AccountSession> {
-    let access_token = non_empty_str(payload, &["accessToken", "access_token"])?;
-    let refresh_token = non_empty_str(payload, &["refreshToken", "refresh_token"])?;
+    let access_token = non_empty_str(payload, &["accessToken", "access_token"])
+        .filter(|token| is_valid_token(token))?;
+    let refresh_token = non_empty_str(payload, &["refreshToken", "refresh_token"])
+        .filter(|token| is_valid_token(token))?;
     Some(AccountSession {
         access_token: access_token.to_owned(),
         refresh_token: refresh_token.to_owned(),
@@ -540,7 +558,7 @@ pub fn parse_register_response(
                 .unwrap_or_else(|| "该邮箱已注册，请直接登录".into()),
         });
     }
-    if matches!(status, 200 | 201 | 202) {
+    if matches!(status, 200..=202) {
         let Some(root) = root else {
             return Err("注册响应格式无效".into());
         };
@@ -608,7 +626,7 @@ pub fn parse_resend_response(
             .message
             .unwrap_or_else(|| "发送验证码过于频繁，请稍后再试".into()));
     }
-    if matches!(status, 200 | 201 | 202) {
+    if matches!(status, 200..=202) {
         return Ok(ResendResponse {
             email: email.trim().to_owned(),
             retry_after_seconds: retry_after_or_default(&meta),
@@ -621,6 +639,21 @@ pub fn parse_resend_response(
     Err(meta
         .message
         .unwrap_or_else(|| format!("重发验证码失败（HTTP {status}）")))
+}
+
+fn login_turnstile_required(message: Option<String>) -> ParsedLogin {
+    ParsedLogin::TurnstileRequired {
+        web_login_url: ACCOUNTS_ROOT.into(),
+        message: message.unwrap_or_else(|| "当前需要完成人机验证，请前往网页登录".into()),
+    }
+}
+
+fn login_verify_required(email: String, meta: &ErrorMeta, message: Option<String>) -> ParsedLogin {
+    ParsedLogin::VerifyRequired {
+        email,
+        retry_after_seconds: retry_after_or_default(meta),
+        message: message.unwrap_or_else(|| "请先完成邮箱验证后再登录".into()),
+    }
 }
 
 pub fn parse_login_response(
@@ -637,57 +670,41 @@ pub fn parse_login_response(
         };
         let payload = unwrap_data(&root);
         if meta.email_verification_required {
-            return Ok(ParsedLogin::VerifyRequired {
-                email: resolve_auth_email(email, payload),
-                retry_after_seconds: retry_after_or_default(&meta),
-                message: meta
-                    .success_message
-                    .unwrap_or_else(|| "请先完成邮箱验证后再登录".into()),
-            });
+            return Ok(login_verify_required(
+                resolve_auth_email(email, payload),
+                &meta,
+                meta.success_message.clone(),
+            ));
         }
         if let Some(session) = extract_auth_session(email, payload) {
             return Ok(ParsedLogin::Authenticated(session));
         }
-        if is_turnstile_required(&meta) {
-            return Ok(ParsedLogin::TurnstileRequired {
-                web_login_url: ACCOUNTS_ROOT.into(),
-                message: meta
-                    .success_message
-                    .unwrap_or_else(|| "当前需要完成人机验证，请前往网页登录".into()),
-            });
+        if is_turnstile_required(status, &meta) {
+            return Ok(login_turnstile_required(meta.success_message.clone()));
         }
-        if is_verify_required(&meta) {
-            return Ok(ParsedLogin::VerifyRequired {
-                email: resolve_auth_email(email, payload),
-                retry_after_seconds: retry_after_or_default(&meta),
-                message: meta
-                    .success_message
-                    .unwrap_or_else(|| "请先完成邮箱验证后再登录".into()),
-            });
+        if is_verify_required(status, &meta) {
+            return Ok(login_verify_required(
+                resolve_auth_email(email, payload),
+                &meta,
+                meta.success_message.clone(),
+            ));
         }
         return Err("登录响应缺少有效凭据".into());
     }
 
-    if is_turnstile_required(&meta) {
-        return Ok(ParsedLogin::TurnstileRequired {
-            web_login_url: ACCOUNTS_ROOT.into(),
-            message: meta
-                .message
-                .unwrap_or_else(|| "当前需要完成人机验证，请前往网页登录".into()),
-        });
+    if is_turnstile_required(status, &meta) {
+        return Ok(login_turnstile_required(meta.message.clone()));
     }
-    if is_verify_required(&meta) {
+    if is_verify_required(status, &meta) {
         let resolved_email = root
             .as_ref()
             .map(|r| resolve_auth_email(email, unwrap_data(r)))
             .unwrap_or_else(|| email.trim().to_owned());
-        return Ok(ParsedLogin::VerifyRequired {
-            email: resolved_email,
-            retry_after_seconds: retry_after_or_default(&meta),
-            message: meta
-                .message
-                .unwrap_or_else(|| "请先完成邮箱验证后再登录".into()),
-        });
+        return Ok(login_verify_required(
+            resolved_email,
+            &meta,
+            meta.message.clone(),
+        ));
     }
     if status == 429 {
         return Err(meta
@@ -707,15 +724,14 @@ pub fn parse_refresh_response(
     email: &str,
     status: u16,
     body: &[u8],
-) -> Result<AccountSession, String> {
+) -> Result<RefreshFetch, String> {
+    if matches!(status, 401 | 403) {
+        return Ok(RefreshFetch::Unauthorized);
+    }
+
     let root = serde_json::from_slice::<Value>(body).ok();
     let meta = extract_error_meta(root.as_ref());
 
-    if matches!(status, 401 | 403) {
-        return Err(meta
-            .message
-            .unwrap_or_else(|| "登录状态已过期，请重新登录".into()));
-    }
     if status == 429 {
         return Err(meta
             .message
@@ -726,8 +742,9 @@ pub fn parse_refresh_response(
             return Err("刷新凭据响应格式无效".into());
         };
         let payload = unwrap_data(&root);
-        return extract_auth_session(email, payload)
-            .ok_or_else(|| "刷新凭据响应缺少有效令牌".into());
+        let session = extract_auth_session(email, payload)
+            .ok_or_else(|| "刷新凭据响应缺少有效令牌".to_string())?;
+        return Ok(RefreshFetch::Refreshed(session));
     }
 
     Err(meta
@@ -782,7 +799,10 @@ pub fn parse_summary_response(
     let account = data.get("account");
     let workspace = data.get("workspace");
     let trial = data.get("trial");
-    let metrics = data.get("metrics30d").or_else(|| data.get("metrics_30d"));
+    let metrics = data
+        .get("metrics30d")
+        .filter(|v| v.is_object())
+        .or_else(|| data.get("metrics_30d").filter(|v| v.is_object()));
     let links = data.get("links");
 
     let resolved_email = account
@@ -1114,6 +1134,22 @@ mod tests {
         assert!(rate_limited.is_err());
 
         assert!(parse_register_response("alice@example.com", 200, br#"{}"#).is_err());
+        assert!(
+            parse_register_response(
+                "alice@example.com",
+                500,
+                br#"{"message":"upstream already registered"}"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse_register_response(
+                "alice@example.com",
+                200,
+                br#"{"accessToken":"bad token\r\n","refreshToken":"ref_ok"}"#
+            )
+            .is_err()
+        );
     }
 
     // Group 4: Verify confirm, resend & refresh parsing
@@ -1179,30 +1215,52 @@ mod tests {
         assert!(parse_resend_response("alice@example.com", 429, br#"{}"#).is_err());
 
         let refresh_ok = br#"{"accessToken":"acc_new","refreshToken":"ref_new"}"#;
+        let refreshed = parse_refresh_response("alice@example.com", 200, refresh_ok).unwrap();
         assert_eq!(
-            parse_refresh_response("alice@example.com", 200, refresh_ok).unwrap(),
-            AccountSession {
+            refreshed,
+            RefreshFetch::Refreshed(AccountSession {
                 access_token: "acc_new".into(),
                 refresh_token: "ref_new".into(),
                 email: "alice@example.com".into(),
-            }
+            })
         );
+        let refreshed_debug = format!("{refreshed:?}");
+        assert!(!refreshed_debug.contains("acc_new"));
+        assert!(!refreshed_debug.contains("ref_new"));
+        assert!(refreshed_debug.contains("[REDACTED]"));
 
         let refresh_enveloped =
             br#"{"data":{"accessToken":"acc_env","refreshToken":"ref_env"}}"#;
         assert_eq!(
             parse_refresh_response("alice@example.com", 200, refresh_enveloped).unwrap(),
-            AccountSession {
+            RefreshFetch::Refreshed(AccountSession {
                 access_token: "acc_env".into(),
                 refresh_token: "ref_env".into(),
                 email: "alice@example.com".into(),
-            }
+            })
         );
 
-        assert!(parse_refresh_response("alice@example.com", 401, br#"{}"#).is_err());
+        assert_eq!(
+            parse_refresh_response("alice@example.com", 401, br#"{}"#).unwrap(),
+            RefreshFetch::Unauthorized
+        );
+        assert_eq!(
+            parse_refresh_response("alice@example.com", 403, br#"{}"#).unwrap(),
+            RefreshFetch::Unauthorized
+        );
+        assert!(parse_refresh_response("alice@example.com", 429, br#"{}"#).is_err());
+        assert!(parse_refresh_response("alice@example.com", 502, br#"{}"#).is_err());
         assert!(
             parse_refresh_response("alice@example.com", 200, br#"{"accessToken":"only_one"}"#)
                 .is_err()
+        );
+        assert!(
+            parse_refresh_response(
+                "alice@example.com",
+                200,
+                br#"{"accessToken":"acc_ok","refreshToken":"bad refresh\n"}"#
+            )
+            .is_err()
         );
     }
 
@@ -1326,6 +1384,22 @@ mod tests {
             .is_err()
         );
         assert!(parse_login_response("alice@example.com", 429, br#"{}"#).is_err());
+        assert!(
+            parse_login_response(
+                "alice@example.com",
+                502,
+                br#"{"message":"captcha gateway 502"}"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse_login_response(
+                "alice@example.com",
+                500,
+                br#"{"message":"email is not verified upstream error"}"#
+            )
+            .is_err()
+        );
     }
 
     // Group 6: Desktop summary parsing
@@ -1413,6 +1487,7 @@ mod tests {
                     "remainingTokens": 0,
                     "exhausted": true
                 },
+                "metrics30d": null,
                 "metrics_30d": {
                     "requests": 9,
                     "saved_tokens": 3000,
@@ -1454,6 +1529,12 @@ mod tests {
         assert_eq!(fallback.console_url, CONSOLE_ROOT);
         assert_eq!(fallback.upgrade_url, UPGRADE_URL);
         assert_eq!(fallback.bind_provider_url, BIND_PROVIDER_URL);
+
+        let blank_fallback = AccountSummary::basic_fallback("   ");
+        assert!(blank_fallback.signed_in);
+        assert_eq!(blank_fallback.email, None);
+        assert_eq!(blank_fallback.workspace_mode, "basic");
+        assert!(blank_fallback.degraded);
 
         let signed_out = AccountSummary::signed_out();
         assert!(!signed_out.signed_in);
@@ -1508,6 +1589,10 @@ mod tests {
             (
                 br#"{"code":0,"data":{"key":"kvx_key_789"}}"#.as_slice(),
                 "kvx_key_789",
+            ),
+            (
+                br#"{"code":0,"data":{"secret":"   ","apiKey":"kvx_fallback_1"}}"#.as_slice(),
+                "kvx_fallback_1",
             ),
         ] {
             let result = parse_key_create_response(201, payload).unwrap();

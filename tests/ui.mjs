@@ -32,3 +32,35 @@ test('the window bar keeps version, upgrade and two window controls together', a
   assert.equal(config.app.windows[0].maximizable, false);
   assert.equal(config.app.windows[0].resizable, false);
 });
+
+test('desktop window geometry and theme align with the official Korvexor Portal light slate and cyan tokens', async () => {
+  const config = JSON.parse(await readFile(new URL('../tauri.conf.json', import.meta.url), 'utf8'));
+  const css = await readFile(new URL('../ui/styles.css', import.meta.url), 'utf8');
+  const win = config.app.windows[0];
+
+  assert.equal(win.width, 760);
+  assert.equal(win.height, 560);
+  assert.equal(win.minWidth, 560);
+  assert.equal(win.minHeight, 560);
+  assert.equal(win.shadow, false);
+  assert.match(config.app.security.csp, /default-src 'self'/);
+  assert.match(config.app.security.csp, /style-src 'self'/);
+
+  assert.match(css, /color-scheme:\s*light\b/);
+  for (const token of ['#f8fafc', '#0f172a', '#0e7490', '#ecfeff', '#e2e8f0']) {
+    assert.ok(css.toLowerCase().includes(token), `missing official Portal brand token ${token}`);
+  }
+  assert.doesNotMatch(css, /@import\b|https?:\/\//i, 'styles.css must use pure system fonts with zero external URLs');
+  for (const selector of [
+    '.account-pill',
+    '.onboarding-bar',
+    '#account-dialog',
+    '.account-tabs',
+    '.code-input',
+    '.turnstile-notice',
+    '.trial-meter',
+    '.editor-account-bar',
+  ]) {
+    assert.ok(css.includes(selector), `missing expected commercial UI selector ${selector}`);
+  }
+});

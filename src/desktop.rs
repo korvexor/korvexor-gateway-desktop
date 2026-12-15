@@ -13,18 +13,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub mod account_service;
 #[cfg(all(
     feature = "live",
     any(windows, target_os = "macos"),
     not(debug_assertions)
 ))]
 mod credentials;
+pub mod installer_jobs;
+pub mod paths;
 #[cfg(all(feature = "live", target_os = "macos", not(debug_assertions)))]
 #[path = "desktop/macos.rs"]
 mod platform;
 #[cfg(all(feature = "live", windows, not(debug_assertions)))]
 #[path = "desktop/windows.rs"]
 mod platform;
+#[cfg(feature = "desktop")]
+pub mod single_instance;
 #[cfg(all(feature = "live", windows, not(debug_assertions)))]
 mod windows_policy;
 pub mod update_policy;

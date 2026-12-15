@@ -33,6 +33,7 @@ pub mod single_instance;
 #[cfg(all(feature = "live", windows, not(debug_assertions)))]
 mod windows_policy;
 pub mod update_policy;
+pub mod updater;
 
 const CLAUDE_PROFILE: &str = "Korvexor-Claude-3P.json";
 const TRANSACTION_LOCK: &str = "desktop-operation.lock";

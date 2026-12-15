@@ -4,6 +4,13 @@ use serde_json::Value;
 use std::fmt;
 use url::Url;
 
+#[cfg(all(
+    feature = "live",
+    any(windows, target_os = "macos"),
+    not(debug_assertions)
+))]
+pub mod live;
+
 pub const ACCOUNTS_ROOT: &str = "https://accounts.korvexor.cn";
 pub const CONSOLE_ROOT: &str = "https://console.korvexor.cn";
 pub const WEBSITE_ROOT: &str = "https://www.korvexor.com";

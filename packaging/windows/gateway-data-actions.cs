@@ -16,6 +16,7 @@ public static class GatewayDataActions
     private const string OperationLock = "desktop-operation.lock";
     private const string PolicyPath = @"SOFTWARE\Policies\Claude";
     private static readonly string[] Clients = { "codex", "claude" };
+    private static readonly string[] AccountCredentials = { "account-access", "account-refresh", "account-email" };
 
     [CustomAction]
     public static ActionResult CheckGatewayData(Session session)
@@ -268,6 +269,10 @@ public static class GatewayDataActions
         {
             delete(client + "." + AppId);
             delete(client + "-transaction-backup" + "." + AppId);
+        }
+        foreach (string slot in AccountCredentials)
+        {
+            delete(slot + "." + AppId);
         }
     }
 

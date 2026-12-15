@@ -20,15 +20,9 @@ use std::collections::BTreeMap;
 use std::fs;
 #[cfg(all(feature = "live", any(windows, target_os = "macos")))]
 use std::io::{ErrorKind, Read};
-#[cfg(any(
-    test,
-    all(feature = "live", windows, not(debug_assertions)),
-    all(feature = "live", target_os = "macos", not(debug_assertions))
-))]
-use std::path::PathBuf;
 #[cfg(any(test, all(feature = "live", target_os = "macos", not(debug_assertions))))]
 use std::path::Component;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(all(feature = "live", any(windows, target_os = "macos")))]
@@ -91,6 +85,12 @@ pub struct PendingUpdate {
     pub signature: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstallOutcome {
+    WindowsInstallerLaunched,
+    MacosBundleReplaced(PathBuf),
+}
+
 #[derive(Clone, Default)]
 pub struct UpdateCancel(Arc<AtomicBool>);
 
@@ -127,10 +127,11 @@ pub fn platform_manifest_key(os: &str, arch: &str) -> Option<&'static str> {
 
 /// Extract the signed version token (`version:<ver>`) from a minisign trusted comment.
 ///
-/// Rejects empty versions and ambiguous duplicate `version:` tokens.
+/// Splits strictly on `'\t'` (matching minisign / Tauri signer format so filenames containing
+/// spaces cannot spoof a `version:` token) and rejects empty or duplicate `version:` tokens.
 pub fn extract_signed_version(trusted_comment: &str) -> Option<&str> {
     let mut found = None;
-    for token in trusted_comment.split(|ch: char| ch == '\t' || ch.is_ascii_whitespace()) {
+    for token in trusted_comment.split('\t') {
         if let Some(version) = token.strip_prefix("version:") {
             if version.is_empty() || found.is_some() {
                 return None;
@@ -354,7 +355,7 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, ()> {
     if !remainder.is_empty() {
         return Err(());
     }
-    let mut out = Vec::with_capacity(chunks.len() * 3);
+    let mut out = Vec::with_capacity(chunks.len().saturating_mul(3));
     let total_chunks = chunks.len();
     for (index, chunk) in chunks.iter().enumerate() {
         let is_last = index + 1 == total_chunks;
@@ -765,9 +766,37 @@ pub fn prune_old_update_logs(dir: &Path, keep: usize) {
 }
 
 #[cfg(any(test, all(feature = "live", windows, not(debug_assertions))))]
-fn stage_windows_msi(updates_dir: &Path, version: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+fn is_real_absolute_dir(path: &Path) -> bool {
+    path.is_absolute()
+        && fs::symlink_metadata(path)
+            .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+}
+
+#[cfg(any(test, all(feature = "live", windows, not(debug_assertions))))]
+fn resolve_windows_temp_base(
+    local_app_data_dir: Option<&Path>,
+    fallback_temp: PathBuf,
+) -> Result<PathBuf, String> {
+    if let Some(candidate) = local_app_data_dir
+        .and_then(Path::parent)
+        .map(|parent| parent.join("Temp"))
+        && is_real_absolute_dir(&candidate)
+    {
+        return Ok(candidate);
+    }
+    if is_real_absolute_dir(&fallback_temp) {
+        return Ok(fallback_temp);
+    }
+    Err("无法安装桌面工具更新，请关闭其他实例后重试".into())
+}
+
+#[cfg(any(test, all(feature = "live", windows, not(debug_assertions))))]
+fn stage_windows_msi(
+    base_temp_dir: &Path,
+    version: &str,
+    bytes: &[u8],
+) -> Result<(tempfile::TempDir, PathBuf), String> {
     use std::io::Write;
-    use std::time::UNIX_EPOCH;
 
     if version.is_empty()
         || version
@@ -776,31 +805,31 @@ fn stage_windows_msi(updates_dir: &Path, version: &str, bytes: &[u8]) -> Result<
     {
         return Err("更新包校验失败，已停止更新".into());
     }
-    fs::create_dir_all(updates_dir)
-        .map_err(|_| "无法安装桌面工具更新，请关闭其他实例后重试")?;
-    let meta = fs::symlink_metadata(updates_dir)
-        .map_err(|_| "无法安装桌面工具更新，请关闭其他实例后重试")?;
-    if !meta.is_dir() || meta.file_type().is_symlink() {
+    if !is_real_absolute_dir(base_temp_dir) {
         return Err("无法安装桌面工具更新，请关闭其他实例后重试".into());
     }
 
-    let mut staged = tempfile::NamedTempFile::new_in(updates_dir)
+    let staging_dir = tempfile::Builder::new()
+        .prefix("korvexor-gateway-update-")
+        .tempdir_in(base_temp_dir)
+        .map_err(|_| "无法安装桌面工具更新，请关闭其他实例后重试")?;
+    let mut staged = tempfile::NamedTempFile::new_in(staging_dir.path())
         .map_err(|_| "无法安装桌面工具更新，请关闭其他实例后重试")?;
     staged
         .write_all(bytes)
         .and_then(|_| staged.as_file().sync_all())
         .map_err(|_| "无法安装桌面工具更新，请关闭其他实例后重试")?;
 
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let pid = std::process::id();
-    let target = updates_dir.join(format!("korvexor-gateway-desktop-{version}-{pid}-{ts}.msi"));
+    let target = staging_dir
+        .path()
+        .join(format!("korvexor-gateway-desktop-{version}.msi"));
+    if !target.is_absolute() {
+        return Err("无法安装桌面工具更新，请关闭其他实例后重试".into());
+    }
     staged
         .persist_noclobber(&target)
         .map_err(|_| "无法安装桌面工具更新，请关闭其他实例后重试")?;
-    Ok(target)
+    Ok((staging_dir, target))
 }
 
 #[cfg(all(feature = "live", windows, not(debug_assertions)))]
@@ -863,16 +892,26 @@ fn install_verified_bytes(
     _installed_executable: &Path,
     update: &PendingUpdate,
     bytes: &[u8],
-) -> Result<(), String> {
+) -> Result<InstallOutcome, String> {
     // Never write temporary MSI files inside %LOCALAPPDATA%\com.korvexor.gateway-desktop\,
     // because GatewayDataActions rejects uninstall cleanup if anything other than EBWebView
     // or logs exists there.
-    let updates_dir = std::env::temp_dir().join("korvexor-gateway-updates");
-    let msi_path = stage_windows_msi(&updates_dir, &update.version, bytes)?;
+    let base_temp = resolve_windows_temp_base(
+        paths::app_local_data_dir().ok().as_deref(),
+        std::env::temp_dir(),
+    )?;
+    let (staging_dir, msi_path) = stage_windows_msi(&base_temp, &update.version, bytes)?;
+    if !msi_path.is_absolute() {
+        return Err("无法安装桌面工具更新，请关闭其他实例后重试".into());
+    }
     let log_path = windows_update_log_path();
     let system_root = std::env::var_os("SystemRoot")
         .ok_or("无法安装桌面工具更新，请关闭其他实例后重试")?;
-    let msiexec = PathBuf::from(system_root).join(r"System32\msiexec.exe");
+    let system_root_path = PathBuf::from(&system_root);
+    if !system_root_path.is_absolute() {
+        return Err("无法安装桌面工具更新，请关闭其他实例后重试".into());
+    }
+    let msiexec = system_root_path.join(r"System32\msiexec.exe");
     let mut command = std::process::Command::new(msiexec);
     command
         .arg("/i")
@@ -885,7 +924,10 @@ fn install_verified_bytes(
     command
         .spawn()
         .map_err(|_| "无法安装桌面工具更新，请关闭其他实例后重试".to_string())?;
-    Ok(())
+    // Keep staged directory only after msiexec has spawned; on any prior error, dropping
+    // `staging_dir` removes the staged MSI and directory automatically.
+    let _ = staging_dir.keep();
+    Ok(InstallOutcome::WindowsInstallerLaunched)
 }
 
 #[cfg(any(test, all(feature = "live", target_os = "macos", not(debug_assertions))))]
@@ -1005,11 +1047,32 @@ fn ensure_no_symlink_ancestors(root: &Path, rel_path: &Path) -> Result<(), Strin
     Ok(())
 }
 
-#[cfg(all(feature = "live", target_os = "macos", not(debug_assertions)))]
-fn verify_no_escaping_symlinks(root: &Path, current: &Path) -> Result<(), String> {
-    let canonical_root = root
+#[cfg(any(test, all(feature = "live", target_os = "macos", not(debug_assertions))))]
+fn is_single_safe_filename(name: &str) -> bool {
+    if name.is_empty() || name.contains('/') || name.contains('\\') {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
+#[cfg(any(test, all(feature = "live", target_os = "macos", not(debug_assertions))))]
+fn verify_symlinks_within_bundle(bundle_root: &Path, current: &Path) -> Result<(), String> {
+    let canonical_bundle = bundle_root
         .canonicalize()
         .map_err(|_| "更新包校验失败，已停止更新")?;
+    verify_symlinks_within_bundle_inner(&canonical_bundle, bundle_root, current)
+}
+
+#[cfg(any(test, all(feature = "live", target_os = "macos", not(debug_assertions))))]
+fn verify_symlinks_within_bundle_inner(
+    canonical_bundle: &Path,
+    bundle_root: &Path,
+    current: &Path,
+) -> Result<(), String> {
     for entry in fs::read_dir(current).map_err(|_| "更新包校验失败，已停止更新")? {
         let entry = entry.map_err(|_| "更新包校验失败，已停止更新")?;
         let path = entry.path();
@@ -1017,16 +1080,19 @@ fn verify_no_escaping_symlinks(root: &Path, current: &Path) -> Result<(), String
         if meta.file_type().is_symlink() {
             let link_target = fs::read_link(&path).map_err(|_| "更新包校验失败，已停止更新")?;
             let rel = path
-                .strip_prefix(root)
+                .strip_prefix(bundle_root)
                 .map_err(|_| "更新包校验失败，已停止更新")?;
             validate_relative_symlink_target(rel, &link_target)?;
-            if let Ok(resolved) = path.canonicalize()
-                && !resolved.starts_with(&canonical_root)
-            {
+            // Reject dangling symlinks, symlink loops, and any symlink resolving outside
+            // the staged `.app` bundle.
+            let resolved = path
+                .canonicalize()
+                .map_err(|_| "更新包校验失败，已停止更新")?;
+            if !resolved.starts_with(canonical_bundle) {
                 return Err("更新包校验失败，已停止更新".into());
             }
         } else if meta.is_dir() {
-            verify_no_escaping_symlinks(root, &path)?;
+            verify_symlinks_within_bundle_inner(canonical_bundle, bundle_root, &path)?;
         }
     }
     Ok(())
@@ -1043,17 +1109,27 @@ fn extract_tar_gz_safely(bytes: &[u8], staging_root: &Path) -> Result<(), String
     let mut archive = Archive::new(decoder);
     let mut total_written = 0u64;
     let mut copy_buf = vec![0u8; 64 * 1024];
+    let mut deferred_dir_modes: Vec<(PathBuf, u32)> = Vec::new();
 
     for entry in archive
         .entries()
         .map_err(|_| "更新包校验失败，已停止更新")?
     {
         let mut entry = entry.map_err(|_| "更新包校验失败，已停止更新")?;
+        let entry_type = entry.header().entry_type();
+        if matches!(
+            entry_type,
+            EntryType::XGlobalHeader
+                | EntryType::XHeader
+                | EntryType::GNULongName
+                | EntryType::GNULongLink
+        ) {
+            continue;
+        }
         let raw_path = entry
             .path()
             .map_err(|_| "更新包校验失败，已停止更新")?
             .into_owned();
-        let entry_type = entry.header().entry_type();
         let Some(rel_path) = sanitize_relative_tar_path(&raw_path)? else {
             if entry_type == EntryType::Directory {
                 continue;
@@ -1069,10 +1145,10 @@ fn extract_tar_gz_safely(bytes: &[u8], staging_root: &Path) -> Result<(), String
                 fs::create_dir_all(&dest_path)
                     .map_err(|_| "无法安装桌面工具更新，请关闭其他实例后重试")?;
                 if let Some(mode) = mode {
-                    let _ = fs::set_permissions(&dest_path, fs::Permissions::from_mode(mode));
+                    deferred_dir_modes.push((dest_path, mode));
                 }
             }
-            EntryType::Regular => {
+            EntryType::Regular | EntryType::Continuous => {
                 if let Some(parent_rel) = rel_path.parent() {
                     ensure_no_symlink_ancestors(staging_root, parent_rel)?;
                     fs::create_dir_all(staging_root.join(parent_rel))
@@ -1125,18 +1201,39 @@ fn extract_tar_gz_safely(bytes: &[u8], staging_root: &Path) -> Result<(), String
         }
     }
 
-    verify_no_escaping_symlinks(staging_root, staging_root)
+    // Apply directory modes deepest-first so read-only parent directories do not block
+    // child file/directory creation during extraction.
+    deferred_dir_modes.sort_by(|(a, _), (b, _)| b.components().count().cmp(&a.components().count()));
+    for (dir_path, mode) in deferred_dir_modes {
+        let _ = fs::set_permissions(&dir_path, fs::Permissions::from_mode(mode));
+    }
+
+    Ok(())
 }
 
 #[cfg(all(feature = "live", target_os = "macos", not(debug_assertions)))]
 fn verify_staged_macos_app(staging_root: &Path, expected_version: &str) -> Result<PathBuf, String> {
     let staged_app = staging_root.join("Korvexor Gateway.app");
-    let meta = fs::symlink_metadata(&staged_app).map_err(|_| "更新包校验失败，已停止更新")?;
-    if !meta.is_dir() || meta.file_type().is_symlink() {
+    let app_meta = fs::symlink_metadata(&staged_app).map_err(|_| "更新包校验失败，已停止更新")?;
+    if !app_meta.is_dir() || app_meta.file_type().is_symlink() {
         return Err("更新包校验失败，已停止更新".into());
     }
-    let info_plist = staged_app.join("Contents/Info.plist");
-    let value = plist::Value::from_file(info_plist).map_err(|_| "更新包校验失败，已停止更新")?;
+
+    let contents_dir = staged_app.join("Contents");
+    let contents_meta =
+        fs::symlink_metadata(&contents_dir).map_err(|_| "更新包校验失败，已停止更新")?;
+    if !contents_meta.is_dir() || contents_meta.file_type().is_symlink() {
+        return Err("更新包校验失败，已停止更新".into());
+    }
+
+    let info_plist = contents_dir.join("Info.plist");
+    let plist_meta =
+        fs::symlink_metadata(&info_plist).map_err(|_| "更新包校验失败，已停止更新")?;
+    if !plist_meta.is_file() || plist_meta.file_type().is_symlink() {
+        return Err("更新包校验失败，已停止更新".into());
+    }
+
+    let value = plist::Value::from_file(&info_plist).map_err(|_| "更新包校验失败，已停止更新")?;
     let dict = value
         .as_dictionary()
         .ok_or("更新包校验失败，已停止更新")?;
@@ -1146,10 +1243,41 @@ fn verify_staged_macos_app(staging_root: &Path, expected_version: &str) -> Resul
     let version = dict
         .get("CFBundleShortVersionString")
         .and_then(plist::Value::as_string);
+    let executable_name = dict
+        .get("CFBundleExecutable")
+        .and_then(plist::Value::as_string)
+        .filter(|name| is_single_safe_filename(name))
+        .ok_or("更新包校验失败，已停止更新")?;
     if bundle_id != Some(paths::APP_IDENTIFIER) || version != Some(expected_version) {
         return Err("更新包校验失败，已停止更新".into());
     }
+
+    let macos_dir = contents_dir.join("MacOS");
+    let macos_meta =
+        fs::symlink_metadata(&macos_dir).map_err(|_| "更新包校验失败，已停止更新")?;
+    if !macos_meta.is_dir() || macos_meta.file_type().is_symlink() {
+        return Err("更新包校验失败，已停止更新".into());
+    }
+
+    let executable_path = macos_dir.join(executable_name);
+    let exec_meta =
+        fs::symlink_metadata(&executable_path).map_err(|_| "更新包校验失败，已停止更新")?;
+    if !exec_meta.is_file() || exec_meta.file_type().is_symlink() {
+        return Err("更新包校验失败，已停止更新".into());
+    }
+
+    verify_symlinks_within_bundle(&staged_app, &staged_app)?;
     Ok(staged_app)
+}
+
+#[cfg(target_os = "macos")]
+pub fn relaunch_macos_app(app_path: &Path) -> Result<(), String> {
+    std::process::Command::new("/usr/bin/open")
+        .arg("-n")
+        .arg(app_path)
+        .spawn()
+        .map_err(|_| "无法重新启动桌面工具".to_string())?;
+    Ok(())
 }
 
 #[cfg(all(feature = "live", target_os = "macos", not(debug_assertions)))]
@@ -1157,7 +1285,7 @@ fn install_verified_bytes(
     installed_executable: &Path,
     update: &PendingUpdate,
     bytes: &[u8],
-) -> Result<(), String> {
+) -> Result<InstallOutcome, String> {
     let home = paths::home_dir().ok();
     let target_app = resolve_macos_app_bundle(installed_executable, home.as_deref())
         .ok_or(UNAVAILABLE)?;
@@ -1173,11 +1301,12 @@ fn install_verified_bytes(
     let staged_app = verify_staged_macos_app(staging_dir.path(), &update.version)?;
     swap_bundle_with_backup(&target_app, &staged_app)?;
 
-    let _ = std::process::Command::new("/usr/bin/open")
-        .arg("-n")
+    // Refresh LaunchServices metadata; the caller drops InstanceGuard before invoking
+    // `relaunch_macos_app` so the new instance does not race with the single-instance lock.
+    let _ = std::process::Command::new("/usr/bin/touch")
         .arg(&target_app)
-        .spawn();
-    Ok(())
+        .status();
+    Ok(InstallOutcome::MacosBundleReplaced(target_app))
 }
 
 #[cfg(all(
@@ -1262,7 +1391,7 @@ impl UpdateRuntime {
         installers: &InstallerJobs,
         cancel: &UpdateCancel,
         mut on_progress: F,
-    ) -> Result<(), String>
+    ) -> Result<InstallOutcome, String>
     where
         F: FnMut(UpdateProgress),
     {
@@ -1284,11 +1413,19 @@ impl UpdateRuntime {
             let update = fetch_manifest(&channel, current_version)?
                 .filter(|update| update.version == expected_version)
                 .ok_or("可用版本已变化，请重新检查更新")?;
+            if cancel.is_cancelled() {
+                return Err(CANCELLED_ERROR.into());
+            }
             let bytes = download_resumable(&update.download_url, cancel, &mut on_progress)?;
             let downloaded = bytes.len() as u64;
             channel.verify_update_signature(&bytes, &update.signature, &update.version)?;
             if cancel.is_cancelled() {
                 return Err(CANCELLED_ERROR.into());
+            }
+            installers.ensure_update_safe()?;
+            {
+                let desktop = desktop.lock().map_err(|_| "桌面服务不可用")?;
+                desktop.ensure_update_safe()?;
             }
             on_progress(UpdateProgress {
                 phase: "installing",
@@ -1504,9 +1641,16 @@ mod tests {
             ),
             Some("1.2.3")
         );
+        // Spaces inside filenames must not spoof a `version:` token.
+        assert_eq!(
+            extract_signed_version(
+                "timestamp:1700000000\tfile:Korvexor Gateway version:9.9.9.app.tar.gz\tversion:1.2.3"
+            ),
+            Some("1.2.3")
+        );
         assert_eq!(
             extract_signed_version("timestamp:1700000000 file:app.msi version:2.0.1"),
-            Some("2.0.1")
+            None
         );
         assert_eq!(
             extract_signed_version("timestamp:1700000000\tfile:app.msi"),
@@ -1575,24 +1719,126 @@ mod tests {
     }
 
     #[test]
-    fn stage_windows_msi_writes_verified_bytes_into_private_temp_dir() {
-        let temp = tempfile::tempdir().unwrap();
-        let updates_dir = temp.path().join("korvexor-gateway-updates");
+    fn stage_windows_msi_uses_unique_dir_and_cleans_up_on_drop() {
+        let root = tempfile::tempdir().unwrap();
+        let app_local_data = root.path().join("com.korvexor.gateway-desktop");
+        let sibling_temp = root.path().join("Temp");
+        fs::create_dir(&app_local_data).unwrap();
+        fs::create_dir(&sibling_temp).unwrap();
+
+        let fallback = tempfile::tempdir().unwrap();
+        let resolved =
+            resolve_windows_temp_base(Some(&app_local_data), fallback.path().to_path_buf())
+                .expect("should prefer sibling Local\\Temp");
+        assert_eq!(resolved, sibling_temp);
+        assert!(!resolved.starts_with(&app_local_data));
+
+        // Falls back when sibling Temp does not exist.
+        fs::remove_dir(&sibling_temp).unwrap();
+        let resolved_fallback =
+            resolve_windows_temp_base(Some(&app_local_data), fallback.path().to_path_buf())
+                .expect("should fall back to valid temp_dir");
+        assert_eq!(resolved_fallback, fallback.path());
+
         let payload = b"fake-msi-bytes";
-        let staged =
-            stage_windows_msi(&updates_dir, "0.3.0", payload).expect("staging MSI should succeed");
-        assert!(staged.starts_with(&updates_dir));
+        let (staging_dir, msi_path) =
+            stage_windows_msi(&resolved_fallback, "0.3.0", payload)
+                .expect("staging MSI should succeed");
+        assert!(msi_path.is_absolute());
+        assert!(msi_path.starts_with(staging_dir.path()));
         assert!(
-            staged
+            staging_dir
+                .path()
                 .file_name()
                 .unwrap()
                 .to_string_lossy()
-                .starts_with("korvexor-gateway-desktop-0.3.0-")
+                .starts_with("korvexor-gateway-update-")
         );
-        assert_eq!(fs::read(&staged).unwrap(), payload);
+        assert_eq!(
+            msi_path.file_name().unwrap().to_string_lossy(),
+            "korvexor-gateway-desktop-0.3.0.msi"
+        );
+        assert_eq!(fs::read(&msi_path).unwrap(), payload);
+
+        // Dropping staging_dir without keep() removes both the MSI and staging dir.
+        let staging_path = staging_dir.path().to_path_buf();
+        drop(staging_dir);
+        assert!(!msi_path.exists());
+        assert!(!staging_path.exists());
 
         // Reject path-traversal version strings.
-        assert!(stage_windows_msi(&updates_dir, "../0.3.0", payload).is_err());
+        assert!(stage_windows_msi(&resolved_fallback, "../0.3.0", payload).is_err());
+    }
+
+    #[test]
+    fn single_safe_filename_validator_rejects_separators_and_traversal() {
+        assert!(is_single_safe_filename("korvexor-gateway-desktop"));
+        assert!(!is_single_safe_filename(""));
+        assert!(!is_single_safe_filename("."));
+        assert!(!is_single_safe_filename(".."));
+        assert!(!is_single_safe_filename("../bin"));
+        assert!(!is_single_safe_filename("MacOS/app"));
+        assert!(!is_single_safe_filename(r"MacOS\app"));
+        assert!(!is_single_safe_filename("/usr/bin/sh"));
+    }
+
+    #[test]
+    fn verify_symlinks_within_bundle_rejects_bundle_escape_and_dangling_symlinks() {
+        let staging = tempfile::tempdir().unwrap();
+        let staged_app = staging.path().join("Korvexor Gateway.app");
+        let contents = staged_app.join("Contents");
+        let resources = contents.join("Resources");
+        fs::create_dir_all(&resources).unwrap();
+        let data_file = resources.join("data.txt");
+        fs::write(&data_file, b"ok").unwrap();
+
+        let sibling_other = staging.path().join("Other.app");
+        fs::create_dir(&sibling_other).unwrap();
+        fs::write(sibling_other.join("secret.txt"), b"outside").unwrap();
+
+        // Helper to create a file symlink cross-platform; skips only if Windows lacks privilege.
+        fn make_file_symlink(target: &Path, link: &Path) -> Result<(), std::io::Error> {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, link)
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_file(target, link)
+            }
+        }
+
+        // 1. Valid in-bundle relative symlink passes.
+        let valid_link = contents.join("valid-link");
+        let valid_target = PathBuf::from("Resources").join("data.txt");
+        if let Err(err) = make_file_symlink(&valid_target, &valid_link) {
+            #[cfg(windows)]
+            if err.raw_os_error() == Some(1314) {
+                return;
+            }
+            panic!("failed to create test symlink: {err}");
+        }
+        verify_symlinks_within_bundle(&staged_app, &staged_app)
+            .expect("in-bundle relative symlink should pass");
+
+        // 2. Symlink escaping `staged_app` into sibling `staging_root` is rejected.
+        let escape_link = staged_app.join("escape");
+        let escape_target = PathBuf::from("..").join("Other.app").join("secret.txt");
+        make_file_symlink(&escape_target, &escape_link).expect("create escape symlink");
+        assert_eq!(
+            verify_symlinks_within_bundle(&staged_app, &staged_app),
+            Err("更新包校验失败，已停止更新".into())
+        );
+        fs::remove_file(&escape_link).unwrap();
+
+        // 3. Dangling symlink inside `staged_app` is rejected outright.
+        let dangling_link = contents.join("dangling");
+        let dangling_target = PathBuf::from("Resources").join("does-not-exist.txt");
+        make_file_symlink(&dangling_target, &dangling_link).expect("create dangling symlink");
+        assert_eq!(
+            verify_symlinks_within_bundle(&staged_app, &staged_app),
+            Err("更新包校验失败，已停止更新".into())
+        );
     }
 
     #[test]

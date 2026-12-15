@@ -98,7 +98,7 @@ mod tests {
 use url::Url;
 
 #[cfg(windows)]
-pub(super) fn matches_registered_msi(
+pub fn matches_registered_msi(
     executable: &std::path::Path,
     registered: &std::path::Path,
 ) -> bool {
@@ -109,11 +109,11 @@ pub(super) fn matches_registered_msi(
     executable.parent() == Some(registered.as_path())
 }
 
-pub(super) fn is_manifest(url: &Url) -> bool {
+pub fn is_manifest(url: &Url) -> bool {
     is_https_resource(url) && url.path() == "/v1/desktop-updates/latest.json"
 }
 
-pub(super) fn platform_artifact(os: &str, arch: &str) -> Option<&'static str> {
+pub fn platform_artifact(os: &str, arch: &str) -> Option<&'static str> {
     match (os, arch) {
         ("windows", "x86_64") => Some("windows-x64.msi"),
         ("macos", "aarch64") => Some("macos-arm64.app.tar.gz"),
@@ -122,7 +122,7 @@ pub(super) fn platform_artifact(os: &str, arch: &str) -> Option<&'static str> {
     }
 }
 
-pub(super) fn artifact_matches(manifest: &Url, url: &Url, version: &str, platform: &str) -> bool {
+pub fn artifact_matches(manifest: &Url, url: &Url, version: &str, platform: &str) -> bool {
     is_https_resource(url)
         && url.origin() == manifest.origin()
         && url.path()
@@ -141,12 +141,12 @@ fn is_https_resource(url: &Url) -> bool {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum UpdateRangePlan {
+pub enum UpdateRangePlan {
     Append { total: Option<u64> },
     RestartFromZero { total: Option<u64> },
 }
 
-pub(super) fn validate_update_response(
+pub fn validate_update_response(
     status: u16,
     offset: u64,
     expected_total: Option<u64>,

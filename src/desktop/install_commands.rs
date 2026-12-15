@@ -117,6 +117,7 @@ pub(super) fn cancel_installer(
 pub(super) async fn prepare_installer(
     app: tauri::AppHandle,
     desktop: State<'_, Shared>,
+    account: State<'_, super::account_commands::AccountState>,
     installers: State<'_, InstallerState>,
     activity: State<'_, AppActivity>,
     client: Client,
@@ -128,14 +129,17 @@ pub(super) async fn prepare_installer(
         .download_dir()
         .map_err(|_| "无法定位系统下载文件夹")?;
     let desktop = Arc::clone(desktop.inner());
+    let account = account.inner().clone();
     let jobs = Arc::clone(&installers.0);
     let _guard = guard;
     let key = tauri::async_runtime::spawn_blocking(move || {
-        let desktop = desktop.lock().map_err(|_| "桌面服务不可用")?;
-        if desktop.is_sandbox() {
-            return Err("隔离开发模式不执行实际下载".into());
+        {
+            let desktop = desktop.lock().map_err(|_| "桌面服务不可用")?;
+            if desktop.is_sandbox() {
+                return Err("隔离开发模式不执行实际下载".into());
+            }
         }
-        desktop.download_key(client, key.as_deref())
+        account.resolve_live_download_key(&desktop, client, key.as_deref())
     })
     .await
     .map_err(|_| "下载任务异常结束")??;

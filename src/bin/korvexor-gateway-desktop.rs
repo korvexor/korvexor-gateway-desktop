@@ -1,5 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use gateway_desktop::desktop::Desktop;
+use gateway_desktop::desktop::single_instance::InstanceGuard;
+use gateway_desktop::desktop::updater::InstallOutcome;
+use gateway_desktop::ui::{theme, view::GatewayApp};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
 fn main() {
     #[cfg(all(
         feature = "live",
@@ -10,7 +17,80 @@ fn main() {
         std::process::exit(code);
     }
 
-    eprintln!("Korvexor Gateway native UI pending Task 6");
+    let mut instance_guard = match InstanceGuard::acquire() {
+        Ok(Some(guard)) => Some(guard),
+        Ok(None) => return,
+        Err(_) => return,
+    };
+
+    let (desktop, installed_executable) = match init_desktop() {
+        Ok(pair) => pair,
+        Err(error) => {
+            eprintln!("{error}");
+            return;
+        }
+    };
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Korvexor Gateway")
+        .with_inner_size([760.0, 560.0])
+        .with_min_inner_size([760.0, 560.0])
+        .with_resizable(false)
+        .with_decorations(false)
+        .with_maximize_button(false);
+    if let Some(icon) = theme::load_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
+    let options = eframe::NativeOptions {
+        viewport,
+        renderer: eframe::Renderer::Glow,
+        ..Default::default()
+    };
+
+    let desktop = Arc::new(Mutex::new(desktop));
+    let install_outcome: Arc<Mutex<Option<InstallOutcome>>> = Arc::new(Mutex::new(None));
+    let outcome_for_app = Arc::clone(&install_outcome);
+
+    let _ = eframe::run_native(
+        "Korvexor Gateway",
+        options,
+        Box::new(move |cc| {
+            Ok(Box::new(GatewayApp::new(
+                cc,
+                desktop,
+                installed_executable,
+                outcome_for_app,
+            )))
+        }),
+    );
+
+    drop(instance_guard.take());
+
+    #[cfg(target_os = "macos")]
+    if let Ok(mut slot) = install_outcome.lock()
+        && let Some(InstallOutcome::MacosBundleReplaced(app_path)) = slot.take()
+    {
+        let _ = gateway_desktop::desktop::updater::relaunch_macos_app(&app_path);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = install_outcome;
+}
+
+fn init_desktop() -> Result<(Desktop, Option<PathBuf>), String> {
+    #[cfg(all(
+        feature = "live",
+        any(windows, target_os = "macos"),
+        not(debug_assertions)
+    ))]
+    if let Some(executable) = bundled_executable() {
+        let home = gateway_desktop::desktop::paths::home_dir()?;
+        let data = gateway_desktop::desktop::paths::app_data_dir()?;
+        let desktop = Desktop::installed(home, data, executable.clone())?;
+        return Ok((desktop, Some(executable)));
+    }
+
+    Ok((Desktop::sandbox()?, None))
 }
 
 #[cfg(all(feature = "live", target_os = "macos", not(debug_assertions)))]

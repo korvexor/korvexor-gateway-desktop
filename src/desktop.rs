@@ -34,6 +34,8 @@ pub mod single_instance;
 mod windows_policy;
 pub mod update_policy;
 pub mod updater;
+#[cfg(feature = "desktop")]
+pub mod worker;
 
 const CLAUDE_PROFILE: &str = "Korvexor-Claude-3P.json";
 const TRANSACTION_LOCK: &str = "desktop-operation.lock";

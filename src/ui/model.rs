@@ -1,0 +1,2438 @@
+use crate::account::{
+    AccountSummary, AutoApplyOutcome, LoginResponse, RegisterResponse, ResendResponse,
+    validate_email, validate_password, validate_verify_code as account_validate_verify_code,
+};
+use crate::desktop::installer_jobs::InstallProgress;
+use crate::desktop::updater::{UpdateProgress, UpdateStatus};
+use crate::desktop::{Action, Client, ClientState, Status};
+
+pub const CONSOLE_URL: &str = "https://console.korvexor.cn";
+pub const UPGRADE_URL: &str = "https://console.korvexor.cn/billing";
+pub const BIND_PROVIDER_URL: &str = "https://console.korvexor.cn/providers";
+pub const ACCOUNTS_URL: &str = "https://accounts.korvexor.cn";
+pub const WEBSITE_URL: &str = "https://www.korvexor.com/";
+
+pub fn client_index(client: Client) -> usize {
+    match client {
+        Client::Codex => 0,
+        Client::Claude => 1,
+    }
+}
+
+pub fn client_display_name(client: Client) -> &'static str {
+    match client {
+        Client::Codex => "Codex",
+        Client::Claude => "Claude Desktop",
+    }
+}
+
+pub fn client_short_name(client: Client) -> &'static str {
+    match client {
+        Client::Codex => "Codex",
+        Client::Claude => "Claude",
+    }
+}
+
+pub fn format_number(value: u64) -> String {
+    let digits = value.to_string();
+    let len = digits.len();
+    if len <= 3 {
+        return digits;
+    }
+    let mut out = String::with_capacity(len + (len - 1) / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (len - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub fn format_percent(value: f64) -> String {
+    if !value.is_finite() || value <= 0.0 {
+        return "0".into();
+    }
+    let rounded = (value * 10.0).round();
+    if rounded <= 0.0 {
+        return "0".into();
+    }
+    if rounded < u64::MAX as f64 {
+        let tenths = rounded as u64;
+        if tenths.is_multiple_of(10) {
+            return (tenths / 10).to_string();
+        }
+        return format!("{}.{}", tenths / 10, tenths % 10);
+    }
+    format!("{value:.0}")
+}
+
+pub fn format_tier(tier: Option<&str>) -> String {
+    let raw = tier.unwrap_or("").trim();
+    if raw.is_empty() {
+        return "Korvexor".into();
+    }
+    match raw.to_ascii_lowercase().as_str() {
+        "free" => "Free".into(),
+        "trial" => "Free 体验包".into(),
+        "starter" => "Starter".into(),
+        "pro" => "Pro".into(),
+        "team" => "Team".into(),
+        "enterprise" => "Enterprise".into(),
+        "byok" => "BYOK".into(),
+        _ => {
+            let mut chars = raw.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut out = first.to_uppercase().to_string();
+                    out.push_str(chars.as_str());
+                    out
+                }
+                None => "Korvexor".into(),
+            }
+        }
+    }
+}
+
+pub fn validate_register_inputs(email: &str, password: &str) -> Result<(String, String), String> {
+    let email = validate_email(email)?;
+    let password = validate_password(password)?;
+    Ok((email, password.to_owned()))
+}
+
+pub fn validate_verify_code(code: &str) -> Result<String, String> {
+    account_validate_verify_code(code)
+}
+
+pub fn validate_login_inputs(email: &str, password: &str) -> Result<(String, String), String> {
+    let email = validate_email(email)?;
+    if password.is_empty() {
+        return Err("请输入密码".into());
+    }
+    Ok((email, password.to_owned()))
+}
+
+pub fn initial_client_state(client: Client) -> ClientState {
+    ClientState {
+        client,
+        installed: false,
+        configured: false,
+        automatic: matches!(client, Client::Codex),
+        profile_path: None,
+        error: None,
+        version: None,
+        configuration_state: "unconfigured",
+        restart_state: "not_required",
+        key_mask: None,
+        key_validation: "unchecked".into(),
+        key_verified_at: None,
+        model: None,
+        authentication: "unchecked".into(),
+        validation_message: None,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientNote {
+    pub label: String,
+    pub detail: String,
+    pub error: bool,
+    pub official_download: bool,
+}
+
+impl ClientNote {
+    pub fn info(label: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            detail: detail.into(),
+            error: false,
+            official_download: false,
+        }
+    }
+
+    pub fn error(label: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            detail: detail.into(),
+            error: true,
+            official_download: false,
+        }
+    }
+}
+
+pub fn installer_note(install: &InstallProgress) -> ClientNote {
+    let failed = install.phase == "failed";
+    let label = if failed {
+        "下载未完成".to_string()
+    } else {
+        let base = match install.phase.as_str() {
+            "authorizing" => "准备下载",
+            "downloading" => "正在下载",
+            "verifying" => "检查文件",
+            "ready" => "下载完成",
+            "cancelled" => "已取消",
+            _ => "安装信息",
+        };
+        if install.phase == "downloading"
+            && let Some(total) = install.total
+            && total > 0
+        {
+            let percent = ((install.received as u128 * 100) / (total as u128)).min(100) as u64;
+            format!("{base} {percent}%")
+        } else {
+            base.to_string()
+        }
+    };
+    ClientNote {
+        label,
+        detail: install.message.clone(),
+        error: failed,
+        official_download: failed,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnboardingTone {
+    Promo,
+    Muted,
+    Active,
+    Warn,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OnboardingIntent {
+    OpenAccountRegister,
+    OpenAccountLogin,
+    AutoApplyAll,
+    OpenExternal(String),
+    RefreshAccount,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnboardingButton {
+    pub label: String,
+    pub intent: OnboardingIntent,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnboardingView {
+    pub tone: OnboardingTone,
+    pub title: String,
+    pub sub: String,
+    pub primary: Option<OnboardingButton>,
+    pub secondary: Option<OnboardingButton>,
+    pub tertiary: Option<OnboardingButton>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BadgeTone {
+    Neutral,
+    Connected,
+    Attention,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientCardView {
+    pub client: Client,
+    pub display_name: &'static str,
+    pub short_name: &'static str,
+    pub version: Option<String>,
+    pub key_mask: Option<String>,
+    pub model_badge: Option<&'static str>,
+    pub badge_text: &'static str,
+    pub badge_tone: BadgeTone,
+    pub apply_label: &'static str,
+    pub download_label: String,
+    pub can_apply: bool,
+    pub can_test_inference: bool,
+    pub can_restart: bool,
+    pub can_restore: bool,
+    pub can_prepare_installer: bool,
+    pub show_cancel_installer: bool,
+    pub can_cancel_installer: bool,
+    pub show_open_installer: bool,
+    pub can_open_installer: bool,
+    pub can_official_download: bool,
+    pub note: Option<ClientNote>,
+    pub can_show_status: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeaderView {
+    pub account_label: String,
+    pub account_tooltip: String,
+    pub account_signed_in: bool,
+    pub can_open_account: bool,
+    pub version_label: String,
+    pub can_check_update: bool,
+    pub show_install_update: bool,
+    pub can_install_update: bool,
+    pub install_update_tooltip: Option<String>,
+    pub show_cancel_update: bool,
+    pub can_cancel_update: bool,
+    pub can_close: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyEditorMode {
+    Apply,
+    PrepareInstaller,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditorAccountPrompt {
+    pub text: &'static str,
+    pub show_quick_register: bool,
+    pub show_auto_apply: bool,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyEditorDialog {
+    pub client: Client,
+    pub mode: KeyEditorMode,
+    pub title: String,
+    pub submit_label: String,
+    pub hint: String,
+    pub placeholder: String,
+    pub required: bool,
+    pub show_official_download: bool,
+    pub key_input: String,
+    pub error: String,
+}
+
+impl KeyEditorDialog {
+    pub fn can_submit(&self, busy: bool) -> bool {
+        !busy && (!self.required || !self.key_input.trim().is_empty())
+    }
+
+    pub fn submitted_key(&self) -> Option<String> {
+        let trimmed = self.key_input.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccountPanel {
+    Register,
+    Verify,
+    Login,
+    Profile,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrialMeterView {
+    pub text: String,
+    pub percent: u8,
+    pub warn: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountProfileView {
+    pub email: String,
+    pub workspace: String,
+    pub tier: String,
+    pub usage_30d: String,
+    pub trial_meter: Option<TrialMeterView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountDialog {
+    pub panel: AccountPanel,
+    pub register_email: String,
+    pub register_password: String,
+    pub email_exists: bool,
+    pub verify_email: String,
+    pub verify_code: String,
+    pub verify_hint: String,
+    pub login_email: String,
+    pub login_password: String,
+    pub turnstile_message: Option<String>,
+    pub turnstile_url: Option<String>,
+    pub error: String,
+}
+
+impl AccountDialog {
+    pub fn new(panel: AccountPanel, verify_email: String) -> Self {
+        Self {
+            panel,
+            register_email: String::new(),
+            register_password: String::new(),
+            email_exists: false,
+            verify_email,
+            verify_code: String::new(),
+            verify_hint: "未收到验证码？".into(),
+            login_email: String::new(),
+            login_password: String::new(),
+            turnstile_message: None,
+            turnstile_url: None,
+            error: String::new(),
+        }
+    }
+
+    pub fn show_tabs(&self) -> bool {
+        !matches!(self.panel, AccountPanel::Profile | AccountPanel::Verify)
+    }
+
+    pub fn clear_secrets(&mut self) {
+        self.register_password.clear();
+        self.login_password.clear();
+        self.verify_code.clear();
+    }
+
+    pub fn clear_notices(&mut self) {
+        self.error.clear();
+        self.email_exists = false;
+        self.turnstile_message = None;
+        self.turnstile_url = None;
+    }
+
+    pub fn switch_panel(&mut self, panel: AccountPanel) {
+        self.clear_notices();
+        self.panel = panel;
+    }
+
+    pub fn switch_register_to_login(&mut self) {
+        let typed = self.register_email.trim().to_owned();
+        if !typed.is_empty() {
+            self.login_email = typed;
+        }
+        self.clear_secrets();
+        self.clear_notices();
+        self.panel = AccountPanel::Login;
+    }
+
+    pub fn back_to_register(&mut self, pending_verify_email: &str) {
+        self.verify_code.clear();
+        if self.register_email.trim().is_empty() && !pending_verify_email.trim().is_empty() {
+            self.register_email = pending_verify_email.trim().to_owned();
+        }
+        self.clear_notices();
+        self.panel = AccountPanel::Register;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfirmKind {
+    Restore(Client),
+    Restart(Client),
+    Logout,
+    InstallUpdate(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingConfirm {
+    pub label: String,
+    pub kind: ConfirmKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientStatusDialog {
+    pub client: Option<Client>,
+    pub title: String,
+    pub detail: String,
+    pub profile_path: Option<String>,
+    pub copied: bool,
+    pub show_confirm_import: bool,
+    pub show_confirm_restore: bool,
+    pub show_official_download: bool,
+    pub confirm_action: Option<PendingConfirm>,
+    pub close_label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActiveDialog {
+    KeyEditor(KeyEditorDialog),
+    Account(AccountDialog),
+    ClientStatus(ClientStatusDialog),
+}
+
+pub struct AppModel {
+    pub sandbox: bool,
+    pub app_version: String,
+    pub status_loaded: bool,
+    pub clients: [ClientState; 2],
+    pub account: AccountSummary,
+    pub installs: [Option<InstallProgress>; 2],
+    pub notes: [Option<ClientNote>; 2],
+    pub busy: bool,
+    pub account_loading: bool,
+    pub checking_update: bool,
+    pub updating: bool,
+    pub update_phase: Option<String>,
+    pub update_version: Option<String>,
+    pub update_status: String,
+    pub update_status_error: bool,
+    pub global_status: String,
+    pub global_status_error: bool,
+    pub active_dialog: Option<ActiveDialog>,
+    pub pending_verify_email: String,
+    pub pending_web_login_url: String,
+    pub resend_seconds: u32,
+}
+
+impl Default for AppModel {
+    fn default() -> Self {
+        Self {
+            sandbox: false,
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            status_loaded: false,
+            clients: [
+                initial_client_state(Client::Codex),
+                initial_client_state(Client::Claude),
+            ],
+            account: AccountSummary::signed_out(),
+            installs: [None, None],
+            notes: [None, None],
+            busy: false,
+            account_loading: false,
+            checking_update: false,
+            updating: false,
+            update_phase: None,
+            update_version: None,
+            update_status: String::new(),
+            update_status_error: false,
+            global_status: String::new(),
+            global_status_error: false,
+            active_dialog: None,
+            pending_verify_email: String::new(),
+            pending_web_login_url: ACCOUNTS_URL.to_string(),
+            resend_seconds: 0,
+        }
+    }
+}
+
+fn non_empty_opt(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn first_non_empty(candidates: &[&str], fallback: &str) -> String {
+    candidates
+        .iter()
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty())
+        .unwrap_or(fallback)
+        .to_owned()
+}
+
+fn cooldown_seconds(raw: u64) -> u32 {
+    if raw == 0 {
+        60
+    } else {
+        raw.min(u32::MAX as u64) as u32
+    }
+}
+
+impl AppModel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn client_state(&self, client: Client) -> &ClientState {
+        &self.clients[client_index(client)]
+    }
+
+    pub fn client_state_mut(&mut self, client: Client) -> &mut ClientState {
+        &mut self.clients[client_index(client)]
+    }
+
+    pub fn console_url(&self) -> String {
+        first_non_empty(&[&self.account.console_url], CONSOLE_URL)
+    }
+
+    pub fn profile_upgrade_url(&self) -> String {
+        let s = &self.account;
+        if s.trial_exhausted || s.workspace_mode == "setup_required" {
+            first_non_empty(&[&s.bind_provider_url, &s.upgrade_url], BIND_PROVIDER_URL)
+        } else {
+            first_non_empty(&[&s.upgrade_url, &s.bind_provider_url], UPGRADE_URL)
+        }
+    }
+
+    pub fn should_prompt_key_for_installer(&self, client: Client) -> bool {
+        let info = self.client_state(client);
+        non_empty_opt(info.key_mask.as_deref()).is_none() && !self.account.signed_in
+    }
+
+    pub fn resend_button_label(&self) -> String {
+        if self.resend_seconds > 0 {
+            format!("{}s 后重发", self.resend_seconds)
+        } else {
+            "重新发送验证码".into()
+        }
+    }
+
+    pub fn can_resend_code(&self) -> bool {
+        !self.busy
+            && !self.account_loading
+            && self.resend_seconds == 0
+            && !self.pending_verify_email.trim().is_empty()
+    }
+
+    pub fn editor_account_prompt(&self) -> EditorAccountPrompt {
+        let signed_in = self.account.signed_in;
+        EditorAccountPrompt {
+            text: if signed_in {
+                "当前已登录账号，可直接"
+            } else {
+                "没有 API Key？"
+            },
+            show_quick_register: !signed_in,
+            show_auto_apply: signed_in,
+            enabled: !self.busy && !self.account_loading,
+        }
+    }
+
+    pub fn account_profile_view(&self) -> AccountProfileView {
+        let s = &self.account;
+        let email = non_empty_opt(s.email.as_deref()).unwrap_or("—").to_owned();
+        let workspace = non_empty_opt(s.tenant_name.as_deref())
+            .unwrap_or(if s.degraded {
+                "基础模式"
+            } else {
+                "默认工作区"
+            })
+            .to_owned();
+        let tier = if s.degraded {
+            "基础模式".into()
+        } else {
+            format_tier(s.tier.as_deref())
+        };
+        let usage_30d = if s.degraded {
+            "基础模式暂不展示".into()
+        } else if s.requests_30d > 0 {
+            format!(
+                "{} 次 · 省 {} Token",
+                format_number(s.requests_30d),
+                format_number(s.saved_tokens_30d)
+            )
+        } else {
+            "近 30 天暂无调用".into()
+        };
+        let show_trial = !s.degraded
+            && (s.trial_provisioned || s.workspace_mode == "trial")
+            && s.trial_total_tokens > 0;
+        let trial_meter = show_trial.then(|| {
+            let ratio = s.trial_remaining_tokens as f64 / s.trial_total_tokens as f64;
+            let percent = (ratio * 100.0).round().clamp(0.0, 100.0) as u8;
+            TrialMeterView {
+                text: format!(
+                    "{} / {} Token",
+                    format_number(s.trial_remaining_tokens),
+                    format_number(s.trial_total_tokens)
+                ),
+                percent,
+                warn: s.trial_exhausted,
+            }
+        });
+        AccountProfileView {
+            email,
+            workspace,
+            tier,
+            usage_30d,
+            trial_meter,
+        }
+    }
+
+    pub fn resolve_onboarding(&self) -> OnboardingView {
+        let s = &self.account;
+        let any_configured = self.clients.iter().any(|c| {
+            c.configured
+                || non_empty_opt(c.key_mask.as_deref()).is_some()
+                || non_empty_opt(c.profile_path.as_deref()).is_some()
+        });
+        let has_unconfigured_installed = self.clients.iter().any(|c| c.installed && !c.configured);
+        let enabled = !self.busy && !self.account_loading;
+        let btn = |label: &str, intent: OnboardingIntent| OnboardingButton {
+            label: label.to_owned(),
+            intent,
+            enabled,
+        };
+
+        if !s.signed_in {
+            if !any_configured {
+                return OnboardingView {
+                    tone: OnboardingTone::Promo,
+                    title: "邮箱注册即领 10 万免费体验 Token".into(),
+                    sub: "1 分钟接通 Codex / Claude · 零配置即刻体验".into(),
+                    primary: Some(btn("免费邮箱注册", OnboardingIntent::OpenAccountRegister)),
+                    secondary: Some(btn("登录", OnboardingIntent::OpenAccountLogin)),
+                    tertiary: None,
+                };
+            }
+            return OnboardingView {
+                tone: OnboardingTone::Muted,
+                title: "已使用本地 API Key 运行".into(),
+                sub: "登录 Korvexor 账号可查看用量与省钱统计".into(),
+                primary: Some(btn("登录 / 注册", OnboardingIntent::OpenAccountLogin)),
+                secondary: None,
+                tertiary: None,
+            };
+        }
+
+        let console_url = first_non_empty(&[&s.console_url], CONSOLE_URL);
+        let upgrade_url = first_non_empty(&[&s.upgrade_url], UPGRADE_URL);
+        let bind_or_upgrade_url =
+            first_non_empty(&[&s.bind_provider_url, &s.upgrade_url], BIND_PROVIDER_URL);
+
+        if !s.degraded && s.workspace_mode == "trial" && !s.trial_exhausted {
+            let title = format!(
+                "Free 体验包 · 剩余 {} / {} Token",
+                format_number(s.trial_remaining_tokens),
+                format_number(s.trial_total_tokens)
+            );
+            let sub = if s.requests_30d > 0 && s.saved_tokens_30d > 0 {
+                format!(
+                    "近 30 天 {} 次调用 · AST 已省 {}%",
+                    format_number(s.requests_30d),
+                    format_percent(s.saved_pct_30d)
+                )
+            } else {
+                "无需绑自有 Key，直接一键配置即可开始使用".into()
+            };
+            if has_unconfigured_installed {
+                return OnboardingView {
+                    tone: OnboardingTone::Active,
+                    title,
+                    sub,
+                    primary: Some(btn("一键配置", OnboardingIntent::AutoApplyAll)),
+                    secondary: Some(btn("控制台 ↗", OnboardingIntent::OpenExternal(console_url))),
+                    tertiary: Some(btn("升级", OnboardingIntent::OpenExternal(upgrade_url))),
+                };
+            }
+            return OnboardingView {
+                tone: OnboardingTone::Active,
+                title,
+                sub,
+                primary: Some(btn("控制台 ↗", OnboardingIntent::OpenExternal(console_url))),
+                secondary: Some(btn("升级", OnboardingIntent::OpenExternal(upgrade_url))),
+                tertiary: Some(btn("刷新", OnboardingIntent::RefreshAccount)),
+            };
+        }
+
+        let needs_setup = !s.degraded
+            && (s.workspace_mode == "setup_required"
+                || (s.trial_exhausted && s.workspace_mode != "byok"));
+        if needs_setup {
+            return OnboardingView {
+                tone: OnboardingTone::Warn,
+                title: if s.trial_exhausted {
+                    "体验额度已用完".into()
+                } else {
+                    "工作区尚未启用模型".into()
+                },
+                sub: "绑定自有模型商 Key 免费续用，或前往控制台升级套餐".into(),
+                primary: Some(btn(
+                    "升级 / 绑自有 Key ↗",
+                    OnboardingIntent::OpenExternal(bind_or_upgrade_url),
+                )),
+                secondary: Some(btn("刷新", OnboardingIntent::RefreshAccount)),
+                tertiary: None,
+            };
+        }
+
+        let title = if s.degraded {
+            format!(
+                "已登录 · {}",
+                non_empty_opt(s.email.as_deref())
+                    .or_else(|| non_empty_opt(s.tenant_name.as_deref()))
+                    .unwrap_or("基础模式")
+            )
+        } else {
+            format!(
+                "{} · {}",
+                format_tier(s.tier.as_deref()),
+                non_empty_opt(s.tenant_name.as_deref())
+                    .or_else(|| non_empty_opt(s.email.as_deref()))
+                    .unwrap_or("默认工作区")
+            )
+        };
+        let sub = if s.degraded {
+            "基础模式（支持自动生成 Key 与一键配置）".into()
+        } else if s.requests_30d > 0 {
+            format!(
+                "近 30 天 {} 次调用 · AST 已省 {} Token",
+                format_number(s.requests_30d),
+                format_number(s.saved_tokens_30d)
+            )
+        } else {
+            "工作区已就绪，可随时前往控制台管理模型与用量".into()
+        };
+        if has_unconfigured_installed {
+            OnboardingView {
+                tone: OnboardingTone::Active,
+                title,
+                sub,
+                primary: Some(btn("一键配置", OnboardingIntent::AutoApplyAll)),
+                secondary: Some(btn("控制台 ↗", OnboardingIntent::OpenExternal(console_url))),
+                tertiary: Some(btn("刷新", OnboardingIntent::RefreshAccount)),
+            }
+        } else {
+            OnboardingView {
+                tone: OnboardingTone::Active,
+                title,
+                sub,
+                primary: Some(btn("控制台 ↗", OnboardingIntent::OpenExternal(console_url))),
+                secondary: Some(btn("刷新", OnboardingIntent::RefreshAccount)),
+                tertiary: None,
+            }
+        }
+    }
+
+    pub fn card_note(&self, client: Client) -> Option<ClientNote> {
+        let idx = client_index(client);
+        let info = &self.clients[idx];
+        if info.configuration_state == "import_pending" {
+            return Some(ClientNote::info(
+                "导入配置",
+                "在 Claude Desktop 的第三方推理设置中导入配置文件，然后重新打开应用。",
+            ));
+        }
+        if info.configuration_state == "restore_confirmation" {
+            return Some(ClientNote::info(
+                "确认恢复",
+                "在 Claude Desktop 切回原配置并重新打开，然后确认恢复。",
+            ));
+        }
+        if let Some(note) = &self.notes[idx] {
+            return Some(note.clone());
+        }
+        if let Some(install) = &self.installs[idx] {
+            return Some(installer_note(install));
+        }
+        if let Some(err) = non_empty_opt(info.error.as_deref()) {
+            return Some(ClientNote::error("需要检查", err));
+        }
+        None
+    }
+
+    pub fn client_card_view(&self, client: Client) -> ClientCardView {
+        let idx = client_index(client);
+        let info = &self.clients[idx];
+        let has_key_mask = non_empty_opt(info.key_mask.as_deref()).is_some();
+        let has_profile = non_empty_opt(info.profile_path.as_deref()).is_some();
+        let has_error = non_empty_opt(info.error.as_deref()).is_some();
+
+        let (badge_text, badge_tone) = if !self.status_loaded {
+            ("正在检测", BadgeTone::Neutral)
+        } else {
+            let text = match info.configuration_state {
+                "configuration_pending" => "配置待完成",
+                "import_pending" => "等待导入",
+                "restore_confirmation" => "等待确认恢复",
+                "restore_pending" => "恢复待完成",
+                "conflict" => "配置冲突",
+                _ if info.restart_state == "pending" => "待重启",
+                _ if has_error => "配置需检查",
+                _ if info.configured => "已配置",
+                _ if has_profile => "等待导入",
+                _ if info.installed => "未配置",
+                _ => "未安装",
+            };
+            let tone = if text == "已配置" {
+                BadgeTone::Connected
+            } else if has_error || info.restart_state == "pending" {
+                BadgeTone::Attention
+            } else {
+                BadgeTone::Neutral
+            };
+            (text, tone)
+        };
+
+        let model_badge = (info.configured && info.model.as_deref() == Some("korvexor/auto"))
+            .then_some("Auto");
+        let apply_label = if has_key_mask {
+            "修改配置"
+        } else {
+            "配置网关"
+        };
+        let download_label = format!("下载 {}", client_short_name(client));
+
+        let install = self.installs[idx].as_ref();
+        let active_cancel =
+            install.is_some_and(|i| matches!(i.phase.as_str(), "authorizing" | "downloading"));
+        let show_open_installer = install.is_some_and(|i| i.phase == "ready");
+        let note = self.card_note(client);
+        let can_show_status = !self.busy
+            && note
+                .as_ref()
+                .is_some_and(|n| !n.detail.trim().is_empty());
+
+        ClientCardView {
+            client,
+            display_name: client_display_name(client),
+            short_name: client_short_name(client),
+            version: info.version.clone(),
+            key_mask: info.key_mask.clone(),
+            model_badge,
+            badge_text,
+            badge_tone,
+            apply_label,
+            download_label,
+            can_apply: !self.busy && info.installed,
+            can_test_inference: !self.busy && has_key_mask,
+            can_restart: !self.busy && info.installed,
+            can_restore: !self.busy && (info.configured || has_profile || has_error || has_key_mask),
+            can_prepare_installer: !self.busy && !self.sandbox,
+            show_cancel_installer: active_cancel,
+            can_cancel_installer: active_cancel,
+            show_open_installer,
+            can_open_installer: !self.busy && show_open_installer,
+            can_official_download: !self.busy,
+            note,
+            can_show_status,
+        }
+    }
+
+    pub fn header_view(&self) -> HeaderView {
+        let (account_label, account_tooltip) = if self.account.signed_in {
+            let label = non_empty_opt(self.account.email.as_deref())
+                .or_else(|| non_empty_opt(self.account.tenant_name.as_deref()))
+                .unwrap_or("已登录")
+                .to_owned();
+            let tooltip = match non_empty_opt(self.account.email.as_deref()) {
+                Some(email) => format!("{email} · 账号管理"),
+                None => "账号管理".into(),
+            };
+            (label, tooltip)
+        } else {
+            ("登录 / 注册".into(), "登录或注册 Korvexor 账号".into())
+        };
+        let version_label = if self.app_version.is_empty() {
+            String::new()
+        } else {
+            format!("v{}", self.app_version)
+        };
+        let show_cancel_update =
+            self.updating && self.update_phase.as_deref() == Some("downloading");
+        HeaderView {
+            account_label,
+            account_tooltip,
+            account_signed_in: self.account.signed_in,
+            can_open_account: !self.busy,
+            version_label,
+            can_check_update: !self.busy && !self.checking_update && !self.app_version.is_empty(),
+            show_install_update: self.update_version.is_some() && !self.updating,
+            can_install_update: !self.busy && !self.checking_update,
+            install_update_tooltip: self
+                .update_version
+                .as_ref()
+                .map(|version| format!("更新到 v{version}")),
+            show_cancel_update,
+            can_cancel_update: show_cancel_update,
+            can_close: !self.busy,
+        }
+    }
+
+    pub fn apply_status(&mut self, status: Status) {
+        self.sandbox = status.sandbox;
+        for state in status.clients {
+            let idx = client_index(state.client);
+            self.clients[idx] = state;
+        }
+        self.status_loaded = true;
+        self.global_status.clear();
+        self.global_status_error = false;
+    }
+
+    pub fn apply_status_error(&mut self, error: impl AsRef<str>) {
+        self.global_status = format!("状态回读失败 · {}", error.as_ref());
+        self.global_status_error = true;
+    }
+
+    pub fn apply_client_action(&mut self, client: Client, action: Action) {
+        let idx = client_index(client);
+        let (label, detail, is_error) = match action.state {
+            "restart_pending" => ("待重启", action.message.clone(), false),
+            "restarted" => ("应用已重启", String::new(), false),
+            "restored" => ("配置已恢复", String::new(), false),
+            "import" => ("导入配置", action.message.clone(), false),
+            "restore_confirmation" => ("确认恢复", action.message.clone(), false),
+            "verified" | "inference_verified" | "simulated" => ("连接正常", String::new(), false),
+            "configured" => ("已确认导入", String::new(), false),
+            "key_updated" => ("配置已保存", action.message.clone(), false),
+            "rejected" | "model_unavailable" | "error" => ("连接异常", action.message.clone(), true),
+            _ => ("配置已保存", String::new(), false),
+        };
+        self.notes[idx] = Some(ClientNote {
+            label: label.to_owned(),
+            detail,
+            error: is_error,
+            official_download: false,
+        });
+        if action.state == "restart_pending" {
+            self.clients[idx].restart_state = "pending";
+        } else if matches!(action.state, "restarted" | "restored") {
+            self.clients[idx].restart_state = "completed";
+        }
+        if action.state == "import" {
+            self.clients[idx].configuration_state = "import_pending";
+            if action.profile_path.is_some() {
+                self.clients[idx].profile_path = action.profile_path;
+            }
+            self.open_client_status(client);
+        } else if action.state == "restore_confirmation" {
+            self.clients[idx].configuration_state = "restore_confirmation";
+            self.open_client_status(client);
+        } else if matches!(self.active_dialog, Some(ActiveDialog::KeyEditor(_))) && !is_error {
+            self.active_dialog = None;
+        }
+        if !is_error {
+            self.global_status.clear();
+            self.global_status_error = false;
+        }
+    }
+
+    pub fn apply_auto_apply_outcome(&mut self, outcome: AutoApplyOutcome) {
+        self.apply_account_summary(outcome.summary);
+        let mut import_client = None;
+        let mut first_error: Option<(Client, String)> = None;
+        for item in outcome.applied {
+            let idx = client_index(item.client);
+            match item.state.as_str() {
+                "error" => {
+                    let msg = if item.message.trim().is_empty() {
+                        "自动配置失败".to_owned()
+                    } else {
+                        item.message
+                    };
+                    self.notes[idx] = Some(ClientNote::error("操作未完成", &msg));
+                    if first_error.is_none() {
+                        first_error = Some((item.client, msg));
+                    }
+                }
+                "restart_pending" => {
+                    self.notes[idx] = Some(ClientNote::info("待重启", item.message));
+                    self.clients[idx].restart_state = "pending";
+                }
+                "import" => {
+                    self.notes[idx] = Some(ClientNote::info("导入配置", item.message));
+                    self.clients[idx].configuration_state = "import_pending";
+                    if item.profile_path.is_some() {
+                        self.clients[idx].profile_path = item.profile_path;
+                    }
+                    if import_client.is_none() {
+                        import_client = Some(item.client);
+                    }
+                }
+                state => {
+                    self.notes[idx] = Some(ClientNote::info("配置已保存", ""));
+                    if state == "restarted" {
+                        self.clients[idx].restart_state = "completed";
+                    }
+                }
+            }
+        }
+        if matches!(self.active_dialog, Some(ActiveDialog::KeyEditor(_))) {
+            self.active_dialog = None;
+        }
+        if let Some(client) = import_client {
+            self.open_client_status(client);
+        } else if let Some((client, item_msg)) = first_error {
+            let detail = if outcome.message.trim().is_empty() {
+                item_msg
+            } else {
+                outcome.message
+            };
+            self.open_notice_dialog(Some(client), ClientNote::error("部分客户端未完成", detail));
+        }
+    }
+
+    pub fn apply_account_summary(&mut self, summary: AccountSummary) {
+        self.account = summary;
+        if let Some(ActiveDialog::Account(dialog)) = &mut self.active_dialog {
+            if self.account.signed_in {
+                dialog.panel = AccountPanel::Profile;
+                dialog.clear_secrets();
+                dialog.clear_notices();
+            } else if dialog.panel == AccountPanel::Profile {
+                dialog.panel = AccountPanel::Login;
+                dialog.clear_secrets();
+                dialog.clear_notices();
+            }
+        }
+    }
+
+    pub fn apply_register_response(&mut self, email: String, response: RegisterResponse) {
+        match response.status.as_str() {
+            "verify_required" | "verification_required" => {
+                let target_email = if response.email.trim().is_empty() {
+                    email.trim().to_owned()
+                } else {
+                    response.email.trim().to_owned()
+                };
+                self.pending_verify_email = target_email.clone();
+                self.resend_seconds = cooldown_seconds(response.retry_after_seconds);
+                let hint = if response.message.trim().is_empty() {
+                    "未收到验证码？".to_owned()
+                } else {
+                    response.message
+                };
+                let dialog = self.ensure_account_dialog(AccountPanel::Verify);
+                dialog.clear_secrets();
+                dialog.clear_notices();
+                dialog.verify_email = target_email;
+                dialog.verify_hint = hint;
+                dialog.panel = AccountPanel::Verify;
+            }
+            "email_exists" => {
+                let msg = if response.message.trim().is_empty() {
+                    "该邮箱已注册，请直接登录".to_owned()
+                } else {
+                    response.message
+                };
+                let dialog = self.ensure_account_dialog(AccountPanel::Register);
+                dialog.email_exists = true;
+                dialog.error = msg;
+            }
+            "signed_in" | "verified_immediately" => {
+                self.resend_seconds = 0;
+                if let Some(summary) = response.summary {
+                    self.account = summary;
+                } else {
+                    let target_email = if response.email.trim().is_empty() {
+                        email.trim().to_owned()
+                    } else {
+                        response.email.trim().to_owned()
+                    };
+                    self.account = AccountSummary::basic_fallback(&target_email);
+                }
+                if let Some(ActiveDialog::Account(dialog)) = &mut self.active_dialog {
+                    dialog.clear_secrets();
+                    dialog.clear_notices();
+                    dialog.panel = AccountPanel::Profile;
+                }
+            }
+            _ => {
+                let msg = if response.message.trim().is_empty() {
+                    "注册失败".to_owned()
+                } else {
+                    response.message
+                };
+                let dialog = self.ensure_account_dialog(AccountPanel::Register);
+                dialog.error = msg;
+            }
+        }
+    }
+
+    pub fn apply_login_response(&mut self, response: LoginResponse) {
+        match response.status.as_str() {
+            "signed_in" => {
+                self.resend_seconds = 0;
+                if let Some(summary) = response.summary {
+                    self.account = summary;
+                } else {
+                    self.account = AccountSummary::basic_fallback(&response.email);
+                }
+                if let Some(ActiveDialog::Account(dialog)) = &mut self.active_dialog {
+                    dialog.clear_secrets();
+                    dialog.clear_notices();
+                    dialog.panel = AccountPanel::Profile;
+                }
+            }
+            "turnstile_required" => {
+                let url = non_empty_opt(response.web_login_url.as_deref())
+                    .unwrap_or(ACCOUNTS_URL)
+                    .to_owned();
+                let msg = if response.message.trim().is_empty() {
+                    "当前需要安全人机验证，请在浏览器完成登录。".to_owned()
+                } else {
+                    response.message
+                };
+                self.pending_web_login_url = url.clone();
+                let dialog = self.ensure_account_dialog(AccountPanel::Login);
+                dialog.clear_secrets();
+                dialog.clear_notices();
+                dialog.turnstile_message = Some(msg);
+                dialog.turnstile_url = Some(url);
+                dialog.panel = AccountPanel::Login;
+            }
+            "verify_required" | "verification_required" | "unverified" => {
+                let target_email = response.email.trim().to_owned();
+                if !target_email.is_empty() {
+                    self.pending_verify_email = target_email.clone();
+                }
+                self.resend_seconds = cooldown_seconds(response.retry_after_seconds.unwrap_or(60));
+                let hint = if response.message.trim().is_empty() {
+                    "请先完成邮箱验证".to_owned()
+                } else {
+                    response.message
+                };
+                let verify_email = if target_email.is_empty() {
+                    self.pending_verify_email.clone()
+                } else {
+                    target_email
+                };
+                let dialog = self.ensure_account_dialog(AccountPanel::Verify);
+                dialog.clear_secrets();
+                dialog.clear_notices();
+                dialog.verify_email = verify_email;
+                dialog.verify_hint = hint;
+                dialog.panel = AccountPanel::Verify;
+            }
+            _ => {
+                let msg = if response.message.trim().is_empty() {
+                    "登录失败".to_owned()
+                } else {
+                    response.message
+                };
+                let dialog = self.ensure_account_dialog(AccountPanel::Login);
+                dialog.error = msg;
+            }
+        }
+    }
+
+    pub fn apply_resend_response(&mut self, response: ResendResponse) {
+        self.resend_seconds = cooldown_seconds(response.retry_after_seconds);
+        let email = response.email.trim().to_owned();
+        if !email.is_empty() {
+            self.pending_verify_email = email;
+        }
+        if let Some(ActiveDialog::Account(dialog)) = &mut self.active_dialog {
+            dialog.error.clear();
+            if !self.pending_verify_email.is_empty() {
+                dialog.verify_email = self.pending_verify_email.clone();
+            }
+            if !response.message.trim().is_empty() {
+                dialog.verify_hint = response.message;
+            }
+        }
+    }
+
+    pub fn tick_resend_countdown(&mut self) {
+        if self.resend_seconds > 0 {
+            self.resend_seconds -= 1;
+        }
+    }
+
+    pub fn apply_installer_progress(&mut self, client: Client, progress: Option<InstallProgress>) {
+        let idx = client_index(client);
+        if progress.is_some() {
+            self.notes[idx] = None;
+        }
+        self.installs[idx] = progress;
+    }
+
+    pub fn begin_update_check(&mut self, manual: bool) {
+        self.checking_update = true;
+        if manual {
+            self.update_status = "正在检查更新…".into();
+            self.update_status_error = false;
+        }
+    }
+
+    pub fn apply_update_status(&mut self, status: UpdateStatus, manual: bool) {
+        self.checking_update = false;
+        if status.state == "available" && !status.version.trim().is_empty() {
+            self.update_version = Some(status.version);
+            if manual {
+                self.update_status.clear();
+                self.update_status_error = false;
+            }
+        } else {
+            self.update_version = None;
+            if manual {
+                self.update_status = status.message;
+                self.update_status_error = false;
+            }
+        }
+    }
+
+    pub fn apply_update_check_error(&mut self, error: impl Into<String>, manual: bool) {
+        self.checking_update = false;
+        if manual {
+            self.update_status = error.into();
+            self.update_status_error = true;
+        }
+    }
+
+    pub fn begin_update_install(&mut self) {
+        self.busy = true;
+        self.updating = true;
+        self.update_phase = Some("downloading".into());
+        self.update_status = "正在下载更新…".into();
+        self.update_status_error = false;
+    }
+
+    pub fn apply_update_progress(&mut self, progress: UpdateProgress) {
+        self.updating = true;
+        self.update_status_error = false;
+        if progress.phase == "installing" {
+            self.update_phase = Some("installing".into());
+            self.update_status = "正在安装更新…".into();
+        } else {
+            self.update_phase = Some("downloading".into());
+            if let Some(total) = progress.total
+                && total > 0
+            {
+                let percent =
+                    ((progress.downloaded as u128 * 100) / (total as u128)).min(100) as u64;
+                self.update_status = format!("正在下载更新… {percent}%");
+            } else {
+                self.update_status = "正在下载更新…".into();
+            }
+        }
+    }
+
+    /// Completes an in-flight self-update. Returns `true` when the remote update version changed
+    /// and the caller should trigger an automatic background update recheck.
+    pub fn finish_update_install(&mut self, result: Result<(), String>) -> bool {
+        self.busy = false;
+        self.updating = false;
+        self.update_phase = None;
+        match result {
+            Ok(()) => {
+                self.update_version = None;
+                self.update_status_error = false;
+                false
+            }
+            Err(message) => {
+                if message.contains("下载已取消") {
+                    self.update_status = "已取消更新。".into();
+                    self.update_status_error = false;
+                    false
+                } else {
+                    let recheck = message.contains("可用版本已变化");
+                    if recheck {
+                        self.update_version = None;
+                    }
+                    self.update_status = message;
+                    self.update_status_error = true;
+                    recheck
+                }
+            }
+        }
+    }
+
+    pub fn open_key_editor(&mut self, client: Client, mode: KeyEditorMode) {
+        let info = self.client_state(client);
+        let has_saved_key = non_empty_opt(info.key_mask.as_deref()).is_some();
+        let is_download = mode == KeyEditorMode::PrepareInstaller;
+        let short = client_short_name(client);
+        let title = if is_download {
+            format!("下载 {short}")
+        } else {
+            format!(
+                "{short} · {}",
+                if has_saved_key {
+                    "修改配置"
+                } else {
+                    "配置网关"
+                }
+            )
+        };
+        let submit_label = if is_download {
+            "开始下载"
+        } else if info.automatic {
+            "保存并重启"
+        } else {
+            "生成配置"
+        }
+        .to_owned();
+        let hint = if !is_download && info.automatic && !self.sandbox {
+            "保存后会重启客户端，请先保存工作。".to_owned()
+        } else {
+            String::new()
+        };
+        let placeholder = if has_saved_key {
+            "留空使用已保存的 Key".to_owned()
+        } else {
+            String::new()
+        };
+        self.active_dialog = Some(ActiveDialog::KeyEditor(KeyEditorDialog {
+            client,
+            mode,
+            title,
+            submit_label,
+            hint,
+            placeholder,
+            required: !has_saved_key,
+            show_official_download: is_download,
+            key_input: String::new(),
+            error: String::new(),
+        }));
+    }
+
+    pub fn open_account_dialog(&mut self, panel: AccountPanel) {
+        let effective = if self.account.signed_in {
+            AccountPanel::Profile
+        } else {
+            panel
+        };
+        self.active_dialog = Some(ActiveDialog::Account(AccountDialog::new(
+            effective,
+            self.pending_verify_email.clone(),
+        )));
+    }
+
+    pub fn open_client_status(&mut self, client: Client) {
+        let Some(note) = self.card_note(client) else {
+            return;
+        };
+        self.open_notice_dialog(Some(client), note);
+    }
+
+    pub fn open_notice_dialog(&mut self, client: Option<Client>, note: ClientNote) {
+        if note.detail.trim().is_empty() {
+            return;
+        }
+        let info = client.map(|c| self.client_state(c));
+        let importer = !note.official_download
+            && info.is_some_and(|i| {
+                i.configuration_state == "import_pending"
+                    && non_empty_opt(i.profile_path.as_deref()).is_some()
+            });
+        let profile_path = if importer {
+            info.and_then(|i| i.profile_path.clone())
+        } else {
+            None
+        };
+        let show_confirm_restore = !note.official_download
+            && info.is_some_and(|i| i.configuration_state == "restore_confirmation");
+        self.active_dialog = Some(ActiveDialog::ClientStatus(ClientStatusDialog {
+            client,
+            title: note.label,
+            detail: note.detail,
+            profile_path,
+            copied: false,
+            show_confirm_import: importer,
+            show_confirm_restore,
+            show_official_download: note.official_download,
+            confirm_action: None,
+            close_label: "关闭".into(),
+        }));
+    }
+
+    pub fn open_confirm_dialog(
+        &mut self,
+        label: impl Into<String>,
+        detail: impl Into<String>,
+        kind: ConfirmKind,
+    ) {
+        let label = label.into();
+        let detail = detail.into();
+        self.active_dialog = Some(ActiveDialog::ClientStatus(ClientStatusDialog {
+            client: None,
+            title: label.clone(),
+            detail,
+            profile_path: None,
+            copied: false,
+            show_confirm_import: false,
+            show_confirm_restore: false,
+            show_official_download: false,
+            confirm_action: Some(PendingConfirm { label, kind }),
+            close_label: "取消".into(),
+        }));
+    }
+
+    pub fn close_dialog(&mut self) {
+        if matches!(self.active_dialog, Some(ActiveDialog::Account(_))) {
+            self.resend_seconds = 0;
+        }
+        self.active_dialog = None;
+    }
+
+    fn ensure_account_dialog(&mut self, default_panel: AccountPanel) -> &mut AccountDialog {
+        if !matches!(self.active_dialog, Some(ActiveDialog::Account(_))) {
+            self.active_dialog = Some(ActiveDialog::Account(AccountDialog::new(
+                default_panel,
+                self.pending_verify_email.clone(),
+            )));
+        }
+        match &mut self.active_dialog {
+            Some(ActiveDialog::Account(dialog)) => dialog,
+            _ => unreachable!("account dialog just initialized"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::account::AutoApplyItem;
+
+    fn make_client(client: Client) -> ClientState {
+        ClientState {
+            installed: true,
+            ..initial_client_state(client)
+        }
+    }
+
+    fn make_status(sandbox: bool, codex: ClientState, claude: ClientState) -> Status {
+        Status {
+            sandbox,
+            clients: vec![codex, claude],
+        }
+    }
+
+    fn make_trial_summary() -> AccountSummary {
+        AccountSummary {
+            signed_in: true,
+            email: Some("alice@korvexor.cn".into()),
+            tenant_id: Some("tenant-1".into()),
+            tenant_name: Some("Alice Space".into()),
+            tier: Some("free".into()),
+            workspace_mode: "trial".into(),
+            call_ready: true,
+            has_byok_credential: false,
+            has_gateway_api_key: false,
+            trial_enabled: true,
+            trial_provisioned: true,
+            trial_total_tokens: 100_000,
+            trial_used_tokens: 15_000,
+            trial_remaining_tokens: 85_000,
+            trial_expire_at: None,
+            trial_exhausted: false,
+            requests_30d: 18,
+            saved_tokens_30d: 34_000,
+            saved_pct_30d: 40.0,
+            ..AccountSummary::signed_out()
+        }
+    }
+
+    #[test]
+    fn formatting_helpers_match_expected_locale_and_tier_rules() {
+        assert_eq!(format_number(0), "0");
+        assert_eq!(format_number(999), "999");
+        assert_eq!(format_number(1_000), "1,000");
+        assert_eq!(format_number(100_000), "100,000");
+        assert_eq!(format_number(1_234_567_890), "1,234,567,890");
+
+        assert_eq!(format_percent(0.0), "0");
+        assert_eq!(format_percent(-3.5), "0");
+        assert_eq!(format_percent(f64::NAN), "0");
+        assert_eq!(format_percent(f64::INFINITY), "0");
+        assert_eq!(format_percent(40.0), "40");
+        assert_eq!(format_percent(32.5), "32.5");
+        assert_eq!(format_percent(32.54), "32.5");
+        assert_eq!(format_percent(32.56), "32.6");
+        assert_eq!(format_percent(39.96), "40");
+
+        assert_eq!(format_tier(None), "Korvexor");
+        assert_eq!(format_tier(Some("   ")), "Korvexor");
+        assert_eq!(format_tier(Some("free")), "Free");
+        assert_eq!(format_tier(Some("TRIAL")), "Free 体验包");
+        assert_eq!(format_tier(Some("starter")), "Starter");
+        assert_eq!(format_tier(Some("Pro")), "Pro");
+        assert_eq!(format_tier(Some("team")), "Team");
+        assert_eq!(format_tier(Some("enterprise")), "Enterprise");
+        assert_eq!(format_tier(Some("byok")), "BYOK");
+        assert_eq!(format_tier(Some("custom")), "Custom");
+
+        assert_eq!(client_index(Client::Codex), 0);
+        assert_eq!(client_index(Client::Claude), 1);
+        assert_eq!(client_display_name(Client::Codex), "Codex");
+        assert_eq!(client_display_name(Client::Claude), "Claude Desktop");
+        assert_eq!(client_short_name(Client::Codex), "Codex");
+        assert_eq!(client_short_name(Client::Claude), "Claude");
+    }
+
+    #[test]
+    fn onboarding_state_1_promo_when_signed_out_and_no_clients_configured() {
+        let mut model = AppModel::new();
+        model.apply_status(make_status(
+            false,
+            make_client(Client::Codex),
+            make_client(Client::Claude),
+        ));
+
+        let view = model.resolve_onboarding();
+        assert_eq!(view.tone, OnboardingTone::Promo);
+        assert_eq!(view.title, "邮箱注册即领 10 万免费体验 Token");
+        assert_eq!(view.sub, "1 分钟接通 Codex / Claude · 零配置即刻体验");
+        assert_eq!(
+            view.primary,
+            Some(OnboardingButton {
+                label: "免费邮箱注册".into(),
+                intent: OnboardingIntent::OpenAccountRegister,
+                enabled: true,
+            })
+        );
+        assert_eq!(
+            view.secondary,
+            Some(OnboardingButton {
+                label: "登录".into(),
+                intent: OnboardingIntent::OpenAccountLogin,
+                enabled: true,
+            })
+        );
+        assert_eq!(view.tertiary, None);
+
+        model.account_loading = true;
+        let disabled = model.resolve_onboarding();
+        assert!(!disabled.primary.unwrap().enabled);
+        assert!(!disabled.secondary.unwrap().enabled);
+    }
+
+    #[test]
+    fn onboarding_state_2_trial_active_with_and_without_unconfigured_clients_and_30d_metrics() {
+        let mut model = AppModel::new();
+        model.apply_status(make_status(
+            false,
+            make_client(Client::Codex),
+            make_client(Client::Claude),
+        ));
+        model.apply_account_summary(make_trial_summary());
+
+        let view = model.resolve_onboarding();
+        assert_eq!(view.tone, OnboardingTone::Active);
+        assert_eq!(view.title, "Free 体验包 · 剩余 85,000 / 100,000 Token");
+        assert_eq!(view.sub, "近 30 天 18 次调用 · AST 已省 40%");
+        assert_eq!(view.primary.as_ref().unwrap().label, "一键配置");
+        assert_eq!(
+            view.primary.as_ref().unwrap().intent,
+            OnboardingIntent::AutoApplyAll
+        );
+        assert_eq!(view.secondary.as_ref().unwrap().label, "控制台 ↗");
+        assert_eq!(
+            view.secondary.as_ref().unwrap().intent,
+            OnboardingIntent::OpenExternal(CONSOLE_URL.into())
+        );
+        assert_eq!(view.tertiary.as_ref().unwrap().label, "升级");
+        assert_eq!(
+            view.tertiary.as_ref().unwrap().intent,
+            OnboardingIntent::OpenExternal(UPGRADE_URL.into())
+        );
+
+        // When all installed clients are configured and 30d requests == 0
+        let mut codex = make_client(Client::Codex);
+        codex.configured = true;
+        let mut claude = make_client(Client::Claude);
+        claude.configured = true;
+        model.apply_status(make_status(false, codex, claude));
+        let mut summary = make_trial_summary();
+        summary.requests_30d = 0;
+        summary.saved_tokens_30d = 0;
+        model.apply_account_summary(summary);
+
+        let configured_view = model.resolve_onboarding();
+        assert_eq!(configured_view.tone, OnboardingTone::Active);
+        assert_eq!(configured_view.sub, "无需绑自有 Key，直接一键配置即可开始使用");
+        assert_eq!(configured_view.primary.as_ref().unwrap().label, "控制台 ↗");
+        assert_eq!(configured_view.secondary.as_ref().unwrap().label, "升级");
+        assert_eq!(configured_view.tertiary.as_ref().unwrap().label, "刷新");
+        assert_eq!(
+            configured_view.tertiary.as_ref().unwrap().intent,
+            OnboardingIntent::RefreshAccount
+        );
+    }
+
+    #[test]
+    fn onboarding_state_3_warn_for_trial_exhausted_and_setup_required() {
+        let mut model = AppModel::new();
+        let mut exhausted = make_trial_summary();
+        exhausted.trial_remaining_tokens = 0;
+        exhausted.trial_used_tokens = 100_000;
+        exhausted.trial_exhausted = true;
+        model.apply_account_summary(exhausted);
+
+        let view = model.resolve_onboarding();
+        assert_eq!(view.tone, OnboardingTone::Warn);
+        assert_eq!(view.title, "体验额度已用完");
+        assert_eq!(view.sub, "绑定自有模型商 Key 免费续用，或前往控制台升级套餐");
+        assert_eq!(view.primary.as_ref().unwrap().label, "升级 / 绑自有 Key ↗");
+        assert_eq!(
+            view.primary.as_ref().unwrap().intent,
+            OnboardingIntent::OpenExternal(BIND_PROVIDER_URL.into())
+        );
+        assert_eq!(view.secondary.as_ref().unwrap().label, "刷新");
+        assert_eq!(view.tertiary, None);
+
+        let setup_required = AccountSummary {
+            signed_in: true,
+            email: Some("bob@korvexor.cn".into()),
+            workspace_mode: "setup_required".into(),
+            bind_provider_url: String::new(),
+            ..AccountSummary::signed_out()
+        };
+        model.apply_account_summary(setup_required);
+        let setup_view = model.resolve_onboarding();
+        assert_eq!(setup_view.tone, OnboardingTone::Warn);
+        assert_eq!(setup_view.title, "工作区尚未启用模型");
+        assert_eq!(
+            setup_view.primary.as_ref().unwrap().intent,
+            OnboardingIntent::OpenExternal(UPGRADE_URL.into())
+        );
+
+        // BYOK workspace with trial_exhausted=true must NOT show warn state.
+        let byok_after_trial = AccountSummary {
+            signed_in: true,
+            email: Some("byok@korvexor.cn".into()),
+            tenant_name: Some("BYOK Team".into()),
+            tier: Some("byok".into()),
+            workspace_mode: "byok".into(),
+            trial_exhausted: true,
+            ..AccountSummary::signed_out()
+        };
+        model.apply_account_summary(byok_after_trial);
+        let byok_view = model.resolve_onboarding();
+        assert_eq!(byok_view.tone, OnboardingTone::Active);
+        assert_eq!(byok_view.title, "BYOK · BYOK Team");
+    }
+
+    #[test]
+    fn onboarding_state_4_byok_paid_and_degraded_basic_mode() {
+        let mut model = AppModel::new();
+        let mut codex = make_client(Client::Codex);
+        codex.configured = true;
+        codex.key_mask = Some("••••A001".into());
+        let mut claude = make_client(Client::Claude);
+        claude.configured = true;
+        claude.key_mask = Some("••••B002".into());
+        model.apply_status(make_status(false, codex, claude));
+
+        model.apply_account_summary(AccountSummary {
+            signed_in: true,
+            email: Some("pro@korvexor.cn".into()),
+            tenant_name: Some("Acme Studio".into()),
+            tier: Some("pro".into()),
+            workspace_mode: "byok".into(),
+            requests_30d: 42,
+            saved_tokens_30d: 120_000,
+            saved_pct_30d: 35.0,
+            ..AccountSummary::signed_out()
+        });
+        let byok = model.resolve_onboarding();
+        assert_eq!(byok.tone, OnboardingTone::Active);
+        assert_eq!(byok.title, "Pro · Acme Studio");
+        assert_eq!(byok.sub, "近 30 天 42 次调用 · AST 已省 120,000 Token");
+        assert_eq!(byok.primary.as_ref().unwrap().label, "控制台 ↗");
+        assert_eq!(byok.secondary.as_ref().unwrap().label, "刷新");
+        assert_eq!(byok.tertiary, None);
+
+        // Unconfigured installed client + degraded basic mode
+        model.apply_status(make_status(
+            false,
+            make_client(Client::Codex),
+            make_client(Client::Claude),
+        ));
+        model.apply_account_summary(AccountSummary::basic_fallback("legacy@korvexor.cn"));
+        let degraded = model.resolve_onboarding();
+        assert_eq!(degraded.tone, OnboardingTone::Active);
+        assert_eq!(degraded.title, "已登录 · legacy@korvexor.cn");
+        assert_eq!(degraded.sub, "基础模式（支持自动生成 Key 与一键配置）");
+        assert_eq!(degraded.primary.as_ref().unwrap().label, "一键配置");
+        assert_eq!(degraded.secondary.as_ref().unwrap().label, "控制台 ↗");
+        assert_eq!(degraded.tertiary.as_ref().unwrap().label, "刷新");
+    }
+
+    #[test]
+    fn onboarding_state_5_muted_when_signed_out_with_local_key_or_profile() {
+        let mut model = AppModel::new();
+        let mut codex = make_client(Client::Codex);
+        codex.key_mask = Some("••••A001".into());
+        model.apply_status(make_status(false, codex, make_client(Client::Claude)));
+
+        let view = model.resolve_onboarding();
+        assert_eq!(view.tone, OnboardingTone::Muted);
+        assert_eq!(view.title, "已使用本地 API Key 运行");
+        assert_eq!(view.sub, "登录 Korvexor 账号可查看用量与省钱统计");
+        assert_eq!(view.primary.as_ref().unwrap().label, "登录 / 注册");
+        assert_eq!(
+            view.primary.as_ref().unwrap().intent,
+            OnboardingIntent::OpenAccountLogin
+        );
+        assert_eq!(view.secondary, None);
+        assert_eq!(view.tertiary, None);
+
+        // Also triggered by profile_path alone
+        let mut claude = make_client(Client::Claude);
+        claude.profile_path = Some("C:/Users/demo/Korvexor-Claude-3P.json".into());
+        model.apply_status(make_status(false, make_client(Client::Codex), claude));
+        assert_eq!(model.resolve_onboarding().tone, OnboardingTone::Muted);
+    }
+
+    #[test]
+    fn client_card_badge_priority_and_tones() {
+        let mut model = AppModel::new();
+        // Before first status loads
+        let initial = model.client_card_view(Client::Codex);
+        assert_eq!(initial.badge_text, "正在检测");
+        assert_eq!(initial.badge_tone, BadgeTone::Neutral);
+
+        model.status_loaded = true;
+        assert_eq!(model.client_card_view(Client::Codex).badge_text, "未安装");
+
+        let c = model.client_state_mut(Client::Codex);
+        c.installed = true;
+        assert_eq!(model.client_card_view(Client::Codex).badge_text, "未配置");
+
+        model.client_state_mut(Client::Codex).profile_path = Some("/tmp/p.json".into());
+        assert_eq!(model.client_card_view(Client::Codex).badge_text, "等待导入");
+
+        let c = model.client_state_mut(Client::Codex);
+        c.configured = true;
+        c.model = Some("korvexor/auto".into());
+        let configured = model.client_card_view(Client::Codex);
+        assert_eq!(configured.badge_text, "已配置");
+        assert_eq!(configured.badge_tone, BadgeTone::Connected);
+        assert_eq!(configured.model_badge, Some("Auto"));
+
+        model.client_state_mut(Client::Codex).error = Some("config broken".into());
+        let errored = model.client_card_view(Client::Codex);
+        assert_eq!(errored.badge_text, "配置需检查");
+        assert_eq!(errored.badge_tone, BadgeTone::Attention);
+        assert_eq!(
+            errored.note,
+            Some(ClientNote::error("需要检查", "config broken"))
+        );
+
+        model.client_state_mut(Client::Codex).restart_state = "pending";
+        let pending_restart = model.client_card_view(Client::Codex);
+        assert_eq!(pending_restart.badge_text, "待重启");
+        assert_eq!(pending_restart.badge_tone, BadgeTone::Attention);
+
+        for (state, expected) in [
+            ("configuration_pending", "配置待完成"),
+            ("import_pending", "等待导入"),
+            ("restore_confirmation", "等待确认恢复"),
+            ("restore_pending", "恢复待完成"),
+            ("conflict", "配置冲突"),
+        ] {
+            model.client_state_mut(Client::Codex).configuration_state = state;
+            let view = model.client_card_view(Client::Codex);
+            assert_eq!(view.badge_text, expected);
+            assert_eq!(view.badge_tone, BadgeTone::Attention);
+        }
+    }
+
+    #[test]
+    fn client_card_button_enablement_and_labels_matrix() {
+        let mut model = AppModel::new();
+        let mut codex = initial_client_state(Client::Codex);
+        codex.installed = false;
+        let mut claude = make_client(Client::Claude);
+        claude.key_mask = Some("••••C001".into());
+        model.apply_status(make_status(true, codex, claude));
+
+        let codex_view = model.client_card_view(Client::Codex);
+        assert_eq!(codex_view.apply_label, "配置网关");
+        assert_eq!(codex_view.download_label, "下载 Codex");
+        assert!(!codex_view.can_apply);
+        assert!(!codex_view.can_test_inference);
+        assert!(!codex_view.can_restart);
+        assert!(!codex_view.can_restore);
+        assert!(!codex_view.can_prepare_installer); // sandbox = true
+        assert!(codex_view.can_official_download);
+
+        let claude_view = model.client_card_view(Client::Claude);
+        assert_eq!(claude_view.apply_label, "修改配置");
+        assert_eq!(claude_view.download_label, "下载 Claude");
+        assert!(claude_view.can_apply);
+        assert!(claude_view.can_test_inference);
+        assert!(claude_view.can_restart);
+        assert!(claude_view.can_restore); // key_mask present
+        assert!(!claude_view.can_prepare_installer);
+
+        // Disable sandbox -> prepare_installer enabled
+        model.sandbox = false;
+        assert!(model.client_card_view(Client::Claude).can_prepare_installer);
+
+        // Busy locks all buttons except active cancel_installer
+        model.busy = true;
+        model.apply_installer_progress(
+            Client::Claude,
+            Some(InstallProgress {
+                phase: "downloading".into(),
+                message: "正在下载官方安装文件".into(),
+                received: 50,
+                total: Some(100),
+            }),
+        );
+        let busy_view = model.client_card_view(Client::Claude);
+        assert!(!busy_view.can_apply);
+        assert!(!busy_view.can_test_inference);
+        assert!(!busy_view.can_restart);
+        assert!(!busy_view.can_restore);
+        assert!(!busy_view.can_prepare_installer);
+        assert!(!busy_view.can_official_download);
+        assert!(busy_view.show_cancel_installer);
+        assert!(busy_view.can_cancel_installer);
+    }
+
+    #[test]
+    fn installer_progress_note_percentages_cancel_and_open_visibility() {
+        let mut model = AppModel::new();
+        model.notes[client_index(Client::Codex)] = Some(ClientNote::info("配置已保存", ""));
+
+        model.apply_installer_progress(
+            Client::Codex,
+            Some(InstallProgress {
+                phase: "authorizing".into(),
+                message: "正在准备下载".into(),
+                received: 0,
+                total: None,
+            }),
+        );
+        let auth_view = model.client_card_view(Client::Codex);
+        assert_eq!(auth_view.note.as_ref().unwrap().label, "准备下载");
+        assert!(auth_view.show_cancel_installer);
+        assert!(!auth_view.show_open_installer);
+
+        model.apply_installer_progress(
+            Client::Codex,
+            Some(InstallProgress {
+                phase: "downloading".into(),
+                message: "正在下载官方安装文件".into(),
+                received: 750,
+                total: Some(1_000),
+            }),
+        );
+        let dl_view = model.client_card_view(Client::Codex);
+        assert_eq!(dl_view.note.as_ref().unwrap().label, "正在下载 75%");
+        assert!(dl_view.show_cancel_installer);
+
+        // Clamp over-100% and handle total == Some(0) safely
+        let clamped = installer_note(&InstallProgress {
+            phase: "downloading".into(),
+            message: "dl".into(),
+            received: 200,
+            total: Some(100),
+        });
+        assert_eq!(clamped.label, "正在下载 100%");
+        let zero_total = installer_note(&InstallProgress {
+            phase: "downloading".into(),
+            message: "dl".into(),
+            received: 50,
+            total: Some(0),
+        });
+        assert_eq!(zero_total.label, "正在下载");
+
+        model.apply_installer_progress(
+            Client::Codex,
+            Some(InstallProgress {
+                phase: "ready".into(),
+                message: "版本 1.0 已保存".into(),
+                received: 1_000,
+                total: Some(1_000),
+            }),
+        );
+        let ready_view = model.client_card_view(Client::Codex);
+        assert_eq!(ready_view.note.as_ref().unwrap().label, "下载完成");
+        assert!(!ready_view.show_cancel_installer);
+        assert!(ready_view.show_open_installer);
+        assert!(ready_view.can_open_installer);
+
+        model.apply_installer_progress(
+            Client::Codex,
+            Some(InstallProgress {
+                phase: "failed".into(),
+                message: "当前暂无安装包".into(),
+                received: 0,
+                total: None,
+            }),
+        );
+        let failed_view = model.client_card_view(Client::Codex);
+        let failed_note = failed_view.note.unwrap();
+        assert_eq!(failed_note.label, "下载未完成");
+        assert!(failed_note.error);
+        assert!(failed_note.official_download);
+        assert!(!failed_view.show_open_installer);
+    }
+
+    #[test]
+    fn key_editor_dialog_required_optional_modes_and_account_prompt() {
+        let mut model = AppModel::new();
+        model.apply_status(make_status(
+            false,
+            make_client(Client::Codex),
+            make_client(Client::Claude),
+        ));
+
+        // Signed out, no saved key -> required
+        assert!(model.should_prompt_key_for_installer(Client::Codex));
+        let prompt_out = model.editor_account_prompt();
+        assert_eq!(prompt_out.text, "没有 API Key？");
+        assert!(prompt_out.show_quick_register);
+        assert!(!prompt_out.show_auto_apply);
+
+        model.open_key_editor(Client::Codex, KeyEditorMode::Apply);
+        let Some(ActiveDialog::KeyEditor(editor)) = &mut model.active_dialog else {
+            panic!("expected KeyEditor dialog");
+        };
+        assert_eq!(editor.title, "Codex · 配置网关");
+        assert_eq!(editor.submit_label, "保存并重启");
+        assert_eq!(editor.hint, "保存后会重启客户端，请先保存工作。");
+        assert!(editor.required);
+        assert!(!editor.show_official_download);
+        assert!(!editor.can_submit(false));
+        editor.key_input = "   ".into();
+        assert!(!editor.can_submit(false));
+        editor.key_input = "kvx_live_123456".into();
+        assert!(editor.can_submit(false));
+        assert!(!editor.can_submit(true));
+        assert_eq!(editor.submitted_key().as_deref(), Some("kvx_live_123456"));
+
+        // Claude manual mode + saved key -> optional input, "生成配置", no restart hint
+        model.client_state_mut(Client::Claude).key_mask = Some("••••9999".into());
+        model.open_key_editor(Client::Claude, KeyEditorMode::Apply);
+        let Some(ActiveDialog::KeyEditor(claude_editor)) = &model.active_dialog else {
+            panic!("expected KeyEditor dialog");
+        };
+        assert_eq!(claude_editor.title, "Claude · 修改配置");
+        assert_eq!(claude_editor.submit_label, "生成配置");
+        assert_eq!(claude_editor.hint, "");
+        assert_eq!(claude_editor.placeholder, "留空使用已保存的 Key");
+        assert!(!claude_editor.required);
+        assert!(claude_editor.can_submit(false));
+        assert_eq!(claude_editor.submitted_key(), None);
+
+        // PrepareInstaller mode shows official download button
+        model.open_key_editor(Client::Codex, KeyEditorMode::PrepareInstaller);
+        let Some(ActiveDialog::KeyEditor(dl_editor)) = &model.active_dialog else {
+            panic!("expected KeyEditor dialog");
+        };
+        assert_eq!(dl_editor.title, "下载 Codex");
+        assert_eq!(dl_editor.submit_label, "开始下载");
+        assert!(dl_editor.show_official_download);
+        assert_eq!(dl_editor.hint, "");
+
+        // Signed-in prompt switches to auto-apply and skips installer key prompt
+        model.apply_account_summary(make_trial_summary());
+        assert!(!model.should_prompt_key_for_installer(Client::Codex));
+        let prompt_in = model.editor_account_prompt();
+        assert_eq!(prompt_in.text, "当前已登录账号，可直接");
+        assert!(!prompt_in.show_quick_register);
+        assert!(prompt_in.show_auto_apply);
+    }
+
+    #[test]
+    fn account_validators_enforce_email_password_and_code_rules() {
+        assert!(validate_register_inputs("bad-email", "Password123").is_err());
+        assert!(validate_register_inputs("user@example.com", "short").is_err());
+        assert_eq!(
+            validate_register_inputs("  Alice@Example.COM ", "Password123").unwrap(),
+            ("alice@example.com".into(), "Password123".into())
+        );
+
+        assert!(validate_verify_code("12345").is_err());
+        assert!(validate_verify_code("12345a").is_err());
+        assert_eq!(validate_verify_code(" 123456 ").unwrap(), "123456");
+
+        assert!(validate_login_inputs("user@example.com", "").is_err());
+        assert_eq!(
+            validate_login_inputs("user@example.com", "pw").unwrap(),
+            ("user@example.com".into(), "pw".into())
+        );
+    }
+
+    #[test]
+    fn account_register_verify_resend_countdown_and_immediate_signin_flow() {
+        let mut model = AppModel::new();
+        model.open_account_dialog(AccountPanel::Register);
+        if let Some(ActiveDialog::Account(dialog)) = &mut model.active_dialog {
+            dialog.register_email = "new@korvexor.cn".into();
+            dialog.register_password = "SecretPass123".into();
+            assert!(dialog.show_tabs());
+        }
+
+        model.apply_register_response(
+            "new@korvexor.cn".into(),
+            RegisterResponse {
+                status: "verify_required".into(),
+                email: "new@korvexor.cn".into(),
+                retry_after_seconds: 60,
+                message: "验证码已发送至邮箱".into(),
+                summary: None,
+            },
+        );
+        assert_eq!(model.pending_verify_email, "new@korvexor.cn");
+        assert_eq!(model.resend_seconds, 60);
+        assert_eq!(model.resend_button_label(), "60s 后重发");
+        assert!(!model.can_resend_code());
+        let Some(ActiveDialog::Account(dialog)) = &model.active_dialog else {
+            panic!("expected Account dialog");
+        };
+        assert_eq!(dialog.panel, AccountPanel::Verify);
+        assert!(!dialog.show_tabs());
+        assert_eq!(dialog.register_password, "");
+        assert_eq!(dialog.verify_email, "new@korvexor.cn");
+        assert_eq!(dialog.verify_hint, "验证码已发送至邮箱");
+
+        for _ in 0..60 {
+            model.tick_resend_countdown();
+        }
+        assert_eq!(model.resend_seconds, 0);
+        assert_eq!(model.resend_button_label(), "重新发送验证码");
+        assert!(model.can_resend_code());
+
+        model.apply_resend_response(ResendResponse {
+            email: "new@korvexor.cn".into(),
+            retry_after_seconds: 45,
+            message: "验证码已重新发送".into(),
+        });
+        assert_eq!(model.resend_seconds, 45);
+        assert_eq!(model.resend_button_label(), "45s 后重发");
+
+        // Closing account dialog resets resend countdown
+        model.close_dialog();
+        assert_eq!(model.active_dialog, None);
+        assert_eq!(model.resend_seconds, 0);
+
+        // Immediate sign-in path switches open dialog to Profile
+        model.open_account_dialog(AccountPanel::Register);
+        model.apply_register_response(
+            "instant@korvexor.cn".into(),
+            RegisterResponse {
+                status: "verified_immediately".into(),
+                email: "instant@korvexor.cn".into(),
+                retry_after_seconds: 0,
+                message: "注册成功".into(),
+                summary: Some(make_trial_summary()),
+            },
+        );
+        assert!(model.account.signed_in);
+        let Some(ActiveDialog::Account(profile_dialog)) = &model.active_dialog else {
+            panic!("expected Account dialog on Profile");
+        };
+        assert_eq!(profile_dialog.panel, AccountPanel::Profile);
+    }
+
+    #[test]
+    fn account_register_email_exists_and_login_turnstile_and_unverified_flows() {
+        let mut model = AppModel::new();
+        model.open_account_dialog(AccountPanel::Register);
+        if let Some(ActiveDialog::Account(dialog)) = &mut model.active_dialog {
+            dialog.register_email = "existing@korvexor.cn".into();
+            dialog.register_password = "SecretPass123".into();
+        }
+
+        model.apply_register_response(
+            "existing@korvexor.cn".into(),
+            RegisterResponse {
+                status: "email_exists".into(),
+                email: "existing@korvexor.cn".into(),
+                retry_after_seconds: 0,
+                message: "该邮箱已注册，请直接登录".into(),
+                summary: None,
+            },
+        );
+        if let Some(ActiveDialog::Account(dialog)) = &mut model.active_dialog {
+            assert!(dialog.email_exists);
+            assert_eq!(dialog.error, "该邮箱已注册，请直接登录");
+            dialog.switch_register_to_login();
+            assert_eq!(dialog.panel, AccountPanel::Login);
+            assert_eq!(dialog.login_email, "existing@korvexor.cn");
+            assert_eq!(dialog.register_password, "");
+            assert!(!dialog.email_exists);
+            assert_eq!(dialog.error, "");
+            dialog.login_password = "wrong-pass".into();
+        }
+
+        // Turnstile required
+        model.apply_login_response(LoginResponse {
+            status: "turnstile_required".into(),
+            email: "existing@korvexor.cn".into(),
+            retry_after_seconds: None,
+            web_login_url: Some(ACCOUNTS_URL.into()),
+            message: "当前需要完成人机验证，请前往网页登录".into(),
+            summary: None,
+        });
+        assert_eq!(model.pending_web_login_url, ACCOUNTS_URL);
+        if let Some(ActiveDialog::Account(dialog)) = &model.active_dialog {
+            assert_eq!(dialog.login_password, "");
+            assert_eq!(
+                dialog.turnstile_message.as_deref(),
+                Some("当前需要完成人机验证，请前往网页登录")
+            );
+            assert_eq!(dialog.turnstile_url.as_deref(), Some(ACCOUNTS_URL));
+        }
+
+        // Unverified login switches to Verify + starts cooldown
+        model.apply_login_response(LoginResponse {
+            status: "unverified".into(),
+            email: "existing@korvexor.cn".into(),
+            retry_after_seconds: Some(30),
+            web_login_url: None,
+            message: "请先完成邮箱验证".into(),
+            summary: None,
+        });
+        assert_eq!(model.resend_seconds, 30);
+        if let Some(ActiveDialog::Account(dialog)) = &model.active_dialog {
+            assert_eq!(dialog.panel, AccountPanel::Verify);
+            assert_eq!(dialog.verify_email, "existing@korvexor.cn");
+            assert_eq!(dialog.verify_hint, "请先完成邮箱验证");
+        }
+    }
+
+    #[test]
+    fn account_profile_summary_trial_meter_and_logout_sync() {
+        let mut model = AppModel::new();
+        let mut summary = make_trial_summary();
+        summary.trial_remaining_tokens = 75_000;
+        summary.trial_used_tokens = 25_000;
+        summary.requests_30d = 10;
+        summary.saved_tokens_30d = 12_000;
+        model.apply_account_summary(summary);
+
+        let profile = model.account_profile_view();
+        assert_eq!(profile.email, "alice@korvexor.cn");
+        assert_eq!(profile.workspace, "Alice Space");
+        assert_eq!(profile.tier, "Free");
+        assert_eq!(profile.usage_30d, "10 次 · 省 12,000 Token");
+        assert_eq!(
+            profile.trial_meter,
+            Some(TrialMeterView {
+                text: "75,000 / 100,000 Token".into(),
+                percent: 75,
+                warn: false,
+            })
+        );
+
+        // Open account dialog while signed in -> forces Profile
+        model.open_account_dialog(AccountPanel::Register);
+        assert!(matches!(
+            model.active_dialog,
+            Some(ActiveDialog::Account(AccountDialog {
+                panel: AccountPanel::Profile,
+                ..
+            }))
+        ));
+
+        // Logout syncs Profile panel back to Login
+        model.apply_account_summary(AccountSummary::signed_out());
+        assert!(matches!(
+            model.active_dialog,
+            Some(ActiveDialog::Account(AccountDialog {
+                panel: AccountPanel::Login,
+                ..
+            }))
+        ));
+
+        // Degraded mode profile hides trial meter and shows basic fallbacks
+        model.apply_account_summary(AccountSummary::basic_fallback("basic@korvexor.cn"));
+        let basic_profile = model.account_profile_view();
+        assert_eq!(basic_profile.workspace, "基础模式");
+        assert_eq!(basic_profile.tier, "基础模式");
+        assert_eq!(basic_profile.usage_30d, "基础模式暂不展示");
+        assert_eq!(basic_profile.trial_meter, None);
+        assert!(matches!(
+            model.active_dialog,
+            Some(ActiveDialog::Account(AccountDialog {
+                panel: AccountPanel::Profile,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn client_status_dialog_manual_import_restore_and_confirm_flows() {
+        let mut model = AppModel::new();
+        model.apply_status(make_status(
+            false,
+            make_client(Client::Codex),
+            make_client(Client::Claude),
+        ));
+
+        // Manual Claude import opens ClientStatusDialog with profile_path and confirm_import
+        model.apply_client_action(
+            Client::Claude,
+            Action {
+                state: "import",
+                message: "请导入配置文件".into(),
+                profile_path: Some("C:/Users/demo/Korvexor-Claude-3P.json".into()),
+            },
+        );
+        let Some(ActiveDialog::ClientStatus(import_dialog)) = &model.active_dialog else {
+            panic!("expected ClientStatus dialog for import");
+        };
+        assert_eq!(import_dialog.client, Some(Client::Claude));
+        assert_eq!(import_dialog.title, "导入配置");
+        assert_eq!(
+            import_dialog.profile_path.as_deref(),
+            Some("C:/Users/demo/Korvexor-Claude-3P.json")
+        );
+        assert!(import_dialog.show_confirm_import);
+        assert!(!import_dialog.show_confirm_restore);
+        assert_eq!(import_dialog.close_label, "关闭");
+
+        // Manual restore confirmation opens ClientStatusDialog with confirm_restore
+        model.apply_client_action(
+            Client::Claude,
+            Action {
+                state: "restore_confirmation",
+                message: "切回原配置并重启后确认恢复".into(),
+                profile_path: None,
+            },
+        );
+        let Some(ActiveDialog::ClientStatus(restore_dialog)) = &model.active_dialog else {
+            panic!("expected ClientStatus dialog for restore confirmation");
+        };
+        assert!(restore_dialog.show_confirm_restore);
+        assert!(!restore_dialog.show_confirm_import);
+
+        // Restart pending closes key editor and preserves note on status refresh error
+        model.open_key_editor(Client::Codex, KeyEditorMode::Apply);
+        model.apply_client_action(
+            Client::Codex,
+            Action {
+                state: "restart_pending",
+                message: "配置已写入，客户端仍在运行。".into(),
+                profile_path: None,
+            },
+        );
+        assert_eq!(model.active_dialog, None);
+        assert_eq!(model.client_state(Client::Codex).restart_state, "pending");
+        model.apply_status_error("fixture-status-unavailable");
+        assert!(model.global_status_error);
+        assert!(model.global_status.contains("fixture-status-unavailable"));
+        assert_eq!(
+            model.client_card_view(Client::Codex).note.unwrap().label,
+            "待重启"
+        );
+
+        // Confirm dialog sets PendingConfirm and "取消" close label
+        model.open_confirm_dialog(
+            "重启应用",
+            "请先保存 Codex 中的工作。",
+            ConfirmKind::Restart(Client::Codex),
+        );
+        let Some(ActiveDialog::ClientStatus(confirm)) = &model.active_dialog else {
+            panic!("expected confirm dialog");
+        };
+        assert_eq!(confirm.close_label, "取消");
+        assert_eq!(
+            confirm.confirm_action,
+            Some(PendingConfirm {
+                label: "重启应用".into(),
+                kind: ConfirmKind::Restart(Client::Codex),
+            })
+        );
+    }
+
+    #[test]
+    fn updater_header_banner_progress_cancel_and_stale_recheck_flow() {
+        let mut model = AppModel::new();
+        model.app_version = "0.2.0".into();
+
+        // Background check error stays quiet
+        model.begin_update_check(false);
+        assert!(!model.header_view().can_check_update);
+        model.apply_update_check_error("offline fixture", false);
+        assert_eq!(model.update_status, "");
+        assert!(!model.update_status_error);
+
+        // Manual check error shows message
+        model.begin_update_check(true);
+        assert_eq!(model.update_status, "正在检查更新…");
+        model.apply_update_check_error("offline fixture", true);
+        assert_eq!(model.update_status, "offline fixture");
+        assert!(model.update_status_error);
+
+        // Available update shows install button
+        model.apply_update_status(
+            UpdateStatus {
+                state: "available",
+                version: "0.2.1".into(),
+                message: "可更新到 0.2.1".into(),
+            },
+            true,
+        );
+        let header = model.header_view();
+        assert_eq!(header.version_label, "v0.2.0");
+        assert!(header.show_install_update);
+        assert!(header.can_install_update);
+        assert_eq!(header.install_update_tooltip.as_deref(), Some("更新到 v0.2.1"));
+        assert!(!header.show_cancel_update);
+        assert_eq!(model.update_status, "");
+
+        // Downloading progress shows cancel button even while busy
+        model.begin_update_install();
+        assert!(!model.header_view().can_close);
+        assert!(model.header_view().show_cancel_update);
+        assert!(model.header_view().can_cancel_update);
+        assert!(!model.header_view().show_install_update);
+
+        model.apply_update_progress(UpdateProgress {
+            phase: "downloading",
+            downloaded: 40,
+            total: Some(80),
+        });
+        assert_eq!(model.update_status, "正在下载更新… 50%");
+
+        model.apply_update_progress(UpdateProgress {
+            phase: "installing",
+            downloaded: 80,
+            total: Some(80),
+        });
+        assert_eq!(model.update_status, "正在安装更新…");
+        assert!(!model.header_view().show_cancel_update);
+
+        // Cancelled install does not mark error
+        assert!(!model.finish_update_install(Err("下载已取消".into())));
+        assert_eq!(model.update_status, "已取消更新。");
+        assert!(!model.update_status_error);
+        assert!(!model.busy);
+
+        // Stale version triggers recheck and clears update_version
+        model.begin_update_install();
+        assert!(model.finish_update_install(Err("可用版本已变化，请重新检查更新".into())));
+        assert_eq!(model.update_version, None);
+        assert!(model.update_status_error);
+    }
+
+    #[test]
+    fn auto_apply_outcome_updates_account_notes_and_dialogs() {
+        let mut model = AppModel::new();
+        model.apply_status(make_status(
+            false,
+            make_client(Client::Codex),
+            make_client(Client::Claude),
+        ));
+        model.open_key_editor(Client::Codex, KeyEditorMode::Apply);
+
+        model.apply_auto_apply_outcome(AutoApplyOutcome {
+            applied: vec![
+                AutoApplyItem {
+                    client: Client::Codex,
+                    state: "restart_pending".into(),
+                    message: "Codex 正在运行，请重启生效".into(),
+                    profile_path: None,
+                },
+                AutoApplyItem {
+                    client: Client::Claude,
+                    state: "import".into(),
+                    message: "请导入配置文件".into(),
+                    profile_path: Some("C:/Users/demo/claude-profile.json".into()),
+                },
+            ],
+            summary: make_trial_summary(),
+            message: "已完成 2 个客户端的自动配置".into(),
+        });
+
+        assert!(model.account.signed_in);
+        assert_eq!(model.client_state(Client::Codex).restart_state, "pending");
+        assert_eq!(
+            model.client_card_view(Client::Codex).note.unwrap().label,
+            "待重启"
+        );
+        assert_eq!(
+            model.client_card_view(Client::Claude).note.unwrap().label,
+            "导入配置"
+        );
+        let Some(ActiveDialog::ClientStatus(dialog)) = &model.active_dialog else {
+            panic!("expected Claude import status dialog");
+        };
+        assert_eq!(dialog.client, Some(Client::Claude));
+        assert!(dialog.show_confirm_import);
+
+        // Partial error opens error status dialog
+        model.close_dialog();
+        model.apply_auto_apply_outcome(AutoApplyOutcome {
+            applied: vec![AutoApplyItem {
+                client: Client::Codex,
+                state: "error".into(),
+                message: "写入失败".into(),
+                profile_path: None,
+            }],
+            summary: make_trial_summary(),
+            message: "部分客户端自动配置未完成".into(),
+        });
+        let Some(ActiveDialog::ClientStatus(err_dialog)) = &model.active_dialog else {
+            panic!("expected error status dialog");
+        };
+        assert_eq!(err_dialog.title, "部分客户端未完成");
+        assert_eq!(err_dialog.detail, "部分客户端自动配置未完成");
+    }
+}

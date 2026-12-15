@@ -3,6 +3,7 @@ pub mod configuration;
 pub mod desktop;
 pub mod gateway;
 pub mod installers;
+pub mod ui;
 
 #[cfg(all(
     feature = "live",

@@ -27,6 +27,7 @@ mod platform;
 mod platform;
 #[cfg(all(feature = "live", windows, not(debug_assertions)))]
 mod windows_policy;
+pub mod update_policy;
 
 const CLAUDE_PROFILE: &str = "Korvexor-Claude-3P.json";
 const TRANSACTION_LOCK: &str = "desktop-operation.lock";

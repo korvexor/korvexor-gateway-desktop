@@ -12,15 +12,127 @@ const keyDialog = document.querySelector('#key-editor');
 const keyField = document.querySelector('#client-key');
 const keyError = document.querySelector('#key-error');
 const statusDialog = document.querySelector('#client-status');
+const accountTrigger = document.querySelector('#account-trigger');
+const onboardingBar = document.querySelector('#onboarding-bar');
+const onboardingTitle = document.querySelector('#onboarding-title');
+const onboardingSub = document.querySelector('#onboarding-sub');
+const onboardingPrimary = document.querySelector('[data-action="onboarding_primary"]');
+const onboardingSecondary = document.querySelector('[data-action="onboarding_secondary"]');
+const onboardingTertiary = document.querySelector('[data-action="onboarding_tertiary"]');
+const editorAccountText = document.querySelector('#editor-account-text');
+const editorQuickRegister = document.querySelector('[data-action="editor_quick_register"]');
+const editorAutoApply = document.querySelector('[data-action="editor_auto_apply"]');
+const accountDialog = document.querySelector('#account-dialog');
+const accountTabs = document.querySelector('#account-tabs');
+const accountTabRegister = document.querySelector('[data-action="account_tab_register"]');
+const accountTabLogin = document.querySelector('[data-action="account_tab_login"]');
+const accountError = document.querySelector('#account-error');
+const registerForm = document.querySelector('#account-register-form');
+const registerEmail = document.querySelector('#account-register-email');
+const registerPassword = document.querySelector('#account-register-password');
+const emailExistsRow = document.querySelector('#account-email-exists-row');
+const switchLoginBtn = document.querySelector('[data-action="account_switch_login"]');
+const verifyForm = document.querySelector('#account-verify-form');
+const verifyEmail = document.querySelector('#account-verify-email');
+const verifyCode = document.querySelector('#account-verify-code');
+const verifyHint = document.querySelector('#account-verify-hint');
+const resendBtn = document.querySelector('#account-resend');
+const loginForm = document.querySelector('#account-login-form');
+const loginEmail = document.querySelector('#account-login-email');
+const loginPassword = document.querySelector('#account-login-password');
+const turnstileBox = document.querySelector('#account-turnstile');
+const turnstileMessage = document.querySelector('#account-turnstile-message');
+const profilePanel = document.querySelector('#account-profile-panel');
+const profileEmail = document.querySelector('#account-profile-email');
+const profileWorkspace = document.querySelector('#account-profile-workspace');
+const profileTier = document.querySelector('#account-profile-tier');
+const profileUsage = document.querySelector('#account-profile-usage');
+const trialMeter = document.querySelector('#account-trial-meter');
+const trialText = document.querySelector('#account-trial-text');
+const trialFill = document.querySelector('#account-trial-fill');
+
+const CONSOLE_URL = 'https://console.korvexor.cn';
+const UPGRADE_URL = 'https://console.korvexor.cn/billing';
+const BIND_PROVIDER_URL = 'https://console.korvexor.cn/providers';
+const ACCOUNTS_URL = 'https://accounts.korvexor.cn';
+
 const installs = new Map();
 const notes = new Map();
 let busy = false;
+let accountLoading = false;
 let checkingUpdate = false;
 let updating = false;
 let updatePhase = '';
 let clients = [];
 let updateVersion;
 let confirmedAction;
+let accountSummary = defaultAccountSummary();
+let accountPanel = 'register';
+let pendingVerifyEmail = '';
+let pendingWebLoginUrl = ACCOUNTS_URL;
+let resendSeconds = 0;
+let resendTimer;
+let onboardingHandlers = {};
+
+function defaultAccountSummary() {
+  return {
+    signed_in: false,
+    email: null,
+    tenant_id: null,
+    tenant_name: null,
+    tier: null,
+    workspace_mode: 'signed_out',
+    call_ready: false,
+    has_byok_credential: false,
+    has_gateway_api_key: false,
+    trial_enabled: false,
+    trial_provisioned: false,
+    trial_total_tokens: 0,
+    trial_used_tokens: 0,
+    trial_remaining_tokens: 0,
+    trial_expire_at: null,
+    trial_exhausted: false,
+    requests_30d: 0,
+    saved_tokens_30d: 0,
+    saved_pct_30d: 0,
+    console_url: CONSOLE_URL,
+    upgrade_url: UPGRADE_URL,
+    bind_provider_url: BIND_PROVIDER_URL,
+    degraded: false,
+  };
+}
+
+function normalizeAccountSummary(data) {
+  if (!data || typeof data.signed_in !== 'boolean') return defaultAccountSummary();
+  return { ...defaultAccountSummary(), ...data };
+}
+
+function formatNumber(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return '0';
+  return Math.round(num).toLocaleString('en-US');
+}
+
+function formatPercent(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return '0';
+  return Number.isInteger(num) ? String(num) : String(Math.round(num * 10) / 10);
+}
+
+function formatTier(tier) {
+  const raw = String(tier ?? '').trim();
+  if (!raw) return 'Korvexor';
+  const labels = {
+    free: 'Free',
+    trial: 'Free 体验包',
+    starter: 'Starter',
+    pro: 'Pro',
+    team: 'Team',
+    enterprise: 'Enterprise',
+    byok: 'BYOK',
+  };
+  return labels[raw.toLowerCase()] ?? raw.charAt(0).toUpperCase() + raw.slice(1);
+}
 
 function setText(card, selector, text) {
   const element = card.querySelector(selector);
@@ -79,6 +191,221 @@ function setButtonLabel(card, action, text) {
   if (label) label.textContent = text;
 }
 
+function resolveOnboardingState() {
+  const s = accountSummary;
+  const anyConfigured = clients.some(c => c.configured || Boolean(c.key_mask) || Boolean(c.profile_path));
+  const hasUnconfiguredInstalled = clients.some(c => c.installed && !c.configured);
+
+  if (!s.signed_in) {
+    if (!anyConfigured) {
+      return {
+        tone: 'promo',
+        title: '邮箱注册即领 10 万免费体验 Token',
+        sub: '1 分钟接通 Codex / Claude · 零配置即刻体验',
+        primary: { label: '免费邮箱注册', run: () => openAccountDialog('register') },
+        secondary: { label: '登录', run: () => openAccountDialog('login') },
+        tertiary: null,
+      };
+    }
+    return {
+      tone: 'muted',
+      title: '已使用本地 API Key 运行',
+      sub: '登录 Korvexor 账号可查看用量与省钱统计',
+      primary: { label: '登录 / 注册', run: () => openAccountDialog('login') },
+      secondary: null,
+      tertiary: null,
+    };
+  }
+
+  if (!s.degraded && s.workspace_mode === 'trial' && !s.trial_exhausted) {
+    const title = `Free 体验包 · 剩余 ${formatNumber(s.trial_remaining_tokens)} / ${formatNumber(s.trial_total_tokens)} Token`;
+    const sub = s.requests_30d > 0 && s.saved_tokens_30d > 0
+      ? `近 30 天 ${formatNumber(s.requests_30d)} 次调用 · AST 已省 ${formatPercent(s.saved_pct_30d)}%`
+      : '无需绑自有 Key，直接一键配置即可开始使用';
+    if (hasUnconfiguredInstalled) {
+      return {
+        tone: 'active',
+        title,
+        sub,
+        primary: { label: '一键配置', run: () => runAutoApply(null) },
+        secondary: { label: '控制台 ↗', run: () => openAccountExternal(s.console_url || CONSOLE_URL) },
+        tertiary: { label: '升级', run: () => openAccountExternal(s.upgrade_url || UPGRADE_URL) },
+      };
+    }
+    return {
+      tone: 'active',
+      title,
+      sub,
+      primary: { label: '控制台 ↗', run: () => openAccountExternal(s.console_url || CONSOLE_URL) },
+      secondary: { label: '升级', run: () => openAccountExternal(s.upgrade_url || UPGRADE_URL) },
+      tertiary: { label: '刷新', run: () => refreshAllAccountState(false) },
+    };
+  }
+
+  const needsSetup = !s.degraded && (
+    s.workspace_mode === 'setup_required' ||
+    (s.trial_exhausted && s.workspace_mode !== 'byok')
+  );
+  if (needsSetup) {
+    return {
+      tone: 'warn',
+      title: s.trial_exhausted ? '体验额度已用完' : '工作区尚未启用模型',
+      sub: '绑定自有模型商 Key 免费续用，或前往控制台升级套餐',
+      primary: { label: '升级 / 绑自有 Key ↗', run: () => openAccountExternal(s.bind_provider_url || s.upgrade_url || BIND_PROVIDER_URL) },
+      secondary: { label: '刷新', run: () => refreshAllAccountState(false) },
+      tertiary: null,
+    };
+  }
+
+  const title = s.degraded
+    ? `已登录 · ${s.email || s.tenant_name || '基础模式'}`
+    : `${formatTier(s.tier)} · ${s.tenant_name || s.email || '默认工作区'}`;
+  const sub = s.degraded
+    ? '基础模式（支持自动生成 Key 与一键配置）'
+    : (s.requests_30d > 0
+      ? `近 30 天 ${formatNumber(s.requests_30d)} 次调用 · AST 已省 ${formatNumber(s.saved_tokens_30d)} Token`
+      : '工作区已就绪，可随时前往控制台管理模型与用量');
+  if (hasUnconfiguredInstalled) {
+    return {
+      tone: 'active',
+      title,
+      sub,
+      primary: { label: '一键配置', run: () => runAutoApply(null) },
+      secondary: { label: '控制台 ↗', run: () => openAccountExternal(s.console_url || CONSOLE_URL) },
+      tertiary: { label: '刷新', run: () => refreshAllAccountState(false) },
+    };
+  }
+  return {
+    tone: 'active',
+    title,
+    sub,
+    primary: { label: '控制台 ↗', run: () => openAccountExternal(s.console_url || CONSOLE_URL) },
+    secondary: { label: '刷新', run: () => refreshAllAccountState(false) },
+    tertiary: null,
+  };
+}
+
+function renderAccountHeader() {
+  if (!accountTrigger) return;
+  accountTrigger.disabled = busy;
+  const label = accountTrigger.querySelector('span') ?? accountTrigger;
+  if (accountSummary.signed_in) {
+    accountTrigger.dataset.signedIn = 'true';
+    label.textContent = accountSummary.email || accountSummary.tenant_name || '已登录';
+    accountTrigger.title = accountSummary.email ? `${accountSummary.email} · 账号管理` : '账号管理';
+  } else {
+    accountTrigger.dataset.signedIn = 'false';
+    label.textContent = '登录 / 注册';
+    accountTrigger.title = '登录或注册 Korvexor 账号';
+  }
+}
+
+function renderOnboardingBar() {
+  if (!onboardingBar) return;
+  const state = resolveOnboardingState();
+  onboardingBar.dataset.tone = state.tone;
+  if (onboardingTitle) onboardingTitle.textContent = state.title;
+  if (onboardingSub) onboardingSub.textContent = state.sub;
+  onboardingHandlers = {
+    primary: state.primary?.run,
+    secondary: state.secondary?.run,
+    tertiary: state.tertiary?.run,
+  };
+  const applySlot = (button, spec) => {
+    if (!button) return;
+    if (!spec) {
+      button.hidden = true;
+      button.disabled = true;
+      button.textContent = '';
+    } else {
+      button.hidden = false;
+      button.disabled = busy || accountLoading;
+      button.textContent = spec.label;
+    }
+  };
+  applySlot(onboardingPrimary, state.primary);
+  applySlot(onboardingSecondary, state.secondary);
+  applySlot(onboardingTertiary, state.tertiary);
+}
+
+function renderEditorAccountBar() {
+  const signedIn = accountSummary.signed_in;
+  if (editorAccountText) {
+    editorAccountText.textContent = signedIn ? '当前已登录账号，可直接' : '没有 API Key？';
+  }
+  if (editorQuickRegister) {
+    editorQuickRegister.hidden = signedIn;
+    editorQuickRegister.disabled = busy || accountLoading;
+  }
+  if (editorAutoApply) {
+    editorAutoApply.hidden = !signedIn;
+    editorAutoApply.disabled = busy || accountLoading;
+  }
+}
+
+function renderAccountDialog() {
+  if (!accountDialog) return;
+  if (!accountSummary.signed_in && accountPanel === 'profile') accountPanel = 'login';
+  else if (accountSummary.signed_in && accountPanel !== 'profile') accountPanel = 'profile';
+  const isProfile = accountPanel === 'profile';
+  const isVerify = accountPanel === 'verify';
+  const isRegister = accountPanel === 'register';
+  const isLogin = accountPanel === 'login';
+  const locked = accountLoading || busy;
+
+  if (accountTabs) accountTabs.hidden = isProfile || isVerify;
+  accountTabRegister?.setAttribute('aria-selected', isRegister ? 'true' : 'false');
+  accountTabLogin?.setAttribute('aria-selected', isLogin ? 'true' : 'false');
+  if (registerForm) registerForm.hidden = !isRegister;
+  if (verifyForm) verifyForm.hidden = !isVerify;
+  if (loginForm) loginForm.hidden = !isLogin;
+  if (profilePanel) profilePanel.hidden = !isProfile;
+
+  if (verifyEmail) verifyEmail.textContent = pendingVerifyEmail;
+  if (accountDialog.open) {
+    accountDialog.querySelectorAll('button').forEach(button => {
+      button.disabled = locked;
+    });
+  }
+  if (registerEmail) registerEmail.disabled = locked;
+  if (registerPassword) registerPassword.disabled = locked;
+  if (verifyCode) verifyCode.disabled = locked;
+  if (loginEmail) loginEmail.disabled = locked;
+  if (loginPassword) loginPassword.disabled = locked;
+  if (resendBtn) {
+    resendBtn.textContent = resendSeconds > 0 ? `${resendSeconds}s 后重发` : '重新发送验证码';
+    resendBtn.disabled = locked || resendSeconds > 0;
+  }
+
+  const s = accountSummary;
+  if (profileEmail) profileEmail.textContent = s.email || '—';
+  if (profileWorkspace) profileWorkspace.textContent = s.tenant_name || (s.degraded ? '基础模式' : '默认工作区');
+  if (profileTier) profileTier.textContent = s.degraded ? '基础模式' : formatTier(s.tier);
+  if (profileUsage) {
+    if (s.degraded) {
+      profileUsage.textContent = '基础模式暂不展示';
+    } else if (s.requests_30d > 0) {
+      profileUsage.textContent = `${formatNumber(s.requests_30d)} 次 · 省 ${formatNumber(s.saved_tokens_30d)} Token`;
+    } else {
+      profileUsage.textContent = '近 30 天暂无调用';
+    }
+  }
+  if (trialMeter) {
+    const showTrial = !s.degraded && (s.trial_provisioned || s.workspace_mode === 'trial') && s.trial_total_tokens > 0;
+    trialMeter.hidden = !showTrial;
+    if (showTrial) {
+      trialMeter.dataset.tone = s.trial_exhausted ? 'warn' : '';
+      if (trialText) {
+        trialText.textContent = `${formatNumber(s.trial_remaining_tokens)} / ${formatNumber(s.trial_total_tokens)} Token`;
+      }
+      if (trialFill?.style) {
+        const pct = Math.max(0, Math.min(100, Math.round((s.trial_remaining_tokens / s.trial_total_tokens) * 100)));
+        trialFill.style.width = `${pct}%`;
+      }
+    }
+  }
+}
+
 function render() {
   if (closeWindow) closeWindow.disabled = busy;
   version.disabled = busy || checkingUpdate || !version.textContent;
@@ -95,6 +422,10 @@ function render() {
     cancelUpdate.hidden = !canCancel;
     cancelUpdate.disabled = !canCancel;
   }
+  renderAccountHeader();
+  renderOnboardingBar();
+  renderEditorAccountBar();
+  renderAccountDialog();
   if (keyDialog?.open) {
     keyField.disabled = busy;
     document.querySelector('#key-submit').disabled = busy || (keyField.required && !keyField.value.trim());
@@ -232,6 +563,294 @@ async function refresh() {
     globalStatus.textContent = `状态回读失败 · ${error}`;
   }
   render();
+}
+
+function stopResendCooldown() {
+  clearInterval(resendTimer);
+  resendTimer = undefined;
+  resendSeconds = 0;
+}
+
+function startResendCooldown(seconds) {
+  stopResendCooldown();
+  resendSeconds = Math.max(1, Math.floor(Number(seconds) || 60));
+  renderAccountDialog();
+  resendTimer = setInterval(() => {
+    resendSeconds = Math.max(0, resendSeconds - 1);
+    if (resendSeconds <= 0) stopResendCooldown();
+    renderAccountDialog();
+  }, 1000);
+}
+
+function clearAccountSecrets() {
+  if (registerPassword) registerPassword.value = '';
+  if (loginPassword) loginPassword.value = '';
+  if (verifyCode) verifyCode.value = '';
+}
+
+function hideAccountNotices() {
+  if (accountError) accountError.textContent = '';
+  if (emailExistsRow) emailExistsRow.hidden = true;
+  if (switchLoginBtn) switchLoginBtn.hidden = true;
+  if (turnstileBox) turnstileBox.hidden = true;
+}
+
+function openAccountDialog(preferredPanel = 'register') {
+  if (!accountDialog) return;
+  hideAccountNotices();
+  accountPanel = accountSummary.signed_in ? 'profile' : preferredPanel;
+  if (!accountDialog.open) accountDialog.showModal();
+  render();
+  if (accountPanel === 'register') registerEmail?.focus();
+  else if (accountPanel === 'login') loginEmail?.focus();
+  else if (accountPanel === 'verify') verifyCode?.focus();
+}
+
+function switchAccountPanel(panel) {
+  if (accountLoading || busy) return;
+  hideAccountNotices();
+  accountPanel = panel;
+  render();
+  if (panel === 'register') registerEmail?.focus();
+  else if (panel === 'login') loginEmail?.focus();
+}
+
+function switchRegisterToLogin() {
+  if (accountLoading || busy) return;
+  const typedEmail = registerEmail?.value.trim() ?? '';
+  if (loginEmail && typedEmail) loginEmail.value = typedEmail;
+  clearAccountSecrets();
+  hideAccountNotices();
+  accountPanel = 'login';
+  render();
+  (typedEmail ? loginPassword : loginEmail)?.focus();
+}
+
+function backToRegister() {
+  if (accountLoading || busy) return;
+  stopResendCooldown();
+  if (verifyCode) verifyCode.value = '';
+  if (registerEmail && !registerEmail.value.trim() && pendingVerifyEmail) {
+    registerEmail.value = pendingVerifyEmail;
+  }
+  hideAccountNotices();
+  accountPanel = 'register';
+  render();
+  registerEmail?.focus();
+}
+
+async function openAccountExternal(url) {
+  try {
+    await invoke('open_account_link', { url });
+  } catch (error) {
+    if (accountDialog?.open && accountError) accountError.textContent = String(error);
+    else globalStatus.textContent = String(error);
+  }
+}
+
+async function loadAccountSummary(reportErrors = false) {
+  try {
+    const result = await invoke('account_summary');
+    if (result && typeof result.signed_in === 'boolean') {
+      accountSummary = normalizeAccountSummary(result);
+    }
+  } catch (error) {
+    if (reportErrors) {
+      if (accountDialog?.open && accountError) accountError.textContent = String(error);
+      else globalStatus.textContent = String(error);
+    }
+  }
+  render();
+}
+
+async function refreshAllAccountState(reportErrors = true) {
+  if (accountLoading || busy) return;
+  accountLoading = true;
+  if (accountError) accountError.textContent = '';
+  render();
+  try {
+    await loadAccountSummary(reportErrors);
+    await refresh();
+  } finally {
+    accountLoading = false;
+    render();
+  }
+}
+
+async function handleResendCode() {
+  if (accountLoading || busy || resendSeconds > 0 || !pendingVerifyEmail) return;
+  accountLoading = true;
+  if (accountError) accountError.textContent = '';
+  render();
+  try {
+    const res = await invoke('account_resend_code', { email: pendingVerifyEmail });
+    if (verifyHint && res?.message) verifyHint.textContent = res.message;
+    startResendCooldown(res?.retry_after_seconds || 60);
+  } catch (error) {
+    if (accountError) accountError.textContent = String(error);
+  } finally {
+    accountLoading = false;
+    render();
+  }
+}
+
+async function handleLogout() {
+  if (accountLoading || busy) return;
+  accountLoading = true;
+  if (accountError) accountError.textContent = '';
+  render();
+  try {
+    const summary = await invoke('account_logout');
+    accountSummary = normalizeAccountSummary(summary);
+    accountDialog?.close();
+  } catch (error) {
+    if (accountError) accountError.textContent = String(error);
+  } finally {
+    accountLoading = false;
+    render();
+  }
+}
+
+async function runAutoApply(client = null, fromEditor = false) {
+  if (busy || accountLoading) return;
+  busy = true;
+  if (fromEditor && keyError) keyError.textContent = '';
+  const pendingClients = client
+    ? [client]
+    : clients.filter(entry => entry.installed && !entry.configured).map(entry => entry.client);
+  for (const target of pendingClients) {
+    notes.set(target, { label: '正在处理' });
+  }
+  render();
+  try {
+    const result = await invoke('account_auto_apply', { client });
+    if (result?.summary) {
+      accountSummary = normalizeAccountSummary(result.summary);
+    }
+    let importClient = null;
+    let errorItem = null;
+    for (const item of result?.applied ?? []) {
+      const info = clients.find(entry => entry.client === item.client);
+      if (item.state === 'error') {
+        notes.set(item.client, { label: '操作未完成', detail: item.message || '自动配置失败', error: true });
+        if (!errorItem) errorItem = item;
+      } else if (item.state === 'restart_pending') {
+        notes.set(item.client, { label: '待重启', detail: item.message || '' });
+        if (info) info.restart_state = 'pending';
+      } else if (item.state === 'import') {
+        notes.set(item.client, { label: '导入配置', detail: item.message || '' });
+        if (!importClient) importClient = item.client;
+      } else {
+        notes.set(item.client, { label: '配置已保存', detail: '' });
+        if (info && item.state === 'restarted') info.restart_state = 'completed';
+      }
+    }
+    if (fromEditor && keyDialog?.open) keyDialog.close();
+    render();
+    await refresh();
+    if (importClient) {
+      const current = clients.find(entry => entry.client === importClient);
+      if (current?.configuration_state === 'import_pending') showStatus(current);
+      else if (current) showStatus(current, notes.get(importClient));
+    } else if (errorItem) {
+      const current = clients.find(entry => entry.client === errorItem.client);
+      showStatus(current ?? null, {
+        label: '部分客户端未完成',
+        detail: result?.message || errorItem.message || '部分客户端自动配置未完成',
+        error: true,
+      });
+    }
+  } catch (error) {
+    for (const target of pendingClients) {
+      if (notes.get(target)?.label === '正在处理') notes.delete(target);
+    }
+    if (fromEditor && keyError) {
+      keyError.textContent = String(error);
+    } else if (client) {
+      notes.set(client, { label: '操作未完成', detail: String(error), error: true });
+    } else if (statusDialog) {
+      showStatus(null, { label: '自动配置未完成', detail: String(error), error: true });
+    } else {
+      globalStatus.textContent = String(error);
+    }
+  } finally {
+    busy = false;
+    render();
+  }
+}
+
+async function submitAccountForm(event) {
+  const form = event.target.closest('[data-account-form]');
+  if (!form) return;
+  event.preventDefault();
+  if (accountLoading || busy || !accountDialog?.open) return;
+  const kind = form.dataset.accountForm;
+  hideAccountNotices();
+  accountLoading = true;
+  render();
+  try {
+    if (kind === 'register') {
+      const email = registerEmail?.value.trim() ?? '';
+      const password = registerPassword?.value ?? '';
+      const res = await invoke('account_register', { email, password });
+      if (res?.status === 'verify_required') {
+        clearAccountSecrets();
+        pendingVerifyEmail = res.email || email;
+        if (verifyHint) verifyHint.textContent = res.message || '未收到验证码？';
+        accountPanel = 'verify';
+        startResendCooldown(res.retry_after_seconds || 60);
+        render();
+        verifyCode?.focus();
+      } else if (res?.status === 'email_exists') {
+        if (accountError) accountError.textContent = res.message || '该邮箱已注册，请直接登录';
+        if (emailExistsRow) emailExistsRow.hidden = false;
+        if (switchLoginBtn) switchLoginBtn.hidden = false;
+      } else if (res?.status === 'signed_in') {
+        clearAccountSecrets();
+        accountSummary = normalizeAccountSummary(res.summary);
+        accountDialog.close();
+        await refresh();
+      }
+    } else if (kind === 'verify') {
+      const code = verifyCode?.value.trim() ?? '';
+      const summary = await invoke('account_verify_email', { email: pendingVerifyEmail, code });
+      accountSummary = normalizeAccountSummary(summary);
+      stopResendCooldown();
+      clearAccountSecrets();
+      accountDialog.close();
+      await refresh();
+    } else if (kind === 'login') {
+      const email = loginEmail?.value.trim() ?? '';
+      const password = loginPassword?.value ?? '';
+      const res = await invoke('account_login', { email, password });
+      if (res?.status === 'signed_in') {
+        clearAccountSecrets();
+        accountSummary = normalizeAccountSummary(res.summary);
+        accountDialog.close();
+        await refresh();
+      } else if (res?.status === 'verify_required') {
+        clearAccountSecrets();
+        pendingVerifyEmail = res.email || email;
+        if (verifyHint) verifyHint.textContent = res.message || '请先完成邮箱验证';
+        accountPanel = 'verify';
+        startResendCooldown(res.retry_after_seconds || 60);
+        render();
+        verifyCode?.focus();
+      } else if (res?.status === 'turnstile_required') {
+        clearAccountSecrets();
+        pendingWebLoginUrl = res.web_login_url || ACCOUNTS_URL;
+        if (turnstileMessage) {
+          turnstileMessage.textContent = res.message || '当前需要安全人机验证，请在浏览器完成登录。';
+        }
+        if (turnstileBox) turnstileBox.hidden = false;
+      }
+    }
+  } catch (error) {
+    if (accountError) accountError.textContent = String(error);
+  } finally {
+    accountLoading = false;
+    render();
+  }
 }
 
 async function installerAction(client, action, key) {
@@ -416,6 +1035,18 @@ async function handle(event) {
     }
     return;
   }
+  if (action === 'open_console') return openAccountExternal(accountSummary.console_url || CONSOLE_URL);
+  if (action === 'open_upgrade') {
+    const url = accountSummary.trial_exhausted || accountSummary.workspace_mode === 'setup_required'
+      ? (accountSummary.bind_provider_url || accountSummary.upgrade_url || BIND_PROVIDER_URL)
+      : (accountSummary.upgrade_url || accountSummary.bind_provider_url || UPGRADE_URL);
+    return openAccountExternal(url);
+  }
+  if (action === 'open_web_login') return openAccountExternal(pendingWebLoginUrl || ACCOUNTS_URL);
+  if (action === 'close_account') {
+    if (!accountLoading && !busy) accountDialog?.close();
+    return;
+  }
   if (action === 'cancel_update') {
     if (!updating || updatePhase !== 'downloading') return;
     updateStatus.textContent = '正在取消更新…';
@@ -447,6 +1078,24 @@ async function handle(event) {
   }
   if (action === 'cancel_key_edit') return keyDialog.close();
   if (action === 'close_status') return statusDialog.close();
+  if (action === 'open_account') return openAccountDialog(accountSummary.signed_in ? 'profile' : 'register');
+  if (action === 'account_tab_register') return switchAccountPanel('register');
+  if (action === 'account_tab_login') return switchAccountPanel('login');
+  if (action === 'account_switch_login') return switchRegisterToLogin();
+  if (action === 'account_back_register') return backToRegister();
+  if (action === 'account_resend') return handleResendCode();
+  if (action === 'account_refresh') return refreshAllAccountState(true);
+  if (action === 'account_logout') return handleLogout();
+  if (action === 'onboarding_primary') return onboardingHandlers.primary?.();
+  if (action === 'onboarding_secondary') return onboardingHandlers.secondary?.();
+  if (action === 'onboarding_tertiary') return onboardingHandlers.tertiary?.();
+  if (action === 'editor_quick_register') {
+    keyDialog?.close();
+    return openAccountDialog('register');
+  }
+  if (action === 'editor_auto_apply') {
+    return runAutoApply(keyDialog?.dataset?.client || null, true);
+  }
   if (action === 'confirm_action') {
     const run = confirmedAction;
     confirmedAction = undefined;
@@ -486,7 +1135,7 @@ async function handle(event) {
       `请先保存 ${card.dataset.name} 中的工作。`, () => performClientAction(card, action));
   }
   if (action === 'prepare_installer') {
-    if (!info.key_mask) return editKey(card, info, action);
+    if (!info.key_mask && !accountSummary.signed_in) return editKey(card, info, action);
   }
   await performClientAction(card, action);
   if (dialogClient && !notes.get(dialogClient)?.error) statusDialog.close();
@@ -504,6 +1153,11 @@ function submitKey(event) {
   return performClientAction(card, action, key, true);
 }
 
+function handleSubmit(event) {
+  if (event.target.closest('[data-key-editor]')) return submitKey(event);
+  if (event.target.closest('[data-account-form]')) return submitAccountForm(event);
+}
+
 windowBar?.addEventListener('mousedown', event => {
   if (event.button === 0 && event.detail === 1 && !event.target.closest('button')) {
     event.preventDefault();
@@ -516,12 +1170,21 @@ keyDialog.addEventListener('close', () => {
   keyError.textContent = '';
 });
 keyDialog.addEventListener('cancel', event => { if (busy) event.preventDefault(); });
+accountDialog?.addEventListener('close', () => {
+  clearAccountSecrets();
+  hideAccountNotices();
+  stopResendCooldown();
+});
+accountDialog?.addEventListener('cancel', event => {
+  if (accountLoading || busy) event.preventDefault();
+});
 statusDialog?.addEventListener('close', () => { confirmedAction = undefined; });
 document.addEventListener('click', handle);
-document.addEventListener('submit', submitKey);
+document.addEventListener('submit', handleSubmit);
 if (invoke) {
   void refresh();
   void checkForUpdates();
+  void loadAccountSummary(false);
   invoke('app_version').then(value => {
     version.textContent = `v${value}`;
     version.setAttribute('aria-label', `当前版本 v${value}，检查更新`);

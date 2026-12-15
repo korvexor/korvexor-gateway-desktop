@@ -165,29 +165,32 @@ pub(super) async fn prepare_installer(
     }
     let jobs_progress = Arc::clone(&jobs);
     let cancel_progress = Arc::clone(&cancel);
-    let result = download_installer(
-        client,
-        &key,
-        &downloads,
-        Arc::clone(&cancel),
-        move |phase, received, total| {
-            if let Ok(mut pending) = jobs_progress.lock()
-                && let Some(job) = pending.get_mut(client.id())
-            {
-                let message = if cancel_progress.load(Ordering::Acquire) {
-                    "正在取消下载"
-                } else {
-                    match phase {
-                        "downloading" => "正在下载官方安装文件",
-                        "verifying" => "正在校验并保存文件",
-                        _ => "正在准备下载",
-                    }
-                };
-                job.progress = InstallProgress::new(phase, message, received, total);
-            }
-        },
-    )
-    .await;
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        download_installer(
+            client,
+            &key,
+            &downloads,
+            cancel,
+            move |phase, received, total| {
+                if let Ok(mut pending) = jobs_progress.lock()
+                    && let Some(job) = pending.get_mut(client.id())
+                {
+                    let message = if cancel_progress.load(Ordering::Acquire) {
+                        "正在取消下载"
+                    } else {
+                        match phase {
+                            "downloading" => "正在下载官方安装文件",
+                            "verifying" => "正在校验并保存文件",
+                            _ => "正在准备下载",
+                        }
+                    };
+                    job.progress = InstallProgress::new(phase, message, received, total);
+                }
+            },
+        )
+    })
+    .await
+    .unwrap_or_else(|_| Err("下载任务异常结束".into()));
     let mut pending = jobs.lock().map_err(|_| "无法记录下载进度")?;
     let job = pending.get_mut(client.id()).ok_or("下载任务已丢失")?;
     job.cancel = None;

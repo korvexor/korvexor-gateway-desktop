@@ -1179,6 +1179,120 @@ pub fn emit_credential(client: Client) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(any(
+    test,
+    all(
+        feature = "live",
+        any(windows, target_os = "macos"),
+        not(debug_assertions)
+    )
+))]
+fn assemble_account_session(
+    access: Option<String>,
+    refresh: Option<String>,
+    email: Option<String>,
+) -> Option<crate::account::AccountSession> {
+    let access_token = access
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let refresh_token = refresh
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if access_token.is_none() && refresh_token.is_none() {
+        return None;
+    }
+    let email = email
+        .map(|value| value.trim().to_owned())
+        .unwrap_or_default();
+    Some(crate::account::AccountSession {
+        access_token: access_token.unwrap_or_default(),
+        refresh_token: refresh_token.unwrap_or_default(),
+        email,
+    })
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "live",
+        any(windows, target_os = "macos"),
+        not(debug_assertions)
+    )
+))]
+fn clear_all_slots<T, F>(slots: [T; 3], mut clear: F) -> Result<(), String>
+where
+    F: FnMut(T) -> Result<(), String>,
+{
+    let mut first_error = None;
+    for slot in slots {
+        if let Err(error) = clear(slot)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+#[cfg(all(
+    feature = "live",
+    any(windows, target_os = "macos"),
+    not(debug_assertions)
+))]
+pub fn read_account_session() -> Result<Option<crate::account::AccountSession>, String> {
+    let access = credentials::read_account_slot(credentials::AccountSlot::Access)?;
+    let refresh = credentials::read_account_slot(credentials::AccountSlot::Refresh)?;
+    if access.as_deref().is_none_or(|value| value.trim().is_empty())
+        && refresh
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty())
+    {
+        return Ok(None);
+    }
+    let email = credentials::read_account_slot(credentials::AccountSlot::Email)?;
+    Ok(assemble_account_session(access, refresh, email))
+}
+
+#[cfg(all(
+    feature = "live",
+    any(windows, target_os = "macos"),
+    not(debug_assertions)
+))]
+pub fn save_account_session(session: &crate::account::AccountSession) -> Result<(), String> {
+    let access = session.access_token.trim();
+    let refresh = session.refresh_token.trim();
+    if access.is_empty() || refresh.is_empty() {
+        return Err("无法保存不完整的账号凭据".into());
+    }
+    let email = session.email.trim();
+    credentials::set_account_slot(credentials::AccountSlot::Access, Some(access))?;
+    credentials::set_account_slot(credentials::AccountSlot::Refresh, Some(refresh))?;
+    credentials::set_account_slot(
+        credentials::AccountSlot::Email,
+        (!email.is_empty()).then_some(email),
+    )?;
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "live",
+    any(windows, target_os = "macos"),
+    not(debug_assertions)
+))]
+pub fn clear_account_session() -> Result<(), String> {
+    clear_all_slots(
+        [
+            credentials::AccountSlot::Access,
+            credentials::AccountSlot::Refresh,
+            credentials::AccountSlot::Email,
+        ],
+        |slot| credentials::set_account_slot(slot, None),
+    )
+}
+
 #[cfg(test)]
 #[derive(Default)]
 struct TestFaults {
@@ -1475,5 +1589,70 @@ mod tests {
         desktop.faults.borrow_mut().quit_timeout = false;
         assert_eq!(desktop.restart(Client::Codex).state, "restored");
         assert!(desktop.ensure_update_safe().is_ok());
+    }
+
+    #[test]
+    fn account_session_assembly_handles_absent_partial_and_complete_slots() {
+        assert_eq!(assemble_account_session(None, None, None), None);
+        assert_eq!(
+            assemble_account_session(
+                Some("   ".into()),
+                Some("".into()),
+                Some("alice@example.com".into()),
+            ),
+            None
+        );
+
+        let refresh_only = assemble_account_session(
+            None,
+            Some(" ref_tok ".into()),
+            Some(" alice@example.com ".into()),
+        )
+        .unwrap();
+        assert_eq!(refresh_only.access_token, "");
+        assert_eq!(refresh_only.refresh_token, "ref_tok");
+        assert_eq!(refresh_only.email, "alice@example.com");
+
+        let access_only = assemble_account_session(Some("acc_tok".into()), None, None).unwrap();
+        assert_eq!(access_only.access_token, "acc_tok");
+        assert_eq!(access_only.refresh_token, "");
+        assert_eq!(access_only.email, "");
+
+        let complete = assemble_account_session(
+            Some("acc_1".into()),
+            Some("ref_1".into()),
+            Some("bob@example.com".into()),
+        )
+        .unwrap();
+        assert_eq!(complete.access_token, "acc_1");
+        assert_eq!(complete.refresh_token, "ref_1");
+        assert_eq!(complete.email, "bob@example.com");
+    }
+
+    #[test]
+    fn clear_all_slots_attempts_all_three_deletions_despite_partial_errors() {
+        let mut attempted = Vec::new();
+        let result = clear_all_slots(["access", "refresh", "email"], |slot| {
+            attempted.push(slot);
+            if slot == "access" {
+                Err("first failure".into())
+            } else if slot == "refresh" {
+                Err("second failure".into())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(attempted, vec!["access", "refresh", "email"]);
+        assert_eq!(result.unwrap_err(), "first failure");
+
+        let mut ok_attempted = Vec::new();
+        assert!(
+            clear_all_slots(["access", "refresh", "email"], |slot| {
+                ok_attempted.push(slot);
+                Ok(())
+            })
+            .is_ok()
+        );
+        assert_eq!(ok_attempted, vec!["access", "refresh", "email"]);
     }
 }

@@ -48,6 +48,62 @@ test('Windows MSI only commits cleanup after an interactive removal with explici
   assert.match(action, /client \+ "-transaction-backup"/);
 });
 
+test('Windows MSI uninstall cleanup removes both client keys and account keyring slots', async () => {
+  const action = await readFile(new URL('../packaging/windows/gateway-data-actions.cs', import.meta.url), 'utf8');
+  const appIdMatch = action.match(/private const string AppId = "([^"]+)";/);
+  assert.ok(appIdMatch, 'AppId constant should be defined');
+  const appId = appIdMatch[1];
+  assert.equal(appId, 'com.korvexor.gateway-desktop');
+
+  const bodyMatch = action.match(/internal static void RemoveGatewayCredentials\(Action<string> delete\)\s*\{([\s\S]*?)\r?\n    \}/);
+  assert.ok(bodyMatch, 'RemoveGatewayCredentials method should be defined');
+  const body = bodyMatch[1];
+
+  const arrays = new Map();
+  for (const match of action.matchAll(/private static readonly string\[\] (\w+)\s*=\s*\{([^}]*)\};/g)) {
+    const values = [...match[2].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    arrays.set(match[1], values);
+  }
+
+  const deletedTargets = new Set();
+  for (const match of body.matchAll(/foreach\s*\(string\s+(\w+)\s+in\s+(\w+)\)\s*\{([\s\S]*?)\}/g)) {
+    const [, itemVar, arrName, loopBody] = match;
+    const values = arrays.get(arrName) ?? [];
+    for (const delMatch of loopBody.matchAll(/delete\(([^)]+)\);/g)) {
+      const expr = delMatch[1].trim();
+      for (const value of values) {
+        if (expr === `${itemVar} + "." + AppId`) {
+          deletedTargets.add(`${value}.${appId}`);
+        } else {
+          const suffixMatch = expr.match(new RegExp(`^${itemVar}\\s*\\+\\s*"([^"]+)"\\s*\\+\\s*"\\."\\s*\\+\\s*AppId$`));
+          if (suffixMatch) {
+            deletedTargets.add(`${value}${suffixMatch[1]}.${appId}`);
+          }
+        }
+      }
+    }
+  }
+  for (const delMatch of body.matchAll(/delete\("([^"]+)"\s*\+\s*(?:"\."\s*\+\s*)?AppId\);/g)) {
+    const prefix = delMatch[1].endsWith('.') ? delMatch[1] : `${delMatch[1]}.`;
+    deletedTargets.add(`${prefix}${appId}`);
+  }
+
+  for (const expected of [
+    'codex.com.korvexor.gateway-desktop',
+    'codex-transaction-backup.com.korvexor.gateway-desktop',
+    'claude.com.korvexor.gateway-desktop',
+    'claude-transaction-backup.com.korvexor.gateway-desktop',
+    'account-access.com.korvexor.gateway-desktop',
+    'account-refresh.com.korvexor.gateway-desktop',
+    'account-email.com.korvexor.gateway-desktop',
+  ]) {
+    assert.ok(
+      deletedTargets.has(expected),
+      `RemoveGatewayCredentials must delete ${expected}, got: ${[...deletedTargets].join(', ')}`,
+    );
+  }
+});
+
 test('Windows MSI directs legacy per-user installs through explicit scope migration', async () => {
   const project = await readFile(new URL('../packaging/windows/gateway-desktop.wxs', import.meta.url), 'utf8');
   assert.match(project, /Id="LegacyInstallPath" Root="HKCU"/);

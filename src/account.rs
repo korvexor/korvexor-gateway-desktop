@@ -11,6 +11,20 @@ use url::Url;
 ))]
 pub mod live;
 
+pub mod service;
+
+pub use service::{
+    AccountBackend, AccountService, AutoApplyItem, AutoApplyOutcome, MemorySessionStore,
+    SandboxAccountBackend, SandboxAccountService, SessionStore, client_key_label,
+};
+
+#[cfg(all(
+    feature = "live",
+    any(windows, target_os = "macos"),
+    not(debug_assertions)
+))]
+pub use service::{KeyringSessionStore, LiveAccountBackend, LiveAccountService};
+
 pub const ACCOUNTS_ROOT: &str = "https://accounts.korvexor.cn";
 pub const CONSOLE_ROOT: &str = "https://console.korvexor.cn";
 pub const WEBSITE_ROOT: &str = "https://www.korvexor.com";

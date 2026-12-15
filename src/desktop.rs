@@ -33,7 +33,7 @@ const TRANSACTION_LOCK: &str = "desktop-operation.lock";
 const SANDBOX_CATALOG: &[u8] =
     br#"{"data":[{"id":"korvexor/auto"},{"id":"gpt-5.4"},{"id":"claude-sonnet-4-6"}]}"#;
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Client {
     Codex,
@@ -479,18 +479,38 @@ impl Desktop {
         ))
     }
 
-    pub fn download_key(&self, client: Client, supplied: Option<&str>) -> Result<String, String> {
+    pub fn saved_download_key(
+        &self,
+        client: Client,
+        supplied: Option<&str>,
+    ) -> Result<Option<String>, String> {
         if let Some(key) = supplied.map(str::trim).filter(|key| !key.is_empty()) {
             validate_key(key)?;
-            return Ok(key.to_owned());
+            return Ok(Some(key.to_owned()));
         }
         let _lock = operation_lock(self.data(), TRANSACTION_LOCK)?;
         self.recover(client)?;
-        let key = self
-            .read_key(client, KeySlot::Active)?
-            .ok_or("请输入 Gateway API Key")?;
+        let Some(key) = self.read_key(client, KeySlot::Active)? else {
+            return Ok(None);
+        };
         validate_key(&key)?;
-        Ok(key)
+        Ok(Some(key))
+    }
+
+    pub fn download_key(&self, client: Client, supplied: Option<&str>) -> Result<String, String> {
+        self.saved_download_key(client, supplied)?
+            .ok_or_else(|| "请输入 Gateway API Key".into())
+    }
+
+    pub fn cache_key_if_absent(&self, client: Client, key: &str) -> Result<(), String> {
+        let key = key.trim();
+        validate_key(key)?;
+        let _lock = operation_lock(self.data(), TRANSACTION_LOCK)?;
+        let _record = self.idle_record(client)?;
+        if self.read_key(client, KeySlot::Active)?.is_none() {
+            self.write_key(client, KeySlot::Active, Some(key))?;
+        }
+        Ok(())
     }
 
     pub fn restart(&mut self, client: Client) -> Action {

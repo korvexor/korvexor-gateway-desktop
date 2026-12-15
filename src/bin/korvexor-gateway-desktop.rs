@@ -39,6 +39,9 @@ impl Drop for ActivityGuard {
 #[path = "../desktop/install_commands.rs"]
 mod install_commands;
 
+#[path = "../desktop/account_commands.rs"]
+mod account_commands;
+
 #[path = "../desktop/update_commands.rs"]
 mod update_commands;
 
@@ -123,6 +126,7 @@ fn main() {
 
     let builder = builder
         .manage(AppActivity::default())
+        .manage(account_commands::AccountState::default())
         .manage(update_commands::UpdateCancel::default())
         .setup(|app| {
             app.manage(Arc::new(Mutex::new(create_desktop(app)?)));
@@ -142,6 +146,14 @@ fn main() {
             open_download,
             open_website,
             app_version,
+            account_commands::account_summary,
+            account_commands::account_register,
+            account_commands::account_verify_email,
+            account_commands::account_resend_code,
+            account_commands::account_login,
+            account_commands::account_logout,
+            account_commands::account_auto_apply,
+            account_commands::open_account_link,
             update_commands::check_update,
             update_commands::install_update,
             update_commands::cancel_update,
@@ -161,6 +173,14 @@ fn main() {
         open_download,
         open_website,
         app_version,
+        account_commands::account_summary,
+        account_commands::account_register,
+        account_commands::account_verify_email,
+        account_commands::account_resend_code,
+        account_commands::account_login,
+        account_commands::account_logout,
+        account_commands::account_auto_apply,
+        account_commands::open_account_link,
         update_commands::check_update,
         update_commands::install_update,
         update_commands::cancel_update

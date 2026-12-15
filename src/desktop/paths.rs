@@ -1,8 +1,13 @@
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 pub const APP_IDENTIFIER: &str = "com.korvexor.gateway-desktop";
 
-pub fn resolve_windows_app_data_dir(local_app_data: &Path) -> PathBuf {
+pub fn resolve_windows_app_data_dir(roaming_app_data: &Path) -> PathBuf {
+    roaming_app_data.join(APP_IDENTIFIER)
+}
+
+pub fn resolve_windows_local_app_data_dir(local_app_data: &Path) -> PathBuf {
     local_app_data.join(APP_IDENTIFIER)
 }
 
@@ -12,39 +17,62 @@ pub fn resolve_macos_app_data_dir(home: &Path) -> PathBuf {
         .join(APP_IDENTIFIER)
 }
 
+fn parse_absolute_path(value: &OsStr) -> Option<PathBuf> {
+    if value.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(value);
+    path.is_absolute().then_some(path)
+}
+
 fn env_path(key: &str) -> Option<PathBuf> {
-    std::env::var_os(key)
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
+    std::env::var_os(key).and_then(|value| parse_absolute_path(&value))
 }
 
 pub fn home_dir() -> Result<PathBuf, String> {
     #[cfg(windows)]
-    let env_home = env_path("USERPROFILE");
+    {
+        #[cfg(feature = "desktop")]
+        if let Some(dir) = directories::UserDirs::new()
+            .map(|dirs| dirs.home_dir().to_path_buf())
+            .filter(|dir| dir.is_absolute())
+        {
+            return Ok(dir);
+        }
+        if let Some(dir) = env_path("USERPROFILE") {
+            return Ok(dir);
+        }
+        Err("无法定位用户主目录".into())
+    }
+
     #[cfg(not(windows))]
-    let env_home = env_path("HOME");
-
-    if let Some(dir) = env_home {
-        return Ok(dir);
+    {
+        if let Some(dir) = env_path("HOME") {
+            return Ok(dir);
+        }
+        #[cfg(feature = "desktop")]
+        if let Some(dir) = directories::UserDirs::new()
+            .map(|dirs| dirs.home_dir().to_path_buf())
+            .filter(|dir| dir.is_absolute())
+        {
+            return Ok(dir);
+        }
+        Err("无法定位用户主目录".into())
     }
-
-    #[cfg(feature = "desktop")]
-    if let Some(dirs) = directories::UserDirs::new() {
-        return Ok(dirs.home_dir().to_path_buf());
-    }
-
-    Err("无法定位用户主目录".into())
 }
 
 pub fn app_data_dir() -> Result<PathBuf, String> {
     #[cfg(windows)]
     {
-        if let Some(local_app_data) = env_path("LOCALAPPDATA") {
-            return Ok(resolve_windows_app_data_dir(&local_app_data));
-        }
         #[cfg(feature = "desktop")]
-        if let Some(dirs) = directories::BaseDirs::new() {
-            return Ok(resolve_windows_app_data_dir(dirs.data_local_dir()));
+        if let Some(roaming) = directories::BaseDirs::new()
+            .map(|dirs| dirs.data_dir().to_path_buf())
+            .filter(|dir| dir.is_absolute())
+        {
+            return Ok(resolve_windows_app_data_dir(&roaming));
+        }
+        if let Some(roaming) = env_path("APPDATA") {
+            return Ok(resolve_windows_app_data_dir(&roaming));
         }
         Err("无法定位应用数据目录".into())
     }
@@ -60,21 +88,42 @@ pub fn app_data_dir() -> Result<PathBuf, String> {
             return Ok(xdg.join(APP_IDENTIFIER));
         }
         #[cfg(feature = "desktop")]
-        if let Some(dirs) = directories::BaseDirs::new() {
-            return Ok(dirs.data_local_dir().join(APP_IDENTIFIER));
+        if let Some(dirs) = directories::BaseDirs::new()
+            && dirs.data_dir().is_absolute()
+        {
+            return Ok(dirs.data_dir().join(APP_IDENTIFIER));
         }
         Ok(home_dir()?.join(".local").join("share").join(APP_IDENTIFIER))
     }
 }
 
 pub fn app_local_data_dir() -> Result<PathBuf, String> {
-    app_data_dir()
+    #[cfg(windows)]
+    {
+        #[cfg(feature = "desktop")]
+        if let Some(local) = directories::BaseDirs::new()
+            .map(|dirs| dirs.data_local_dir().to_path_buf())
+            .filter(|dir| dir.is_absolute())
+        {
+            return Ok(resolve_windows_local_app_data_dir(&local));
+        }
+        if let Some(local) = env_path("LOCALAPPDATA") {
+            return Ok(resolve_windows_local_app_data_dir(&local));
+        }
+        Err("无法定位应用本地数据目录".into())
+    }
+
+    #[cfg(not(windows))]
+    {
+        app_data_dir()
+    }
 }
 
 pub fn download_dir() -> Result<PathBuf, String> {
     #[cfg(feature = "desktop")]
     if let Some(dir) = directories::UserDirs::new()
         .and_then(|dirs| dirs.download_dir().map(Path::to_path_buf))
+        .filter(|dir| dir.is_absolute())
     {
         return Ok(dir);
     }
@@ -89,11 +138,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn windows_app_data_dir_matches_identifier() {
-        let base = Path::new(r"C:\Users\Alice\AppData\Local");
+    fn windows_app_data_dirs_split_roaming_and_local() {
+        let roaming = Path::new(r"C:\Users\Alice\AppData\Roaming");
+        let local = Path::new(r"C:\Users\Alice\AppData\Local");
         assert_eq!(
-            resolve_windows_app_data_dir(base),
-            base.join("com.korvexor.gateway-desktop")
+            resolve_windows_app_data_dir(roaming),
+            roaming.join("com.korvexor.gateway-desktop")
+        );
+        assert_eq!(
+            resolve_windows_local_app_data_dir(local),
+            local.join("com.korvexor.gateway-desktop")
+        );
+        assert_ne!(
+            resolve_windows_app_data_dir(roaming),
+            resolve_windows_local_app_data_dir(local)
         );
     }
 
@@ -109,19 +167,45 @@ mod tests {
     }
 
     #[test]
-    fn runtime_dirs_resolve_consistent_app_data_and_downloads() {
+    fn parse_absolute_path_rejects_empty_and_relative_paths() {
+        assert_eq!(parse_absolute_path(OsStr::new("")), None);
+        assert_eq!(parse_absolute_path(OsStr::new("relative/dir")), None);
+        assert_eq!(parse_absolute_path(OsStr::new(".")), None);
+
+        #[cfg(windows)]
+        let absolute = OsStr::new(r"C:\Users\Alice\AppData\Roaming");
+        #[cfg(not(windows))]
+        let absolute = OsStr::new("/Users/alice");
+        assert_eq!(parse_absolute_path(absolute), Some(PathBuf::from(absolute)));
+    }
+
+    #[test]
+    fn runtime_dirs_resolve_expected_app_data_and_downloads() {
         let home = home_dir().expect("home_dir should resolve");
-        assert!(!home.as_os_str().is_empty());
+        assert!(home.is_absolute());
 
         let app_data = app_data_dir().expect("app_data_dir should resolve");
         let app_local = app_local_data_dir().expect("app_local_data_dir should resolve");
-        assert_eq!(app_data, app_local);
+        assert!(app_data.is_absolute());
+        assert!(app_local.is_absolute());
         assert_eq!(
             app_data.file_name().and_then(|name| name.to_str()),
             Some(APP_IDENTIFIER)
         );
+        assert_eq!(
+            app_local.file_name().and_then(|name| name.to_str()),
+            Some(APP_IDENTIFIER)
+        );
+
+        #[cfg(windows)]
+        assert_ne!(
+            app_data, app_local,
+            "Windows Roaming app_data_dir and Local app_local_data_dir must differ"
+        );
+        #[cfg(not(windows))]
+        assert_eq!(app_data, app_local);
 
         let downloads = download_dir().expect("download_dir should resolve");
-        assert!(!downloads.as_os_str().is_empty());
+        assert!(downloads.is_absolute());
     }
 }

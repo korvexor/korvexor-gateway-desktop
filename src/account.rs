@@ -1,0 +1,1305 @@
+use crate::gateway::validate_key;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fmt;
+use url::Url;
+
+pub const ACCOUNTS_ROOT: &str = "https://accounts.korvexor.cn";
+pub const CONSOLE_ROOT: &str = "https://console.korvexor.cn";
+pub const WEBSITE_ROOT: &str = "https://www.korvexor.com";
+pub const UPGRADE_URL: &str = "https://console.korvexor.cn/billing";
+pub const BIND_PROVIDER_URL: &str = "https://console.korvexor.cn/providers";
+
+const DEFAULT_RETRY_AFTER_SECONDS: u64 = 60;
+const ALLOWED_EXTERNAL_HOSTS: &[&str] = &[
+    "www.korvexor.com",
+    "console.korvexor.cn",
+    "accounts.korvexor.cn",
+];
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct AccountSession {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub email: String,
+}
+
+impl fmt::Debug for AccountSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccountSession")
+            .field("email", &self.email)
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AccountSummary {
+    pub email: String,
+    pub tenant_id: Option<String>,
+    pub tenant_name: Option<String>,
+    pub tier: String,
+    pub workspace_mode: String,
+    pub call_ready: bool,
+    pub has_byok_credential: bool,
+    pub has_gateway_api_key: bool,
+    pub trial_enabled: bool,
+    pub trial_provisioned: bool,
+    pub trial_total_tokens: u64,
+    pub trial_used_tokens: u64,
+    pub trial_remaining_tokens: u64,
+    pub trial_expire_at: Option<String>,
+    pub trial_exhausted: bool,
+    pub requests_30d: u64,
+    pub saved_tokens_30d: u64,
+    pub saved_pct_30d: f64,
+    pub console_url: String,
+    pub upgrade_url: String,
+    pub bind_provider_url: String,
+    pub degraded: bool,
+}
+
+impl AccountSummary {
+    pub fn basic_fallback(email: &str) -> Self {
+        Self {
+            email: email.trim().to_owned(),
+            tenant_id: None,
+            tenant_name: None,
+            tier: "free".into(),
+            workspace_mode: "basic".into(),
+            call_ready: false,
+            has_byok_credential: false,
+            has_gateway_api_key: false,
+            trial_enabled: false,
+            trial_provisioned: false,
+            trial_total_tokens: 0,
+            trial_used_tokens: 0,
+            trial_remaining_tokens: 0,
+            trial_expire_at: None,
+            trial_exhausted: false,
+            requests_30d: 0,
+            saved_tokens_30d: 0,
+            saved_pct_30d: 0.0,
+            console_url: CONSOLE_ROOT.into(),
+            upgrade_url: UPGRADE_URL.into(),
+            bind_provider_url: BIND_PROVIDER_URL.into(),
+            degraded: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RegisterResponse {
+    pub state: String,
+    pub email: String,
+    pub retry_after_seconds: Option<u64>,
+    pub message: String,
+    pub summary: Option<AccountSummary>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LoginResponse {
+    pub state: String,
+    pub email: String,
+    pub retry_after_seconds: Option<u64>,
+    pub web_login_url: Option<String>,
+    pub message: String,
+    pub summary: Option<AccountSummary>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ResendResponse {
+    pub email: String,
+    pub retry_after_seconds: u64,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParsedRegister {
+    Authenticated(AccountSession),
+    VerifyRequired {
+        email: String,
+        retry_after_seconds: u64,
+        message: String,
+    },
+    EmailExists {
+        message: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParsedLogin {
+    Authenticated(AccountSession),
+    VerifyRequired {
+        email: String,
+        retry_after_seconds: u64,
+        message: String,
+    },
+    TurnstileRequired {
+        web_login_url: String,
+        message: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SummaryFetch {
+    Ok(AccountSummary),
+    Unauthorized,
+    NotFoundFallback(AccountSummary),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum KeyCreateFetch {
+    Created(String),
+    Unauthorized,
+}
+
+impl fmt::Debug for KeyCreateFetch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Created(_) => f.debug_tuple("Created").field(&"[REDACTED]").finish(),
+            Self::Unauthorized => write!(f, "Unauthorized"),
+        }
+    }
+}
+
+pub fn validate_email(raw: &str) -> Result<String, String> {
+    let email = raw.trim().to_ascii_lowercase();
+    if email.is_empty()
+        || email.len() > 254
+        || email.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("请输入有效的邮箱地址".into());
+    }
+    let mut parts = email.split('@');
+    let (Some(local), Some(domain), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err("请输入有效的邮箱地址".into());
+    };
+    if local.is_empty()
+        || domain.is_empty()
+        || !domain.contains('.')
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || domain.contains("..")
+    {
+        return Err("请输入有效的邮箱地址".into());
+    }
+    Ok(email)
+}
+
+pub fn validate_password(raw: &str) -> Result<&str, String> {
+    if raw.is_empty() {
+        return Err("请输入密码".into());
+    }
+    let count = raw.chars().count();
+    if count < 8 {
+        return Err("密码长度至少为 8 位".into());
+    }
+    if count > 128 {
+        return Err("密码长度不能超过 128 位".into());
+    }
+    Ok(raw)
+}
+
+pub fn validate_verify_code(raw: &str) -> Result<String, String> {
+    let code = raw.trim();
+    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("请输入 6 位数字验证码".into());
+    }
+    Ok(code.to_owned())
+}
+
+pub fn validate_external_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return Err("不允许打开该链接".into());
+    }
+    let parsed = Url::parse(trimmed).map_err(|_| "链接格式无效".to_string())?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+    {
+        return Err("仅允许打开受信任的 Korvexor HTTPS 链接".into());
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err("仅允许打开受信任的 Korvexor HTTPS 链接".into());
+    };
+    if !ALLOWED_EXTERNAL_HOSTS.contains(&host) {
+        return Err("仅允许打开受信任的 Korvexor 域链接".into());
+    }
+    Ok(parsed.into())
+}
+
+#[derive(Default)]
+struct ErrorMeta {
+    code: Option<String>,
+    message: Option<String>,
+    retry_after_seconds: Option<u64>,
+    email_verification_required: bool,
+}
+
+fn unwrap_data(root: &Value) -> &Value {
+    match root.get("data") {
+        Some(data) if data.is_object() => data,
+        _ => root,
+    }
+}
+
+fn non_empty_str<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn string_or_number(value: &Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        match value.get(*key) {
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+            Some(Value::Number(n)) => return Some(n.to_string()),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn u64_field(value: &Value, keys: &[&str]) -> Option<u64> {
+    for key in keys {
+        match value.get(*key) {
+            Some(Value::Number(n)) => {
+                if let Some(v) = n.as_u64() {
+                    return Some(v);
+                }
+            }
+            Some(Value::String(s)) => {
+                if let Ok(v) = s.trim().parse::<u64>() {
+                    return Some(v);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn f64_field(value: &Value, keys: &[&str]) -> Option<f64> {
+    for key in keys {
+        match value.get(*key) {
+            Some(Value::Number(n)) => {
+                if let Some(v) = n.as_f64() {
+                    return Some(v);
+                }
+            }
+            Some(Value::String(s)) => {
+                if let Ok(v) = s.trim().parse::<f64>() {
+                    return Some(v);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn bool_field(value: &Value, keys: &[&str]) -> Option<bool> {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_bool))
+}
+
+fn extract_error_meta(root: Option<&Value>) -> ErrorMeta {
+    let Some(root) = root else {
+        return ErrorMeta::default();
+    };
+    let data = root.get("data");
+    let err_obj = root.get("error").filter(|v| v.is_object());
+
+    let code = non_empty_str(root, &["code", "errorCode", "error_code"])
+        .or_else(|| err_obj.and_then(|e| non_empty_str(e, &["code", "errorCode", "error_code"])))
+        .or_else(|| root.get("error").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
+        .or_else(|| data.and_then(|d| non_empty_str(d, &["code", "errorCode", "error_code"])))
+        .map(str::to_owned);
+
+    let message = non_empty_str(root, &["message", "detail"])
+        .or_else(|| err_obj.and_then(|e| non_empty_str(e, &["message", "detail"])))
+        .or_else(|| data.and_then(|d| non_empty_str(d, &["message", "detail"])))
+        .map(str::to_owned);
+
+    let retry_after_seconds = u64_field(root, &["retryAfterSeconds", "retry_after_seconds"])
+        .or_else(|| data.and_then(|d| u64_field(d, &["retryAfterSeconds", "retry_after_seconds"])))
+        .or_else(|| {
+            err_obj.and_then(|e| u64_field(e, &["retryAfterSeconds", "retry_after_seconds"]))
+        });
+
+    let email_verification_required =
+        bool_field(root, &["emailVerificationRequired", "email_verification_required"])
+            .or_else(|| {
+                data.and_then(|d| {
+                    bool_field(d, &["emailVerificationRequired", "email_verification_required"])
+                })
+            })
+            .or_else(|| {
+                err_obj.and_then(|e| {
+                    bool_field(e, &["emailVerificationRequired", "email_verification_required"])
+                })
+            })
+            .unwrap_or(false);
+
+    ErrorMeta {
+        code,
+        message,
+        retry_after_seconds,
+        email_verification_required,
+    }
+}
+
+fn combined_error_text(meta: &ErrorMeta) -> String {
+    let mut combined = String::new();
+    if let Some(code) = &meta.code {
+        combined.push_str(&code.to_ascii_lowercase());
+        combined.push(' ');
+    }
+    if let Some(message) = &meta.message {
+        combined.push_str(&message.to_ascii_lowercase());
+    }
+    combined
+}
+
+fn is_email_conflict(status: u16, meta: &ErrorMeta) -> bool {
+    if status == 409 {
+        return true;
+    }
+    let text = combined_error_text(meta);
+    [
+        "auth_conflict",
+        "email_exists",
+        "already_exists",
+        "already_registered",
+        "already registered",
+        "already exists",
+        "已注册",
+        "已存在",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
+fn is_turnstile_required(meta: &ErrorMeta) -> bool {
+    let text = combined_error_text(meta);
+    [
+        "turnstile",
+        "captcha",
+        "human_verification",
+        "bot_check",
+        "人机验证",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
+fn is_verify_required(meta: &ErrorMeta) -> bool {
+    if meta.email_verification_required {
+        return true;
+    }
+    let text = combined_error_text(meta);
+    [
+        "email_not_verified",
+        "email_verification",
+        "verify_email",
+        "unverified",
+        "未验证邮箱",
+        "邮箱未验证",
+        "验证邮箱",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
+fn resolve_auth_email(fallback_email: &str, payload: &Value) -> String {
+    payload
+        .get("user")
+        .and_then(|user| non_empty_str(user, &["email"]))
+        .or_else(|| non_empty_str(payload, &["email"]))
+        .unwrap_or_else(|| fallback_email.trim())
+        .to_owned()
+}
+
+fn extract_auth_session(fallback_email: &str, payload: &Value) -> Option<AccountSession> {
+    let access_token = non_empty_str(payload, &["accessToken", "access_token"])?;
+    let refresh_token = non_empty_str(payload, &["refreshToken", "refresh_token"])?;
+    Some(AccountSession {
+        access_token: access_token.to_owned(),
+        refresh_token: refresh_token.to_owned(),
+        email: resolve_auth_email(fallback_email, payload),
+    })
+}
+
+fn retry_after_or_default(meta: &ErrorMeta) -> u64 {
+    meta.retry_after_seconds
+        .filter(|&seconds| seconds > 0)
+        .unwrap_or(DEFAULT_RETRY_AFTER_SECONDS)
+}
+
+fn sanitize_link(raw: Option<&str>, fallback: &str) -> String {
+    raw.and_then(|url| validate_external_url(url).ok())
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+pub fn parse_register_response(
+    email: &str,
+    status: u16,
+    body: &[u8],
+) -> Result<ParsedRegister, String> {
+    let root = serde_json::from_slice::<Value>(body).ok();
+    let meta = extract_error_meta(root.as_ref());
+
+    if status == 429 {
+        return Err(meta
+            .message
+            .unwrap_or_else(|| "注册请求过于频繁，请稍后再试".into()));
+    }
+    if is_email_conflict(status, &meta) {
+        return Ok(ParsedRegister::EmailExists {
+            message: meta
+                .message
+                .unwrap_or_else(|| "该邮箱已注册，请直接登录".into()),
+        });
+    }
+    if matches!(status, 200 | 201 | 202) {
+        let Some(root) = root else {
+            return Err("注册响应格式无效".into());
+        };
+        let payload = unwrap_data(&root);
+        if meta.email_verification_required {
+            return Ok(ParsedRegister::VerifyRequired {
+                email: resolve_auth_email(email, payload),
+                retry_after_seconds: retry_after_or_default(&meta),
+                message: meta
+                    .message
+                    .unwrap_or_else(|| "验证码已发送至邮箱，请查收并完成验证".into()),
+            });
+        }
+        let Some(session) = extract_auth_session(email, payload) else {
+            return Err("注册响应缺少有效登录凭据".into());
+        };
+        return Ok(ParsedRegister::Authenticated(session));
+    }
+
+    Err(meta
+        .message
+        .unwrap_or_else(|| format!("注册失败（HTTP {status}）")))
+}
+
+pub fn parse_verify_confirm_response(
+    email: &str,
+    status: u16,
+    body: &[u8],
+) -> Result<AccountSession, String> {
+    let root = serde_json::from_slice::<Value>(body).ok();
+    let meta = extract_error_meta(root.as_ref());
+
+    if status == 429 {
+        return Err(meta
+            .message
+            .unwrap_or_else(|| "验证请求过于频繁，请稍后再试".into()));
+    }
+    if matches!(status, 200 | 201) {
+        let Some(root) = root else {
+            return Err("邮箱验证响应格式无效".into());
+        };
+        let payload = unwrap_data(&root);
+        return extract_auth_session(email, payload)
+            .ok_or_else(|| "邮箱验证响应缺少有效登录凭据".into());
+    }
+    if matches!(status, 400 | 401 | 422) {
+        return Err(meta.message.unwrap_or_else(|| "验证码无效或已过期".into()));
+    }
+
+    Err(meta
+        .message
+        .unwrap_or_else(|| format!("邮箱验证失败（HTTP {status}）")))
+}
+
+pub fn parse_resend_response(
+    email: &str,
+    status: u16,
+    body: &[u8],
+) -> Result<ResendResponse, String> {
+    let root = serde_json::from_slice::<Value>(body).ok();
+    let meta = extract_error_meta(root.as_ref());
+
+    if status == 429 {
+        return Err(meta
+            .message
+            .unwrap_or_else(|| "发送验证码过于频繁，请稍后再试".into()));
+    }
+    if matches!(status, 200 | 201 | 202) {
+        return Ok(ResendResponse {
+            email: email.trim().to_owned(),
+            retry_after_seconds: retry_after_or_default(&meta),
+            message: meta
+                .message
+                .unwrap_or_else(|| "验证码已重新发送，请查收邮箱".into()),
+        });
+    }
+
+    Err(meta
+        .message
+        .unwrap_or_else(|| format!("重发验证码失败（HTTP {status}）")))
+}
+
+pub fn parse_login_response(
+    email: &str,
+    status: u16,
+    body: &[u8],
+) -> Result<ParsedLogin, String> {
+    let root = serde_json::from_slice::<Value>(body).ok();
+    let meta = extract_error_meta(root.as_ref());
+
+    if matches!(status, 200 | 201) {
+        let Some(root) = root else {
+            return Err("登录响应格式无效".into());
+        };
+        let payload = unwrap_data(&root);
+        if meta.email_verification_required {
+            return Ok(ParsedLogin::VerifyRequired {
+                email: resolve_auth_email(email, payload),
+                retry_after_seconds: retry_after_or_default(&meta),
+                message: meta
+                    .message
+                    .unwrap_or_else(|| "请先完成邮箱验证后再登录".into()),
+            });
+        }
+        if let Some(session) = extract_auth_session(email, payload) {
+            return Ok(ParsedLogin::Authenticated(session));
+        }
+        if is_turnstile_required(&meta) {
+            return Ok(ParsedLogin::TurnstileRequired {
+                web_login_url: ACCOUNTS_ROOT.into(),
+                message: meta
+                    .message
+                    .unwrap_or_else(|| "当前需要完成人机验证，请前往网页登录".into()),
+            });
+        }
+        return Err("登录响应缺少有效凭据".into());
+    }
+
+    if is_turnstile_required(&meta) {
+        return Ok(ParsedLogin::TurnstileRequired {
+            web_login_url: ACCOUNTS_ROOT.into(),
+            message: meta
+                .message
+                .unwrap_or_else(|| "当前需要完成人机验证，请前往网页登录".into()),
+        });
+    }
+    if is_verify_required(&meta) {
+        let resolved_email = root
+            .as_ref()
+            .map(|r| resolve_auth_email(email, unwrap_data(r)))
+            .unwrap_or_else(|| email.trim().to_owned());
+        return Ok(ParsedLogin::VerifyRequired {
+            email: resolved_email,
+            retry_after_seconds: retry_after_or_default(&meta),
+            message: meta
+                .message
+                .unwrap_or_else(|| "请先完成邮箱验证后再登录".into()),
+        });
+    }
+    if status == 429 {
+        return Err(meta
+            .message
+            .unwrap_or_else(|| "登录尝试过于频繁，请稍后再试".into()));
+    }
+    if status == 401 {
+        return Err(meta.message.unwrap_or_else(|| "邮箱或密码错误".into()));
+    }
+
+    Err(meta
+        .message
+        .unwrap_or_else(|| format!("登录失败（HTTP {status}）")))
+}
+
+pub fn parse_refresh_response(
+    email: &str,
+    status: u16,
+    body: &[u8],
+) -> Result<AccountSession, String> {
+    let root = serde_json::from_slice::<Value>(body).ok();
+    let meta = extract_error_meta(root.as_ref());
+
+    if matches!(status, 401 | 403) {
+        return Err(meta
+            .message
+            .unwrap_or_else(|| "登录状态已过期，请重新登录".into()));
+    }
+    if status == 429 {
+        return Err(meta
+            .message
+            .unwrap_or_else(|| "刷新登录状态过于频繁，请稍后再试".into()));
+    }
+    if matches!(status, 200 | 201) {
+        let Some(root) = root else {
+            return Err("刷新凭据响应格式无效".into());
+        };
+        let payload = unwrap_data(&root);
+        return extract_auth_session(email, payload)
+            .ok_or_else(|| "刷新凭据响应缺少有效令牌".into());
+    }
+
+    Err(meta
+        .message
+        .unwrap_or_else(|| format!("刷新登录状态失败（HTTP {status}）")))
+}
+
+pub fn parse_summary_response(
+    email: &str,
+    status: u16,
+    body: &[u8],
+) -> Result<SummaryFetch, String> {
+    if status == 401 {
+        return Ok(SummaryFetch::Unauthorized);
+    }
+    if status == 404 {
+        return Ok(SummaryFetch::NotFoundFallback(
+            AccountSummary::basic_fallback(email),
+        ));
+    }
+
+    let root = serde_json::from_slice::<Value>(body).ok();
+    let meta = extract_error_meta(root.as_ref());
+
+    if status == 429 {
+        return Err(meta
+            .message
+            .unwrap_or_else(|| "获取账号状态过于频繁，请稍后再试".into()));
+    }
+    if status != 200 {
+        return Err(meta
+            .message
+            .unwrap_or_else(|| format!("获取账号状态失败（HTTP {status}）")));
+    }
+
+    let Some(root) = root else {
+        return Err("账号摘要响应格式无效".into());
+    };
+    let data = match root.get("data") {
+        Some(value) if value.is_object() => value,
+        Some(_) => return Err("账号摘要响应格式无效".into()),
+        None if root.is_object()
+            && ["account", "workspace", "trial", "metrics30d", "links"]
+                .iter()
+                .any(|key| root.get(*key).is_some()) =>
+        {
+            &root
+        }
+        None => return Err("账号摘要响应格式无效".into()),
+    };
+
+    let account = data.get("account");
+    let workspace = data.get("workspace");
+    let trial = data.get("trial");
+    let metrics = data.get("metrics30d");
+    let links = data.get("links");
+
+    let resolved_email = account
+        .and_then(|a| non_empty_str(a, &["email"]))
+        .map(str::to_owned)
+        .unwrap_or_else(|| email.trim().to_owned());
+
+    let summary = AccountSummary {
+        email: resolved_email,
+        tenant_id: account.and_then(|a| string_or_number(a, &["tenantId", "tenant_id"])),
+        tenant_name: account
+            .and_then(|a| non_empty_str(a, &["tenantName", "tenant_name"]))
+            .map(str::to_owned),
+        tier: account
+            .and_then(|a| non_empty_str(a, &["tier"]))
+            .unwrap_or("free")
+            .to_owned(),
+        workspace_mode: workspace
+            .and_then(|w| non_empty_str(w, &["mode"]))
+            .unwrap_or("basic")
+            .to_owned(),
+        call_ready: workspace
+            .and_then(|w| bool_field(w, &["callReady", "call_ready"]))
+            .unwrap_or(false),
+        has_byok_credential: workspace
+            .and_then(|w| bool_field(w, &["hasByokCredential", "has_byok_credential"]))
+            .unwrap_or(false),
+        has_gateway_api_key: workspace
+            .and_then(|w| bool_field(w, &["hasGatewayApiKey", "has_gateway_api_key"]))
+            .unwrap_or(false),
+        trial_enabled: trial
+            .and_then(|t| bool_field(t, &["enabled"]))
+            .unwrap_or(false),
+        trial_provisioned: trial
+            .and_then(|t| bool_field(t, &["provisioned"]))
+            .unwrap_or(false),
+        trial_total_tokens: trial
+            .and_then(|t| u64_field(t, &["totalTokens", "total_tokens"]))
+            .unwrap_or(0),
+        trial_used_tokens: trial
+            .and_then(|t| u64_field(t, &["usedTokens", "used_tokens"]))
+            .unwrap_or(0),
+        trial_remaining_tokens: trial
+            .and_then(|t| u64_field(t, &["remainingTokens", "remaining_tokens"]))
+            .unwrap_or(0),
+        trial_expire_at: trial.and_then(|t| string_or_number(t, &["expireAt", "expire_at"])),
+        trial_exhausted: trial
+            .and_then(|t| bool_field(t, &["exhausted"]))
+            .unwrap_or(false),
+        requests_30d: metrics
+            .and_then(|m| u64_field(m, &["requests"]))
+            .unwrap_or(0),
+        saved_tokens_30d: metrics
+            .and_then(|m| u64_field(m, &["savedTokens", "saved_tokens"]))
+            .unwrap_or(0),
+        saved_pct_30d: metrics
+            .and_then(|m| f64_field(m, &["savedPct", "saved_pct"]))
+            .unwrap_or(0.0),
+        console_url: sanitize_link(
+            links.and_then(|l| non_empty_str(l, &["consoleUrl", "console_url"])),
+            CONSOLE_ROOT,
+        ),
+        upgrade_url: sanitize_link(
+            links.and_then(|l| non_empty_str(l, &["upgradeUrl", "upgrade_url"])),
+            UPGRADE_URL,
+        ),
+        bind_provider_url: sanitize_link(
+            links.and_then(|l| non_empty_str(l, &["bindProviderUrl", "bind_provider_url"])),
+            BIND_PROVIDER_URL,
+        ),
+        degraded: false,
+    };
+
+    Ok(SummaryFetch::Ok(summary))
+}
+
+pub fn parse_key_create_response(status: u16, body: &[u8]) -> Result<KeyCreateFetch, String> {
+    if status == 401 {
+        return Ok(KeyCreateFetch::Unauthorized);
+    }
+
+    let root = serde_json::from_slice::<Value>(body).ok();
+    let meta = extract_error_meta(root.as_ref());
+
+    if status == 429 {
+        return Err(meta
+            .message
+            .unwrap_or_else(|| "创建 API Key 过于频繁，请稍后再试".into()));
+    }
+    if matches!(status, 200 | 201) {
+        let Some(root) = root else {
+            return Err("创建 API Key 响应格式无效".into());
+        };
+        let payload = unwrap_data(&root);
+        let Some(secret) = non_empty_str(payload, &["secret", "apiKey", "key", "api_key"]) else {
+            return Err("Gateway 未返回有效的 API Key".into());
+        };
+        validate_key(secret).map_err(|_| "Gateway 返回了无效的 API Key".to_string())?;
+        return Ok(KeyCreateFetch::Created(secret.to_owned()));
+    }
+
+    Err(meta
+        .message
+        .unwrap_or_else(|| format!("创建 Gateway API Key 失败（HTTP {status}）")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Group 1: Input validation
+    #[test]
+    fn validates_and_normalizes_emails() {
+        assert_eq!(
+            validate_email("  Alice+Test@Example.COM  ").unwrap(),
+            "alice+test@example.com"
+        );
+        assert_eq!(validate_email("a@b.co").unwrap(), "a@b.co");
+
+        for invalid in [
+            "",
+            "   ",
+            "not-an-email",
+            "@example.com",
+            "alice@",
+            "alice@localhost",
+            "alice@.example.com",
+            "alice@example.com.",
+            "alice@example..com",
+            "a@b@example.com",
+            "alice smith@example.com",
+            "alice\n@example.com",
+            "alice\t@example.com",
+        ] {
+            assert!(
+                validate_email(invalid).is_err(),
+                "expected invalid email: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_passwords_without_rejecting_leading_or_trailing_spaces() {
+        assert_eq!(validate_password("12345678").unwrap(), "12345678");
+        assert_eq!(validate_password("  pass1234  ").unwrap(), "  pass1234  ");
+        let max_len = "a".repeat(128);
+        assert_eq!(validate_password(&max_len).unwrap(), max_len.as_str());
+
+        assert!(validate_password("").is_err());
+        assert!(validate_password("1234567").is_err());
+        assert!(validate_password(&"a".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn validates_six_digit_verify_codes() {
+        assert_eq!(validate_verify_code("123456").unwrap(), "123456");
+        assert_eq!(validate_verify_code("  004299 \n").unwrap(), "004299");
+
+        for invalid in ["", "12345", "1234567", "12345a", "12 3456", "١٢٣٤٥٦"] {
+            assert!(
+                validate_verify_code(invalid).is_err(),
+                "expected invalid verify code: {invalid:?}"
+            );
+        }
+    }
+
+    // Group 2: External URL whitelist
+    #[test]
+    fn validates_whitelisted_external_urls_and_rejects_unsafe_ones() {
+        assert_eq!(
+            validate_external_url("https://www.korvexor.com/pricing").unwrap(),
+            "https://www.korvexor.com/pricing"
+        );
+        assert_eq!(
+            validate_external_url("https://console.korvexor.cn/billing?from=desktop#pro").unwrap(),
+            "https://console.korvexor.cn/billing?from=desktop#pro"
+        );
+        assert_eq!(
+            validate_external_url("https://accounts.korvexor.cn/login").unwrap(),
+            "https://accounts.korvexor.cn/login"
+        );
+
+        for rejected in [
+            "",
+            "http://console.korvexor.cn/billing",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "https://evil.com/billing",
+            "https://console.korvexor.cn.evil.com/billing",
+            "https://sub.console.korvexor.cn/billing",
+            "https://user@console.korvexor.cn/billing",
+            "https://user:pass@console.korvexor.cn/billing",
+            "https://console.korvexor.cn@evil.com/billing",
+            "https://console.korvexor.cn:8443/billing",
+            "https://console.korvexor.cn/billing\nmalicious",
+        ] {
+            assert!(
+                validate_external_url(rejected).is_err(),
+                "expected rejected URL: {rejected:?}"
+            );
+        }
+    }
+
+    // Group 3: Register response parsing
+    #[test]
+    fn parses_register_responses_for_flat_enveloped_verify_conflict_and_rate_limit() {
+        let flat_auth = br#"{
+            "accessToken": "acc_flat_1",
+            "refreshToken": "ref_flat_1",
+            "emailVerificationRequired": false,
+            "user": { "email": "alice@example.com" },
+            "tenant": { "id": "t_1", "name": "Personal" }
+        }"#;
+        assert_eq!(
+            parse_register_response("fallback@example.com", 201, flat_auth).unwrap(),
+            ParsedRegister::Authenticated(AccountSession {
+                access_token: "acc_flat_1".into(),
+                refresh_token: "ref_flat_1".into(),
+                email: "alice@example.com".into(),
+            })
+        );
+
+        let enveloped_verify = br#"{
+            "code": "OK",
+            "message": "Verification code sent",
+            "data": {
+                "emailVerificationRequired": true,
+                "retryAfterSeconds": 45,
+                "user": { "email": "bob@example.com" }
+            }
+        }"#;
+        assert_eq!(
+            parse_register_response("bob@example.com", 200, enveloped_verify).unwrap(),
+            ParsedRegister::VerifyRequired {
+                email: "bob@example.com".into(),
+                retry_after_seconds: 45,
+                message: "Verification code sent".into(),
+            }
+        );
+
+        let verify_default_retry = br#"{"emailVerificationRequired": true}"#;
+        assert!(matches!(
+            parse_register_response("carol@example.com", 200, verify_default_retry).unwrap(),
+            ParsedRegister::VerifyRequired {
+                ref email,
+                retry_after_seconds: 60,
+                ..
+            } if email == "carol@example.com"
+        ));
+
+        let conflict_status = r#"{"code":"AUTH_CONFLICT","message":"该邮箱已注册"}"#.as_bytes();
+        assert!(matches!(
+            parse_register_response("alice@example.com", 409, conflict_status).unwrap(),
+            ParsedRegister::EmailExists { .. }
+        ));
+
+        let conflict_body = br#"{"code":"AUTH_CONFLICT","message":"Email already registered"}"#;
+        assert!(matches!(
+            parse_register_response("alice@example.com", 400, conflict_body).unwrap(),
+            ParsedRegister::EmailExists { .. }
+        ));
+
+        let conflict_zh = r#"{"message":"账号已注册，请直接登录"}"#.as_bytes();
+        assert!(matches!(
+            parse_register_response("alice@example.com", 422, conflict_zh).unwrap(),
+            ParsedRegister::EmailExists { .. }
+        ));
+
+        let rate_limited = parse_register_response(
+            "alice@example.com",
+            429,
+            br#"{"message":"too many requests"}"#,
+        );
+        assert!(rate_limited.is_err());
+
+        assert!(parse_register_response("alice@example.com", 200, br#"{}"#).is_err());
+    }
+
+    // Group 4: Verify confirm, resend & refresh parsing
+    #[test]
+    fn parses_verify_confirm_resend_and_refresh_responses() {
+        let confirm_enveloped = br#"{
+            "code": 0,
+            "data": {
+                "accessToken": "acc_v1",
+                "refreshToken": "ref_v1",
+                "user": { "email": "verified@example.com" }
+            }
+        }"#;
+        assert_eq!(
+            parse_verify_confirm_response("fallback@example.com", 200, confirm_enveloped).unwrap(),
+            AccountSession {
+                access_token: "acc_v1".into(),
+                refresh_token: "ref_v1".into(),
+                email: "verified@example.com".into(),
+            }
+        );
+
+        let confirm_flat = br#"{"accessToken":"acc_v2","refreshToken":"ref_v2"}"#;
+        assert_eq!(
+            parse_verify_confirm_response("fallback@example.com", 200, confirm_flat).unwrap(),
+            AccountSession {
+                access_token: "acc_v2".into(),
+                refresh_token: "ref_v2".into(),
+                email: "fallback@example.com".into(),
+            }
+        );
+
+        assert!(
+            parse_verify_confirm_response("a@b.com", 400, r#"{"message":"验证码错误"}"#.as_bytes())
+                .is_err()
+        );
+
+        let resend_default = parse_resend_response("alice@example.com", 200, br#"{}"#).unwrap();
+        assert_eq!(resend_default.email, "alice@example.com");
+        assert_eq!(resend_default.retry_after_seconds, 60);
+
+        let resend_custom = parse_resend_response(
+            "alice@example.com",
+            200,
+            r#"{"data":{"retryAfterSeconds":90},"message":"已发送"}"#.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(resend_custom.retry_after_seconds, 90);
+        assert_eq!(resend_custom.message, "已发送");
+
+        assert!(parse_resend_response("alice@example.com", 429, br#"{}"#).is_err());
+
+        let refresh_ok = br#"{"accessToken":"acc_new","refreshToken":"ref_new"}"#;
+        assert_eq!(
+            parse_refresh_response("alice@example.com", 200, refresh_ok).unwrap(),
+            AccountSession {
+                access_token: "acc_new".into(),
+                refresh_token: "ref_new".into(),
+                email: "alice@example.com".into(),
+            }
+        );
+
+        let refresh_enveloped =
+            br#"{"data":{"accessToken":"acc_env","refreshToken":"ref_env"}}"#;
+        assert_eq!(
+            parse_refresh_response("alice@example.com", 200, refresh_enveloped).unwrap(),
+            AccountSession {
+                access_token: "acc_env".into(),
+                refresh_token: "ref_env".into(),
+                email: "alice@example.com".into(),
+            }
+        );
+
+        assert!(parse_refresh_response("alice@example.com", 401, br#"{}"#).is_err());
+        assert!(
+            parse_refresh_response("alice@example.com", 200, br#"{"accessToken":"only_one"}"#)
+                .is_err()
+        );
+    }
+
+    // Group 5: Login response parsing
+    #[test]
+    fn parses_login_responses_including_turnstile_and_verify_required() {
+        let ok_body = br#"{
+            "data": {
+                "accessToken": "acc_login",
+                "refreshToken": "ref_login",
+                "user": { "email": "alice@example.com" }
+            }
+        }"#;
+        assert_eq!(
+            parse_login_response("alice@example.com", 200, ok_body).unwrap(),
+            ParsedLogin::Authenticated(AccountSession {
+                access_token: "acc_login".into(),
+                refresh_token: "ref_login".into(),
+                email: "alice@example.com".into(),
+            })
+        );
+
+        for (status, body) in [
+            (
+                403,
+                br#"{"code":"TURNSTILE_REQUIRED","message":"Please complete Turnstile"}"#.as_slice(),
+            ),
+            (
+                400,
+                br#"{"error":"captcha_required","message":"CAPTCHA check needed"}"#.as_slice(),
+            ),
+            (
+                403,
+                br#"{"code":"HUMAN_VERIFICATION","message":"Human verification required"}"#
+                    .as_slice(),
+            ),
+            (
+                403,
+                br#"{"code":"BOT_CHECK_FAILED","message":"Blocked by bot_check"}"#.as_slice(),
+            ),
+        ] {
+            let parsed = parse_login_response("alice@example.com", status, body).unwrap();
+            assert!(
+                matches!(
+                    parsed,
+                    ParsedLogin::TurnstileRequired { ref web_login_url, .. }
+                        if web_login_url == ACCOUNTS_ROOT
+                ),
+                "expected TurnstileRequired, got {parsed:?}"
+            );
+        }
+
+        let verify_on_403 = r#"{
+            "code": "EMAIL_NOT_VERIFIED",
+            "message": "请先验证邮箱",
+            "data": { "retryAfterSeconds": 30 }
+        }"#
+        .as_bytes();
+        assert_eq!(
+            parse_login_response("alice@example.com", 403, verify_on_403).unwrap(),
+            ParsedLogin::VerifyRequired {
+                email: "alice@example.com".into(),
+                retry_after_seconds: 30,
+                message: "请先验证邮箱".into(),
+            }
+        );
+
+        let verify_on_200 = br#"{
+            "emailVerificationRequired": true,
+            "user": { "email": "alice@example.com" }
+        }"#;
+        assert!(matches!(
+            parse_login_response("alice@example.com", 200, verify_on_200).unwrap(),
+            ParsedLogin::VerifyRequired {
+                retry_after_seconds: 60,
+                ..
+            }
+        ));
+
+        assert!(
+            parse_login_response(
+                "alice@example.com",
+                401,
+                r#"{"message":"密码错误"}"#.as_bytes(),
+            )
+            .is_err()
+        );
+        assert!(parse_login_response("alice@example.com", 429, br#"{}"#).is_err());
+    }
+
+    // Group 6: Desktop summary parsing
+    #[test]
+    fn parses_desktop_summary_sanitizes_links_and_handles_fallbacks() {
+        let summary_json = br#"{
+            "code": 0,
+            "message": "ok",
+            "data": {
+                "account": {
+                    "email": "",
+                    "tenantId": "ten_123",
+                    "tenantName": "Personal Workspace",
+                    "tier": "pro"
+                },
+                "workspace": {
+                    "mode": "trial",
+                    "callReady": true,
+                    "hasByokCredential": false,
+                    "hasGatewayApiKey": true
+                },
+                "trial": {
+                    "enabled": true,
+                    "provisioned": true,
+                    "totalTokens": 1000000,
+                    "usedTokens": 250000,
+                    "remainingTokens": 750000,
+                    "expireAt": "2027-01-01T00:00:00Z",
+                    "exhausted": false
+                },
+                "metrics30d": {
+                    "requests": 42,
+                    "savedTokens": 120000,
+                    "savedPct": 31.5
+                },
+                "links": {
+                    "consoleUrl": "https://console.korvexor.cn/overview",
+                    "upgradeUrl": "https://evil.example.com/phish",
+                    "bindProviderUrl": "http://console.korvexor.cn/providers"
+                }
+            }
+        }"#;
+
+        let fetched = parse_summary_response("session@example.com", 200, summary_json).unwrap();
+        let SummaryFetch::Ok(summary) = fetched else {
+            panic!("expected SummaryFetch::Ok, got {fetched:?}");
+        };
+        assert_eq!(summary.email, "session@example.com");
+        assert_eq!(summary.tenant_id.as_deref(), Some("ten_123"));
+        assert_eq!(summary.tenant_name.as_deref(), Some("Personal Workspace"));
+        assert_eq!(summary.tier, "pro");
+        assert_eq!(summary.workspace_mode, "trial");
+        assert!(summary.call_ready);
+        assert!(!summary.has_byok_credential);
+        assert!(summary.has_gateway_api_key);
+        assert!(summary.trial_enabled);
+        assert!(summary.trial_provisioned);
+        assert_eq!(summary.trial_total_tokens, 1_000_000);
+        assert_eq!(summary.trial_used_tokens, 250_000);
+        assert_eq!(summary.trial_remaining_tokens, 750_000);
+        assert_eq!(
+            summary.trial_expire_at.as_deref(),
+            Some("2027-01-01T00:00:00Z")
+        );
+        assert!(!summary.trial_exhausted);
+        assert_eq!(summary.requests_30d, 42);
+        assert_eq!(summary.saved_tokens_30d, 120_000);
+        assert!((summary.saved_pct_30d - 31.5).abs() < f64::EPSILON);
+        assert_eq!(summary.console_url, "https://console.korvexor.cn/overview");
+        assert_eq!(summary.upgrade_url, UPGRADE_URL);
+        assert_eq!(summary.bind_provider_url, BIND_PROVIDER_URL);
+        assert!(!summary.degraded);
+
+        let with_gw_email = br#"{
+            "code": 0,
+            "data": {
+                "account": { "email": "gw@example.com" },
+                "workspace": { "mode": "byok" }
+            }
+        }"#;
+        let SummaryFetch::Ok(gw_summary) =
+            parse_summary_response("session@example.com", 200, with_gw_email).unwrap()
+        else {
+            panic!("expected SummaryFetch::Ok");
+        };
+        assert_eq!(gw_summary.email, "gw@example.com");
+        assert_eq!(gw_summary.workspace_mode, "byok");
+        assert_eq!(gw_summary.console_url, CONSOLE_ROOT);
+
+        assert_eq!(
+            parse_summary_response("session@example.com", 401, b"").unwrap(),
+            SummaryFetch::Unauthorized
+        );
+
+        let not_found = parse_summary_response("session@example.com", 404, b"").unwrap();
+        let SummaryFetch::NotFoundFallback(fallback) = not_found else {
+            panic!("expected NotFoundFallback, got {not_found:?}");
+        };
+        assert_eq!(fallback.email, "session@example.com");
+        assert_eq!(fallback.workspace_mode, "basic");
+        assert!(fallback.degraded);
+        assert_eq!(fallback.console_url, CONSOLE_ROOT);
+        assert_eq!(fallback.upgrade_url, UPGRADE_URL);
+        assert_eq!(fallback.bind_provider_url, BIND_PROVIDER_URL);
+
+        assert!(parse_summary_response("session@example.com", 200, br#"{"code":0,"data":null}"#).is_err());
+        assert!(parse_summary_response("session@example.com", 500, b"error").is_err());
+    }
+
+    // Group 7: Key create parsing & secret redaction
+    #[test]
+    fn parses_key_create_responses_and_redacts_secrets_in_debug() {
+        for (payload, expected) in [
+            (
+                br#"{"code":0,"data":{"secret":"kvx_secret_123"}}"#.as_slice(),
+                "kvx_secret_123",
+            ),
+            (
+                br#"{"code":0,"data":{"apiKey":"kvx_apikey_456"}}"#.as_slice(),
+                "kvx_apikey_456",
+            ),
+            (
+                br#"{"code":0,"data":{"key":"kvx_key_789"}}"#.as_slice(),
+                "kvx_key_789",
+            ),
+        ] {
+            let result = parse_key_create_response(201, payload).unwrap();
+            assert_eq!(result, KeyCreateFetch::Created(expected.into()));
+            let debug_out = format!("{result:?}");
+            assert!(!debug_out.contains("kvx_"));
+            assert!(debug_out.contains("[REDACTED]"));
+        }
+
+        assert_eq!(
+            parse_key_create_response(401, b"").unwrap(),
+            KeyCreateFetch::Unauthorized
+        );
+        assert!(parse_key_create_response(200, br#"{"code":0,"data":{"secret":""}}"#).is_err());
+        assert!(
+            parse_key_create_response(200, br#"{"code":0,"data":{"secret":"bad key with space"}}"#)
+                .is_err()
+        );
+        assert!(parse_key_create_response(200, br#"{"code":0,"data":{}}"#).is_err());
+        assert!(parse_key_create_response(500, br#"{"message":"boom"}"#).is_err());
+
+        let session = AccountSession {
+            access_token: "super_secret_access_token".into(),
+            refresh_token: "super_secret_refresh_token".into(),
+            email: "alice@example.com".into(),
+        };
+        let session_debug = format!("{session:?}");
+        assert!(session_debug.contains("alice@example.com"));
+        assert!(!session_debug.contains("super_secret_access_token"));
+        assert!(!session_debug.contains("super_secret_refresh_token"));
+        assert!(session_debug.contains("[REDACTED]"));
+    }
+}

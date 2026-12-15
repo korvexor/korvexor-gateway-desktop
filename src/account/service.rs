@@ -5,6 +5,7 @@ use super::{
 };
 use crate::desktop::{Action, Client, Desktop, Status};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const SANDBOX_VERIFY_CODE: &str = "123456";
@@ -317,6 +318,8 @@ pub struct AccountService<B, S> {
     backend: B,
     store: S,
     refresh_lock: Mutex<()>,
+    store_lock: Mutex<()>,
+    session_epoch: AtomicU64,
 }
 
 pub type SandboxAccountService = AccountService<SandboxAccountBackend, MemorySessionStore>;
@@ -351,21 +354,48 @@ impl<B: AccountBackend, S: SessionStore> AccountService<B, S> {
             backend,
             store,
             refresh_lock: Mutex::new(()),
+            store_lock: Mutex::new(()),
+            session_epoch: AtomicU64::new(0),
         }
     }
 
+    fn save_new_session(&self, session: &AccountSession) -> Result<(), String> {
+        let _store = self
+            .store_lock
+            .lock()
+            .map_err(|_| "账号状态同步不可用".to_string())?;
+        self.session_epoch.fetch_add(1, Ordering::AcqRel);
+        self.store.save_session(session)
+    }
+
     fn refresh_once(&self, stale: &AccountSession) -> Result<RefreshOutcome, String> {
-        let _guard = self
+        let _refresh = self
             .refresh_lock
             .lock()
             .map_err(|_| "账号状态同步不可用".to_string())?;
-        if let Some(current) = self.store.read_session()?
-            && !current.access_token.is_empty()
-            && current.access_token != stale.access_token
-        {
-            return Ok(RefreshOutcome::Refreshed(current));
+        let epoch = {
+            let _store = self
+                .store_lock
+                .lock()
+                .map_err(|_| "账号状态同步不可用".to_string())?;
+            let epoch = self.session_epoch.load(Ordering::Acquire);
+            let Some(current) = self.store.read_session()? else {
+                return Ok(RefreshOutcome::SignedOut);
+            };
+            if !current.access_token.is_empty() && current.access_token != stale.access_token {
+                return Ok(RefreshOutcome::Refreshed(current));
+            }
+            epoch
+        };
+        let refreshed = self.backend.refresh(&stale.email, &stale.refresh_token)?;
+        let _store = self
+            .store_lock
+            .lock()
+            .map_err(|_| "账号状态同步不可用".to_string())?;
+        if self.session_epoch.load(Ordering::Acquire) != epoch {
+            return Ok(RefreshOutcome::SignedOut);
         }
-        match self.backend.refresh(&stale.email, &stale.refresh_token)? {
+        match refreshed {
             RefreshFetch::Refreshed(new_session) => {
                 self.store.save_session(&new_session)?;
                 Ok(RefreshOutcome::Refreshed(new_session))
@@ -400,8 +430,8 @@ impl<B: AccountBackend, S: SessionStore> AccountService<B, S> {
 
     fn fetch_summary_best_effort(&self, session: &AccountSession) -> AccountSummary {
         match self.summary_for_session(session) {
-            Ok(summary) if summary.signed_in => summary,
-            _ => AccountSummary::basic_fallback(&session.email),
+            Ok(summary) => summary,
+            Err(_) => AccountSummary::basic_fallback(&session.email),
         }
     }
 
@@ -417,7 +447,7 @@ impl<B: AccountBackend, S: SessionStore> AccountService<B, S> {
         let password = validate_password(password)?;
         match self.backend.register_personal(&email, password)? {
             ParsedRegister::Authenticated(session) => {
-                self.store.save_session(&session)?;
+                self.save_new_session(&session)?;
                 let summary = self.fetch_summary_best_effort(&session);
                 Ok(RegisterResponse {
                     status: "signed_in".into(),
@@ -452,7 +482,7 @@ impl<B: AccountBackend, S: SessionStore> AccountService<B, S> {
         let email = validate_email(email)?;
         let code = validate_verify_code(code)?;
         let session = self.backend.verify_email(&email, &code)?;
-        self.store.save_session(&session)?;
+        self.save_new_session(&session)?;
         Ok(self.fetch_summary_best_effort(&session))
     }
 
@@ -468,7 +498,7 @@ impl<B: AccountBackend, S: SessionStore> AccountService<B, S> {
         }
         match self.backend.login(&email, password)? {
             ParsedLogin::Authenticated(session) => {
-                self.store.save_session(&session)?;
+                self.save_new_session(&session)?;
                 let summary = self.fetch_summary_best_effort(&session);
                 Ok(LoginResponse {
                     status: "signed_in".into(),
@@ -506,7 +536,14 @@ impl<B: AccountBackend, S: SessionStore> AccountService<B, S> {
     }
 
     pub fn logout(&self) -> Result<AccountSummary, String> {
-        self.store.clear_session()?;
+        {
+            let _store = self
+                .store_lock
+                .lock()
+                .map_err(|_| "账号状态同步不可用".to_string())?;
+            self.session_epoch.fetch_add(1, Ordering::AcqRel);
+            self.store.clear_session()?;
+        }
         Ok(AccountSummary::signed_out())
     }
 
@@ -577,26 +614,61 @@ impl<B: AccountBackend, S: SessionStore> AccountService<B, S> {
         };
 
         let mut applied = Vec::with_capacity(targets.len());
+        let mut succeeded = 0usize;
+        let single_target = client.is_some();
+
         for target in targets {
-            let secret = self.issue_gateway_api_key(client_key_label(target))?;
-            let action = apply_client(target, &secret)?;
-            drop(secret);
-            applied.push(AutoApplyItem {
-                client: target,
-                state: action.state.to_owned(),
-                message: action.message,
-                profile_path: action.profile_path,
-            });
+            let result = (|| -> Result<Action, String> {
+                let secret = self.issue_gateway_api_key(client_key_label(target))?;
+                let action = apply_client(target, &secret)?;
+                drop(secret);
+                Ok(action)
+            })();
+            match result {
+                Ok(action) => {
+                    succeeded += 1;
+                    applied.push(AutoApplyItem {
+                        client: target,
+                        state: action.state.to_owned(),
+                        message: action.message,
+                        profile_path: action.profile_path,
+                    });
+                }
+                Err(error) if single_target => return Err(error),
+                Err(error) => {
+                    applied.push(AutoApplyItem {
+                        client: target,
+                        state: "error".into(),
+                        message: error,
+                        profile_path: None,
+                    });
+                }
+            }
+        }
+
+        if succeeded == 0 {
+            if applied.len() == 1 {
+                return Err(applied.pop().expect("single failed item").message);
+            }
+            let summary_err = applied
+                .iter()
+                .map(|item| format!("{}: {}", item.client.id(), item.message))
+                .collect::<Vec<_>>()
+                .join("；");
+            return Err(summary_err);
         }
 
         let summary = match self.store.read_session()? {
             Some(session) => self.fetch_summary_best_effort(&session),
             None => AccountSummary::signed_out(),
         };
+        let failed = applied.len() - succeeded;
         let message = if applied.len() == 1 {
             applied[0].message.clone()
-        } else {
+        } else if failed == 0 {
             format!("已完成 {} 个客户端的自动配置", applied.len())
+        } else {
+            format!("部分客户端已自动配置，另有 {failed} 个客户端未完成")
         };
 
         Ok(AutoApplyOutcome {

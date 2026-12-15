@@ -21,11 +21,13 @@
       <img class="mark" src="assets/gateway-logo.png" width="32" height="32" alt="" draggable="false">
       <h1>Korvexor Gateway</h1>
     </div>
-    <div class="release-actions" role="group" aria-label="官网和版本">
-      <button class="quiet" data-action="open_website">官网 <span aria-hidden="true">↗</span></button>
-      <button id="app-version" class="quiet version" data-action="check_update" title="检查更新" disabled></button>
-      <button class="primary" data-action="install_update" hidden>更新</button>
-      <button class="quiet" data-action="cancel_update" hidden>取消更新</button>
+    <div class="release-actions" role="group" aria-label="账号、控制台和版本">
+      <button id="account-trigger" class="account-pill" type="button" data-action="open_account"><span>登录 / 注册</span></button>
+      <button class="quiet" type="button" data-action="open_console">控制台 ↗</button>
+      <button class="quiet" type="button" data-action="open_website">官网 <span aria-hidden="true">↗</span></button>
+      <button id="app-version" class="quiet version" type="button" data-action="check_update" title="检查更新" disabled></button>
+      <button class="primary" type="button" data-action="install_update" hidden>更新</button>
+      <button class="quiet" type="button" data-action="cancel_update" hidden>取消更新</button>
     </div>
     <div class="window-controls" role="group" aria-label="窗口控制">
       <button class="window-button minimize" data-action="minimize_window" aria-label="最小化" title="最小化"></button>
@@ -34,6 +36,18 @@
   </header>
 
   <main>
+    <section id="onboarding-bar" class="onboarding-bar" data-tone="promo" aria-live="polite">
+      <div class="onboarding-copy">
+        <strong id="onboarding-title" class="onboarding-title"></strong>
+        <span id="onboarding-sub" class="onboarding-sub"></span>
+      </div>
+      <div id="onboarding-actions" class="onboarding-actions">
+        <button class="primary" type="button" data-action="onboarding_primary"></button>
+        <button class="secondary" type="button" data-action="onboarding_secondary"></button>
+        <button class="quiet" type="button" data-action="onboarding_tertiary" hidden></button>
+      </div>
+    </section>
+
     <section class="clients" aria-label="官方客户端">
       <article data-client="codex" data-name="Codex">
         <div class="client-heading">
@@ -94,7 +108,122 @@
         <button type="button" class="quiet" data-action="cancel_key_edit">取消</button>
         <button type="submit" class="primary" id="key-submit" aria-describedby="key-hint">确认</button>
       </div>
+      <div id="editor-account-bar" class="editor-account-bar">
+        <span id="editor-account-text">没有 API Key？</span>
+        <button class="link-action" type="button" data-action="editor_quick_register">邮箱快速注册并自动获取</button>
+        <button class="link-action" type="button" data-action="editor_auto_apply" hidden>用当前账号自动生成 Key</button>
+      </div>
     </form>
+  </dialog>
+
+  <dialog id="account-dialog" aria-labelledby="account-dialog-title">
+    <div class="dialog-header">
+      <h2 id="account-dialog-title">Korvexor 账号</h2>
+      <button class="quiet" type="button" data-action="close_account" aria-label="关闭">关闭</button>
+    </div>
+
+    <div id="account-tabs" class="account-tabs" role="tablist" aria-label="账号操作">
+      <button class="account-tab" type="button" role="tab" data-action="account_tab_register" aria-selected="true">邮箱快速注册</button>
+      <button class="account-tab" type="button" role="tab" data-action="account_tab_login" aria-selected="false">邮箱登录</button>
+    </div>
+
+    <p id="account-error" class="account-error" role="alert"></p>
+
+    <form id="account-register-form" class="account-form" data-account-form="register">
+      <div class="account-field">
+        <label for="account-register-email">邮箱地址</label>
+        <input id="account-register-email" type="email" autocomplete="email" placeholder="you@example.com" required>
+      </div>
+      <div class="account-field">
+        <label for="account-register-password">设置密码</label>
+        <input id="account-register-password" type="password" autocomplete="new-password" minlength="8" placeholder="至少 8 位密码" required>
+        <p class="account-field-hint">至少 8 位密码，注册即领 10 万免费体验 Token</p>
+      </div>
+      <div id="account-email-exists-row" class="account-inline-row" hidden>
+        <span>该邮箱已注册</span>
+        <button class="link-action" type="button" data-action="account_switch_login" hidden>直接去登录</button>
+      </div>
+      <div class="dialog-actions">
+        <button class="quiet" type="button" data-action="close_account">取消</button>
+        <button class="primary" type="submit" id="account-register-submit">发送验证码并注册</button>
+      </div>
+    </form>
+
+    <form id="account-verify-form" class="account-form" data-account-form="verify" hidden>
+      <div class="account-inline-row">
+        <span>验证码已发送至 <strong id="account-verify-email"></strong></span>
+        <button class="link-action" type="button" data-action="account_back_register">修改邮箱</button>
+      </div>
+      <div class="account-field">
+        <label for="account-verify-code">6 位邮箱验证码</label>
+        <input id="account-verify-code" class="code-input" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="000000" required>
+      </div>
+      <div class="account-inline-row">
+        <span id="account-verify-hint">未收到验证码？</span>
+        <button id="account-resend" class="link-action" type="button" data-action="account_resend">重新发送验证码</button>
+      </div>
+      <div class="dialog-actions">
+        <button class="quiet" type="button" data-action="account_back_register">返回</button>
+        <button class="primary" type="submit" id="account-verify-submit">验证并登录</button>
+      </div>
+    </form>
+
+    <form id="account-login-form" class="account-form" data-account-form="login" hidden>
+      <div class="account-field">
+        <label for="account-login-email">邮箱地址</label>
+        <input id="account-login-email" type="email" autocomplete="email" placeholder="you@example.com" required>
+      </div>
+      <div class="account-field">
+        <label for="account-login-password">密码</label>
+        <input id="account-login-password" type="password" autocomplete="current-password" required>
+      </div>
+      <div id="account-turnstile" class="turnstile-notice" hidden>
+        <p id="account-turnstile-message">当前需要安全人机验证，请在浏览器完成登录。</p>
+        <div>
+          <button class="primary" type="button" data-action="open_web_login">去网页登录 ↗</button>
+        </div>
+      </div>
+      <div class="dialog-actions">
+        <button class="quiet" type="button" data-action="close_account">取消</button>
+        <button class="primary" type="submit" id="account-login-submit">登录</button>
+      </div>
+    </form>
+
+    <section id="account-profile-panel" hidden>
+      <div class="account-profile-grid">
+        <div class="account-stat">
+          <span class="account-stat-label">账号邮箱</span>
+          <span id="account-profile-email" class="account-stat-value"></span>
+        </div>
+        <div class="account-stat">
+          <span class="account-stat-label">工作区</span>
+          <span id="account-profile-workspace" class="account-stat-value"></span>
+        </div>
+        <div class="account-stat">
+          <span class="account-stat-label">套餐方案</span>
+          <span id="account-profile-tier" class="account-stat-value"></span>
+        </div>
+        <div class="account-stat">
+          <span class="account-stat-label">近 30 天用量 / AST 省钱</span>
+          <span id="account-profile-usage" class="account-stat-value"></span>
+        </div>
+      </div>
+      <div id="account-trial-meter" class="trial-meter" hidden>
+        <div class="trial-meter-header">
+          <span>体验包余量</span>
+          <strong id="account-trial-text"></strong>
+        </div>
+        <div class="trial-meter-track">
+          <div id="account-trial-fill" class="trial-meter-fill"></div>
+        </div>
+      </div>
+      <div class="dialog-actions account-profile-actions">
+        <button class="primary" type="button" data-action="open_console">打开控制台 ↗</button>
+        <button class="secondary" type="button" data-action="open_upgrade">升级 / 绑自有 Key ↗</button>
+        <button class="quiet" type="button" data-action="account_refresh">刷新状态</button>
+        <button class="quiet" type="button" data-action="account_logout">退出登录</button>
+      </div>
+    </section>
   </dialog>
 
   <dialog id="client-status" aria-labelledby="client-status-title" aria-describedby="client-status-detail">

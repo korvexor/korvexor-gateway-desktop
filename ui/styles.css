@@ -54,13 +54,14 @@ body {
 .mark { display: block; object-fit: contain; }
 h1 { margin: 0; font-size: 16.5px; font-weight: 650; letter-spacing: -0.01em; color: var(--ink); white-space: nowrap; }
 .release-actions, .window-controls { display: flex; flex: none; align-items: center; gap: 4px; }
+.release-actions .quiet { padding: 4px 7px; font-size: 12.5px; }
 .window-controls { border-left: 1px solid var(--border); padding-left: 8px; }
 .version { font-variant-numeric: tabular-nums; color: var(--muted); }
 .version:empty { display: none; }
 
 .account-pill {
   min-height: 28px;
-  max-width: 156px;
+  max-width: 144px;
   padding: 3px 11px;
   border: 1px solid var(--border);
   border-radius: 999px;
@@ -138,6 +139,9 @@ main {
   border-color: var(--border);
   color: #475569;
 }
+.onboarding-bar[data-tone="muted"] .onboarding-sub {
+  color: #475569;
+}
 .onboarding-copy {
   display: flex;
   flex-direction: column;
@@ -207,7 +211,7 @@ h2 { margin: 0; font-size: 16.5px; font-weight: 650; color: var(--ink); }
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--surface-2);
-  color: var(--muted);
+  color: #475569;
   font-size: 12px;
   font-weight: 550;
 }
@@ -315,6 +319,7 @@ button:disabled { opacity: .48; cursor: default; }
 .client-note span, .app-status p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .client-note:disabled { opacity: 1; }
 .client-note[data-error], .message[data-error], #key-error { color: var(--error-ink); }
+.client-note[data-error]:hover:enabled { color: var(--error-ink); }
 
 .window-button { position: relative; width: 32px; padding: 0; border-color: transparent; background: transparent; color: var(--muted); }
 .window-button:hover:enabled { background: var(--surface-2); border-color: transparent; color: var(--ink); }
@@ -385,6 +390,7 @@ input:read-only { background: var(--surface-2); color: #334155; }
 input::placeholder { color: #94a3b8; }
 .dialog-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 15px; }
+.account-profile-actions { flex-wrap: wrap; }
 
 .editor-account-bar {
   display: flex;
@@ -419,11 +425,11 @@ input::placeholder { color: #94a3b8; }
   border: 1px solid transparent;
   border-radius: 6px;
   background: transparent;
-  color: var(--muted);
+  color: #475569;
   font-size: 13px;
   font-weight: 550;
 }
-.account-tab:hover:enabled {
+.account-tab:not([aria-selected="true"]):hover:enabled {
   background: rgb(255 255 255 / 0.65);
   border-color: transparent;
   color: var(--ink);
@@ -440,6 +446,7 @@ input::placeholder { color: #94a3b8; }
   flex-direction: column;
   gap: 10px;
 }
+#account-verify-form { margin-top: 12px; }
 .account-field {
   display: flex;
   flex-direction: column;
@@ -554,7 +561,7 @@ input::placeholder { color: #94a3b8; }
   color: var(--muted);
 }
 .account-error {
-  margin: 0;
+  margin: 0 0 10px;
   padding: 8px 10px;
   border: 1px solid var(--error-border);
   border-radius: 7px;

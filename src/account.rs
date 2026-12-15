@@ -509,7 +509,7 @@ fn is_verify_required(status: u16, meta: &ErrorMeta) -> bool {
     .any(|needle| text.contains(needle))
 }
 
-fn is_valid_token(token: &str) -> bool {
+pub(crate) fn is_valid_token(token: &str) -> bool {
     !token.is_empty() && token.chars().all(|c| c.is_ascii_graphic())
 }
 

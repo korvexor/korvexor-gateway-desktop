@@ -1237,6 +1237,51 @@ where
     }
 }
 
+#[cfg(any(
+    test,
+    all(
+        feature = "live",
+        any(windows, target_os = "macos"),
+        not(debug_assertions)
+    )
+))]
+fn write_account_session_atomic<T: Copy, R, W>(
+    slots: [T; 3],
+    session: &crate::account::AccountSession,
+    mut read: R,
+    mut write: W,
+) -> Result<(), String>
+where
+    R: FnMut(T) -> Result<Option<String>, String>,
+    W: FnMut(T, Option<&str>) -> Result<(), String>,
+{
+    let access = session.access_token.trim();
+    let refresh = session.refresh_token.trim();
+    if access.is_empty() || refresh.is_empty() {
+        return Err("无法保存不完整的账号凭据".into());
+    }
+    let email = session.email.trim();
+    let targets: [(T, Option<&str>); 3] = [
+        (slots[0], Some(refresh)),
+        (slots[1], (!email.is_empty()).then_some(email)),
+        (slots[2], Some(access)),
+    ];
+    let prior: [Option<String>; 3] = [
+        read(slots[0]).ok().flatten(),
+        read(slots[1]).ok().flatten(),
+        read(slots[2]).ok().flatten(),
+    ];
+    for (index, &(slot, value)) in targets.iter().enumerate() {
+        if let Err(error) = write(slot, value) {
+            for rollback in (0..index).rev() {
+                let _ = write(slots[rollback], prior[rollback].as_deref());
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(all(
     feature = "live",
     any(windows, target_os = "macos"),
@@ -1262,19 +1307,16 @@ pub fn read_account_session() -> Result<Option<crate::account::AccountSession>, 
     not(debug_assertions)
 ))]
 pub fn save_account_session(session: &crate::account::AccountSession) -> Result<(), String> {
-    let access = session.access_token.trim();
-    let refresh = session.refresh_token.trim();
-    if access.is_empty() || refresh.is_empty() {
-        return Err("无法保存不完整的账号凭据".into());
-    }
-    let email = session.email.trim();
-    credentials::set_account_slot(credentials::AccountSlot::Access, Some(access))?;
-    credentials::set_account_slot(credentials::AccountSlot::Refresh, Some(refresh))?;
-    credentials::set_account_slot(
-        credentials::AccountSlot::Email,
-        (!email.is_empty()).then_some(email),
-    )?;
-    Ok(())
+    write_account_session_atomic(
+        [
+            credentials::AccountSlot::Refresh,
+            credentials::AccountSlot::Email,
+            credentials::AccountSlot::Access,
+        ],
+        session,
+        credentials::read_account_slot,
+        credentials::set_account_slot,
+    )
 }
 
 #[cfg(all(
@@ -1654,5 +1696,164 @@ mod tests {
             .is_ok()
         );
         assert_eq!(ok_attempted, vec!["access", "refresh", "email"]);
+    }
+
+    #[test]
+    fn write_account_session_atomic_writes_in_order_and_rejects_incomplete_sessions() {
+        use std::collections::HashMap;
+
+        let store: RefCell<HashMap<&str, String>> = RefCell::default();
+        let mut write_order = Vec::new();
+
+        let incomplete = crate::account::AccountSession {
+            access_token: "  ".into(),
+            refresh_token: "ref_1".into(),
+            email: "alice@example.com".into(),
+        };
+        assert!(
+            write_account_session_atomic(
+                ["refresh", "email", "access"],
+                &incomplete,
+                |slot| Ok(store.borrow().get(slot).cloned()),
+                |slot, value| {
+                    write_order.push(slot);
+                    match value {
+                        Some(v) => {
+                            store.borrow_mut().insert(slot, v.to_owned());
+                        }
+                        None => {
+                            store.borrow_mut().remove(slot);
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .is_err()
+        );
+        assert!(write_order.is_empty());
+        assert!(store.borrow().is_empty());
+
+        let valid = crate::account::AccountSession {
+            access_token: " acc_1 ".into(),
+            refresh_token: " ref_1 ".into(),
+            email: " alice@example.com ".into(),
+        };
+        write_account_session_atomic(
+            ["refresh", "email", "access"],
+            &valid,
+            |slot| Ok(store.borrow().get(slot).cloned()),
+            |slot, value| {
+                write_order.push(slot);
+                match value {
+                    Some(v) => {
+                        store.borrow_mut().insert(slot, v.to_owned());
+                    }
+                    None => {
+                        store.borrow_mut().remove(slot);
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(write_order, vec!["refresh", "email", "access"]);
+        let snapshot = store.borrow();
+        assert_eq!(snapshot.get("refresh").map(String::as_str), Some("ref_1"));
+        assert_eq!(
+            snapshot.get("email").map(String::as_str),
+            Some("alice@example.com")
+        );
+        assert_eq!(snapshot.get("access").map(String::as_str), Some("acc_1"));
+    }
+
+    #[test]
+    fn write_account_session_atomic_rolls_back_fresh_save_on_partial_failure() {
+        use std::collections::HashMap;
+
+        for fail_on in ["email", "access"] {
+            let store: RefCell<HashMap<&str, String>> = RefCell::default();
+            let session = crate::account::AccountSession {
+                access_token: "acc_new".into(),
+                refresh_token: "ref_new".into(),
+                email: "alice@example.com".into(),
+            };
+            let result = write_account_session_atomic(
+                ["refresh", "email", "access"],
+                &session,
+                |slot| Ok(store.borrow().get(slot).cloned()),
+                |slot, value| {
+                    if slot == fail_on && value.is_some() {
+                        return Err(format!("boom on {slot}"));
+                    }
+                    match value {
+                        Some(v) => {
+                            store.borrow_mut().insert(slot, v.to_owned());
+                        }
+                        None => {
+                            store.borrow_mut().remove(slot);
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            assert_eq!(result.unwrap_err(), format!("boom on {fail_on}"));
+            assert!(
+                store.borrow().is_empty(),
+                "fresh save failure on {fail_on} must leave no orphan slots, got {:?}",
+                store.borrow()
+            );
+        }
+    }
+
+    #[test]
+    fn write_account_session_atomic_restores_prior_values_on_overwrite_failure() {
+        use std::collections::HashMap;
+
+        for fail_on in ["email", "access"] {
+            let store = RefCell::new(HashMap::from([
+                ("refresh", "ref_old".to_owned()),
+                ("email", "old@example.com".to_owned()),
+                ("access", "acc_old".to_owned()),
+            ]));
+            let next_session = crate::account::AccountSession {
+                access_token: "acc_new".into(),
+                refresh_token: "ref_new".into(),
+                email: "new@example.com".into(),
+            };
+            let result = write_account_session_atomic(
+                ["refresh", "email", "access"],
+                &next_session,
+                |slot| Ok(store.borrow().get(slot).cloned()),
+                |slot, value| {
+                    if slot == fail_on
+                        && value
+                            == Some(if fail_on == "email" {
+                                "new@example.com"
+                            } else {
+                                "acc_new"
+                            })
+                    {
+                        return Err(format!("boom on {slot}"));
+                    }
+                    match value {
+                        Some(v) => {
+                            store.borrow_mut().insert(slot, v.to_owned());
+                        }
+                        None => {
+                            store.borrow_mut().remove(slot);
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            assert_eq!(result.unwrap_err(), format!("boom on {fail_on}"));
+            let snapshot = store.borrow();
+            assert_eq!(snapshot.get("refresh").map(String::as_str), Some("ref_old"));
+            assert_eq!(
+                snapshot.get("email").map(String::as_str),
+                Some("old@example.com")
+            );
+            assert_eq!(snapshot.get("access").map(String::as_str), Some("acc_old"));
+        }
     }
 }

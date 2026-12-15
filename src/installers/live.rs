@@ -3,16 +3,16 @@ use super::downloads::{
 };
 use super::transfer::{
     CANCELLED_ERROR, MAX_CONSECUTIVE_FAILURES, MAX_DOWNLOAD_DURATION, MAX_TOKEN_RENEWALS,
-    backoff_delay,
+    backoff_delay, sleep_interruptible,
 };
 use super::{InstallerGrant, SavedInstaller, extract_codex_bundle, verify_installer_bytes};
 use crate::desktop::Client;
 use crate::gateway::{GATEWAY_ROOT, validate_key};
+use reqwest::blocking::{Client as Http, Response};
 use reqwest::header::{CONTENT_RANGE, RANGE};
-use reqwest::{Client as Http, Response};
 use serde::Deserialize;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,7 +29,10 @@ mod platform;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+const AUTH_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_AUTH_BYTES: usize = 32 * 1024;
+const AUTH_READ_BUFFER_BYTES: usize = 8 * 1024;
+const DOWNLOAD_READ_BUFFER_BYTES: usize = 64 * 1024;
 
 #[derive(Deserialize)]
 struct Authorization {
@@ -37,23 +40,21 @@ struct Authorization {
     data: Option<InstallerGrant>,
 }
 
-fn http(total_timeout: Option<Duration>) -> Result<Http, String> {
-    let mut builder = Http::builder()
+fn http(io_timeout: Duration) -> Result<Http, String> {
+    // reqwest::blocking::ClientBuilder::timeout bounds request headers and each Response::read()
+    // call (there is no separate read_timeout on blocking::ClientBuilder).
+    Http::builder()
         .https_only(true)
         .no_proxy()
         .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(READ_TIMEOUT)
+        .timeout(io_timeout)
         .tcp_keepalive(TCP_KEEPALIVE)
-        .redirect(reqwest::redirect::Policy::none());
-    if let Some(timeout) = total_timeout {
-        builder = builder.timeout(timeout);
-    }
-    builder
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| "无法建立安全下载连接".into())
 }
 
-async fn authorization(client: Client, key: &str) -> Result<InstallerGrant, String> {
+fn authorization(client: Client, key: &str) -> Result<InstallerGrant, String> {
     validate_key(key)?;
     let platform = if cfg!(windows) { "windows" } else { "macos" };
     let arch = match std::env::consts::ARCH {
@@ -66,28 +67,35 @@ async fn authorization(client: Client, key: &str) -> Result<InstallerGrant, Stri
         "platform": platform,
         "arch": arch,
     });
-    let mut response = http(Some(Duration::from_secs(20)))?
+    let deadline = Instant::now() + AUTH_TIMEOUT;
+    let mut response = http(AUTH_TIMEOUT)?
         .post(format!("{GATEWAY_ROOT}/v1/desktop/download-authorizations"))
         .bearer_auth(key)
         .header("Content-Type", "application/json")
         .body(request.to_string())
         .send()
-        .await
         .map_err(|_| "无法连接 Gateway 下载授权服务，请检查网络或代理设置")?;
     let status = response.status().as_u16();
     if !matches!(status, 200 | 201) {
         return Err(super::installer_authorization_failure(status).into());
     }
     let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| "Gateway 下载授权响应无效")?
-    {
-        if body.len() + chunk.len() > MAX_AUTH_BYTES {
-            return Err("Gateway 下载授权响应无效".into());
+    let mut buffer = [0u8; AUTH_READ_BUFFER_BYTES];
+    loop {
+        if Instant::now() >= deadline {
+            return Err("无法连接 Gateway 下载授权服务，请检查网络或代理设置".into());
         }
-        body.extend_from_slice(&chunk);
+        match response.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                if body.len() + count > MAX_AUTH_BYTES {
+                    return Err("Gateway 下载授权响应无效".into());
+                }
+                body.extend_from_slice(&buffer[..count]);
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return Err("Gateway 下载授权响应无效".into()),
+        }
     }
     let authorization: Authorization =
         serde_json::from_slice(&body).map_err(|_| "Gateway 下载授权响应无效")?;
@@ -99,18 +107,9 @@ async fn authorization(client: Client, key: &str) -> Result<InstallerGrant, Stri
     Ok(grant)
 }
 
-async fn sleep_interruptible(duration: Duration, cancel: &Arc<AtomicBool>) -> Result<(), String> {
-    let cancel = Arc::clone(cancel);
-    tauri::async_runtime::spawn_blocking(move || {
-        super::transfer::sleep_interruptible(duration, &cancel)
-    })
-    .await
-    .map_err(|_| "下载等待异常中断")?
-}
-
 /// Download, verify, and atomically publish the installer on the target download volume
 /// with a single on-disk hash pass and no extra cross-volume copies.
-pub async fn download_installer(
+pub fn download_installer(
     client: Client,
     key: &str,
     downloads: &Path,
@@ -121,7 +120,7 @@ pub async fn download_installer(
         return Err(CANCELLED_ERROR.into());
     }
     progress("authorizing", 0, None);
-    let mut grant = authorization(client, key).await?;
+    let mut grant = authorization(client, key)?;
     if cancel.load(Ordering::Acquire) {
         return Err(CANCELLED_ERROR.into());
     }
@@ -134,13 +133,14 @@ pub async fn download_installer(
         staging.path().join(&grant.filename)
     };
     let mut file = File::create(&staged_download).map_err(|_| "无法创建安装包")?;
-    // Per-socket read_timeout (30s) bounds stalled reads; deadline bounds total duration (1h).
-    let fetch = http(None)?;
+    // Per-operation timeout (READ_TIMEOUT = 30s) bounds stalled reads; deadline bounds total duration (1h).
+    let fetch = http(READ_TIMEOUT)?;
     let total_size = grant.size_bytes;
     let deadline = Instant::now() + MAX_DOWNLOAD_DURATION;
     let mut received = 0u64;
     let mut consecutive_failures = 0usize;
     let mut renewals = 0usize;
+    let mut buffer = [0u8; DOWNLOAD_READ_BUFFER_BYTES];
     progress("downloading", 0, Some(total_size));
 
     while received < total_size {
@@ -157,31 +157,31 @@ pub async fn download_installer(
         if received > 0 {
             request = request.header(RANGE, format!("bytes={received}-"));
         }
-        let mut response = match request.send().await {
+        let mut response = match request.send() {
             Ok(response) => response,
             Err(_) => {
                 consecutive_failures += 1;
                 if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
                     return Err("安装包下载多次中断，请检查网络或代理设置后重新下载".into());
                 }
-                sleep_interruptible(backoff_delay(consecutive_failures), &cancel).await?;
+                sleep_interruptible(backoff_delay(consecutive_failures), &cancel)?;
                 continue;
             }
         };
         match response.status().as_u16() {
-            502 | 503 | 504 => {
+            502..=504 => {
                 consecutive_failures += 1;
                 if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
                     return Err("安装包下载多次中断，请检查网络后重新下载".into());
                 }
-                sleep_interruptible(backoff_delay(consecutive_failures), &cancel).await?;
+                sleep_interruptible(backoff_delay(consecutive_failures), &cancel)?;
                 continue;
             }
             401 | 403 => {
                 if renewals >= MAX_TOKEN_RENEWALS {
                     return Err("下载授权续期次数已达上限，请重新下载".into());
                 }
-                let refreshed = authorization(client, key).await?;
+                let refreshed = authorization(client, key)?;
                 if !grant.same_artifact(&refreshed) {
                     return Err("下载目录已更新，已停止混用文件，请重新下载".into());
                 }
@@ -197,30 +197,36 @@ pub async fn download_installer(
             if cancel.load(Ordering::Acquire) {
                 return Err(CANCELLED_ERROR.into());
             }
-            match response.chunk().await {
-                Ok(Some(chunk)) => {
-                    let count = chunk.len() as u64;
-                    if received + chunk_total + count > total_size {
+            if Instant::now() >= deadline {
+                return Err("安装包下载超时，请检查网络后重新下载".into());
+            }
+            match response.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    let count_u64 = count as u64;
+                    if received + chunk_total + count_u64 > total_size {
                         return Err("下载内容超出授权的长度".into());
                     }
-                    file.write_all(&chunk).map_err(|_| "无法写入安装包")?;
-                    chunk_total += count;
+                    file.write_all(&buffer[..count])
+                        .map_err(|_| "无法写入安装包")?;
+                    chunk_total += count_u64;
                     progress("downloading", received + chunk_total, Some(total_size));
                 }
-                Ok(None) | Err(_) => break,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
             }
         }
         received += chunk_total;
         if received < total_size {
             if chunk_total > 0 {
                 consecutive_failures = 0;
-                sleep_interruptible(Duration::from_millis(250), &cancel).await?;
+                sleep_interruptible(Duration::from_millis(250), &cancel)?;
             } else {
                 consecutive_failures += 1;
                 if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
                     return Err("安装包下载多次中断，请检查网络后重新下载".into());
                 }
-                sleep_interruptible(backoff_delay(consecutive_failures), &cancel).await?;
+                sleep_interruptible(backoff_delay(consecutive_failures), &cancel)?;
             }
         }
     }
@@ -231,41 +237,37 @@ pub async fn download_installer(
     drop(file);
     progress("verifying", total_size, Some(total_size));
 
-    let product = client.id().to_owned();
+    let product = client.id();
     let platform_name = if cfg!(windows) { "windows" } else { "macos" };
     let arch = match std::env::consts::ARCH {
         "x86_64" => "x64",
         "aarch64" => "arm64",
         _ => return Err("当前处理器架构暂不提供安装包".into()),
     };
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut options = File::options();
-        options.read(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            options.share_mode(1);
-        }
-        let verify_file = options
-            .open(&staged_download)
-            .map_err(|_| "无法锁定已下载文件")?;
-        verify_installer_bytes(verify_file, &grant)?;
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(1);
+    }
+    let verify_file = options
+        .open(&staged_download)
+        .map_err(|_| "无法锁定已下载文件")?;
+    verify_installer_bytes(verify_file, &grant)?;
 
-        if is_zip {
-            let (msix_path, license_path) = extract_codex_bundle(
-                File::open(&staged_download).map_err(|_| "无法读取离线包")?,
-                staging.path(),
-            )?;
-            let _ = fs::remove_file(&staged_download);
-            platform::verify_staged(&msix_path, Some(&license_path), &product, arch, &grant)?;
-            write_codex_instructions(staging.path())?;
-        } else {
-            platform::verify_staged(&staged_download, None, &product, arch, &grant)?;
-        }
-        publish_staging(staging, &root, &product, platform_name, arch, &grant)
-    })
-    .await
-    .map_err(|_| "安装包校验与保存任务异常结束")?
+    if is_zip {
+        let (msix_path, license_path) = extract_codex_bundle(
+            File::open(&staged_download).map_err(|_| "无法读取离线包")?,
+            staging.path(),
+        )?;
+        let _ = fs::remove_file(&staged_download);
+        platform::verify_staged(&msix_path, Some(&license_path), product, arch, &grant)?;
+        write_codex_instructions(staging.path())?;
+    } else {
+        platform::verify_staged(&staged_download, None, product, arch, &grant)?;
+    }
+    publish_staging(staging, &root, product, platform_name, arch, &grant)
 }
 
 fn response_matches(response: &Response, offset: u64, total: u64) -> Result<(), String> {

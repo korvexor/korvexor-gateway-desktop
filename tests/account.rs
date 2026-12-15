@@ -483,3 +483,287 @@ fn validate_external_url_rejects_evil_and_non_https_urls() {
         );
     }
 }
+
+#[test]
+fn auto_apply_none_preserves_partial_success_when_one_client_fails() {
+    let mut desktop = Desktop::sandbox().unwrap();
+    let backend = MockBackend::default();
+    let store = MemorySessionStore::with_session(AccountSession {
+        access_token: "acc_ok".into(),
+        refresh_token: "ref_ok".into(),
+        email: "partial@example.com".into(),
+    });
+
+    {
+        let mut s = backend.state();
+        s.key_create_responses
+            .push_back(Ok(KeyCreateFetch::Created("kvx_codex_partial_1111".into())));
+        s.key_create_responses
+            .push_back(Err("Claude 配额暂不可用".into()));
+        s.summary_responses.push_back(Ok(SummaryFetch::Ok(
+            trial_summary("partial@example.com", true),
+        )));
+    }
+
+    let service = AccountService::new(backend.clone(), store);
+    let outcome = service.auto_apply(&mut desktop, None).unwrap();
+    assert_eq!(outcome.applied.len(), 2);
+    assert_eq!(outcome.applied[0].client, Client::Codex);
+    assert_eq!(outcome.applied[0].state, "simulated");
+    assert_eq!(outcome.applied[1].client, Client::Claude);
+    assert_eq!(outcome.applied[1].state, "error");
+    assert_eq!(outcome.applied[1].message, "Claude 配额暂不可用");
+    assert!(outcome.applied[1].profile_path.is_none());
+    assert!(outcome.summary.signed_in);
+    assert!(outcome.summary.has_gateway_api_key);
+    assert_eq!(outcome.message, "部分客户端已自动配置，另有 1 个客户端未完成");
+
+    let status = desktop.status();
+    assert!(status.clients[0].configured);
+    assert!(!status.clients[1].configured);
+
+    backend
+        .state()
+        .key_create_responses
+        .push_back(Err("单目标签发失败".into()));
+    let single_err = service
+        .auto_apply(&mut desktop, Some(Client::Claude))
+        .unwrap_err();
+    assert_eq!(single_err, "单目标签发失败");
+
+    let mut fresh_desktop = Desktop::sandbox().unwrap();
+    {
+        let mut s = backend.state();
+        s.key_create_responses
+            .push_back(Err("Codex 签发失败".into()));
+        s.key_create_responses
+            .push_back(Err("Claude 签发失败".into()));
+    }
+    let all_failed = service.auto_apply(&mut fresh_desktop, None).unwrap_err();
+    assert!(all_failed.contains("Codex 签发失败"));
+    assert!(all_failed.contains("Claude 签发失败"));
+}
+
+#[test]
+fn cache_key_if_absent_preserves_existing_key_and_rejects_non_idle_transaction() {
+    let mut desktop = Desktop::sandbox().unwrap();
+
+    desktop
+        .cache_key_if_absent(Client::Codex, "first-cached-key")
+        .unwrap();
+    assert_eq!(
+        desktop.download_key(Client::Codex, None).unwrap(),
+        "first-cached-key"
+    );
+
+    desktop
+        .cache_key_if_absent(Client::Codex, "second-overwrite-key")
+        .unwrap();
+    assert_eq!(
+        desktop.download_key(Client::Codex, None).unwrap(),
+        "first-cached-key"
+    );
+
+    desktop
+        .apply(Client::Claude, "claude-active-key")
+        .unwrap();
+    let restore = desktop.restore(Client::Claude).unwrap();
+    assert_eq!(restore.state, "restore_confirmation");
+    assert!(desktop
+        .cache_key_if_absent(Client::Claude, "new-claude-key")
+        .is_err());
+    assert_eq!(
+        desktop.download_key(Client::Claude, None).unwrap(),
+        "claude-active-key"
+    );
+}
+
+#[test]
+fn double_401_stops_after_single_refresh_retry_without_looping() {
+    let backend = MockBackend::default();
+    let store = MemorySessionStore::with_session(AccountSession {
+        access_token: "acc_1".into(),
+        refresh_token: "ref_1".into(),
+        email: "loop@example.com".into(),
+    });
+    {
+        let mut s = backend.state();
+        s.summary_responses.push_back(Ok(SummaryFetch::Unauthorized));
+        s.refresh_responses.push_back(Ok(RefreshFetch::Refreshed(
+            AccountSession {
+                access_token: "acc_2".into(),
+                refresh_token: "ref_2".into(),
+                email: "loop@example.com".into(),
+            },
+        )));
+        s.summary_responses.push_back(Ok(SummaryFetch::Unauthorized));
+    }
+
+    let service = AccountService::new(backend.clone(), store.clone());
+    let summary_err = service.summary().unwrap_err();
+    assert_eq!(summary_err, "登录状态已过期，请重新登录");
+    {
+        let s = backend.state();
+        assert_eq!(s.summary_tokens, vec!["acc_1", "acc_2"]);
+        assert_eq!(s.refresh_tokens, vec!["ref_1"]);
+    }
+
+    {
+        let mut s = backend.state();
+        s.key_create_responses
+            .push_back(Ok(KeyCreateFetch::Unauthorized));
+        s.refresh_responses.push_back(Ok(RefreshFetch::Refreshed(
+            AccountSession {
+                access_token: "acc_3".into(),
+                refresh_token: "ref_3".into(),
+                email: "loop@example.com".into(),
+            },
+        )));
+        s.key_create_responses
+            .push_back(Ok(KeyCreateFetch::Unauthorized));
+    }
+
+    let key_err = service
+        .issue_gateway_api_key("Korvexor Desktop (Codex)")
+        .unwrap_err();
+    assert_eq!(key_err, "登录状态已过期，请重新登录");
+    {
+        let s = backend.state();
+        assert_eq!(
+            s.key_create_calls,
+            vec![
+                ("acc_2".to_owned(), "Korvexor Desktop (Codex)".to_owned()),
+                ("acc_3".to_owned(), "Korvexor Desktop (Codex)".to_owned()),
+            ]
+        );
+        assert_eq!(s.refresh_tokens, vec!["ref_1", "ref_2"]);
+    }
+    assert_eq!(
+        store.read_session().unwrap().map(|s| s.access_token),
+        Some("acc_3".into())
+    );
+}
+
+#[test]
+fn refresh_once_after_logout_does_not_call_refresh_or_resurrect_session() {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ClearBeforeRefreshBackend {
+        store: MemorySessionStore,
+        refresh_calls: Arc<AtomicUsize>,
+    }
+
+    impl AccountBackend for ClearBeforeRefreshBackend {
+        fn register_personal(&self, _: &str, _: &str) -> Result<ParsedRegister, String> {
+            unreachable!()
+        }
+        fn verify_email(&self, _: &str, _: &str) -> Result<AccountSession, String> {
+            unreachable!()
+        }
+        fn resend_code(&self, _: &str) -> Result<ResendResponse, String> {
+            unreachable!()
+        }
+        fn login(&self, _: &str, _: &str) -> Result<ParsedLogin, String> {
+            unreachable!()
+        }
+        fn refresh(&self, _: &str, _: &str) -> Result<RefreshFetch, String> {
+            self.refresh_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(RefreshFetch::Refreshed(AccountSession {
+                access_token: "acc_resurrected".into(),
+                refresh_token: "ref_resurrected".into(),
+                email: "ghost@example.com".into(),
+            }))
+        }
+        fn fetch_desktop_summary(&self, _: &str, _: &str) -> Result<SummaryFetch, String> {
+            self.store.clear_session()?;
+            Ok(SummaryFetch::Unauthorized)
+        }
+        fn create_desktop_api_key(&self, _: &str, _: &str) -> Result<KeyCreateFetch, String> {
+            unreachable!()
+        }
+    }
+
+    let store_a = MemorySessionStore::with_session(AccountSession {
+        access_token: "acc_old".into(),
+        refresh_token: "ref_old".into(),
+        email: "ghost@example.com".into(),
+    });
+    let refresh_calls = Arc::new(AtomicUsize::new(0));
+    let service_a = AccountService::new(
+        ClearBeforeRefreshBackend {
+            store: store_a.clone(),
+            refresh_calls: Arc::clone(&refresh_calls),
+        },
+        store_a.clone(),
+    );
+
+    let summary_a = service_a.summary().unwrap();
+    assert!(!summary_a.signed_in);
+    assert_eq!(summary_a.workspace_mode, "signed_out");
+    assert_eq!(refresh_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(store_a.read_session().unwrap(), None);
+
+    struct BarrierRefreshBackend {
+        entered_refresh: Arc<Barrier>,
+        allow_refresh_return: Arc<Barrier>,
+    }
+
+    impl AccountBackend for BarrierRefreshBackend {
+        fn register_personal(&self, _: &str, _: &str) -> Result<ParsedRegister, String> {
+            unreachable!()
+        }
+        fn verify_email(&self, _: &str, _: &str) -> Result<AccountSession, String> {
+            unreachable!()
+        }
+        fn resend_code(&self, _: &str) -> Result<ResendResponse, String> {
+            unreachable!()
+        }
+        fn login(&self, _: &str, _: &str) -> Result<ParsedLogin, String> {
+            unreachable!()
+        }
+        fn refresh(&self, _: &str, _: &str) -> Result<RefreshFetch, String> {
+            self.entered_refresh.wait();
+            self.allow_refresh_return.wait();
+            Ok(RefreshFetch::Refreshed(AccountSession {
+                access_token: "acc_resurrected".into(),
+                refresh_token: "ref_resurrected".into(),
+                email: "ghost@example.com".into(),
+            }))
+        }
+        fn fetch_desktop_summary(&self, _: &str, _: &str) -> Result<SummaryFetch, String> {
+            Ok(SummaryFetch::Unauthorized)
+        }
+        fn create_desktop_api_key(&self, _: &str, _: &str) -> Result<KeyCreateFetch, String> {
+            unreachable!()
+        }
+    }
+
+    let entered_refresh = Arc::new(Barrier::new(2));
+    let allow_refresh_return = Arc::new(Barrier::new(2));
+    let store_b = MemorySessionStore::with_session(AccountSession {
+        access_token: "acc_inflight".into(),
+        refresh_token: "ref_inflight".into(),
+        email: "ghost@example.com".into(),
+    });
+    let service_b = Arc::new(AccountService::new(
+        BarrierRefreshBackend {
+            entered_refresh: Arc::clone(&entered_refresh),
+            allow_refresh_return: Arc::clone(&allow_refresh_return),
+        },
+        store_b.clone(),
+    ));
+
+    let bg_service = Arc::clone(&service_b);
+    let handle = std::thread::spawn(move || bg_service.summary());
+
+    entered_refresh.wait();
+    let logged_out = service_b.logout().unwrap();
+    assert!(!logged_out.signed_in);
+    allow_refresh_return.wait();
+
+    let summary_b = handle.join().unwrap().unwrap();
+    assert!(!summary_b.signed_in);
+    assert_eq!(summary_b.workspace_mode, "signed_out");
+    assert_eq!(store_b.read_session().unwrap(), None);
+}

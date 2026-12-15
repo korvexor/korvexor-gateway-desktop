@@ -10,8 +10,6 @@ Program files
 User data
   %APPDATA%\com.korvexor.gateway-desktop
     Per-client state and recovery records
-  %LOCALAPPDATA%\com.korvexor.gateway-desktop\EBWebView
-    WebView browser data
   %LOCALAPPDATA%\com.korvexor.gateway-desktop\logs\install
     Installer diagnostics
   Gateway keys are stored in Windows Credential Manager.

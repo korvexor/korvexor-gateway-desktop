@@ -35,13 +35,13 @@ class PreviewError(ValueError):
 
 
 def app_version():
-    config = json.loads((ROOT / 'tauri.conf.json').read_text(encoding='utf-8'))
     cargo = tomllib.loads((ROOT / 'Cargo.toml').read_text(encoding='utf-8'))
     lock = tomllib.loads((ROOT / 'Cargo.lock').read_text(encoding='utf-8'))
+    version = cargo['package']['version']
     versions = [entry['version'] for entry in lock['package'] if entry['name'] == PRODUCT]
-    if cargo['package']['version'] != config['version'] or versions != [config['version']]:
-        raise PreviewError('application, Cargo and lockfile versions disagree')
-    return config['version']
+    if versions != [version]:
+        raise PreviewError('Cargo and lockfile versions disagree')
+    return version
 
 
 def git_head():

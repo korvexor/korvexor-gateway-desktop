@@ -92,25 +92,83 @@ function Test-InstalledLinksAndRegistration([string] $directory) {
     return $exe
 }
 
+function Test-MsiContainsNoWebView2([string] $msiPath) {
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    $database = $null
+    try {
+        $database = $installer.OpenDatabase($msiPath, 0)
+        $checks = @(
+            @{ Query = "SELECT ``Name`` FROM ``Binary`` WHERE ``Name`` = 'WebView2Bootstrapper'"; Label = 'Binary WebView2Bootstrapper' }
+            @{ Query = "SELECT ``Action`` FROM ``CustomAction`` WHERE ``Action`` = 'InstallWebView2'"; Label = 'CustomAction InstallWebView2' }
+            @{ Query = "SELECT ``Action`` FROM ``InstallExecuteSequence`` WHERE ``Action`` = 'InstallWebView2'"; Label = 'InstallExecuteSequence InstallWebView2' }
+            @{ Query = "SELECT ``Property`` FROM ``Property`` WHERE ``Property`` = 'WEBVIEW2_MACHINE'"; Label = 'Property WEBVIEW2_MACHINE' }
+        )
+        foreach ($check in $checks) {
+            $view = $database.OpenView($check.Query)
+            try {
+                $view.Execute()
+                $record = $view.Fetch()
+                if ($null -ne $record) {
+                    [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($record)
+                    throw "Built MSI must not contain legacy $($check.Label)."
+                }
+            } finally {
+                $view.Close()
+                [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($view)
+            }
+        }
+    } finally {
+        if ($database) {
+            [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($database)
+        }
+        [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($installer)
+    }
+}
+
+function Test-CredentialInvalidExitCode([string] $executable) {
+    $process = Start-Process -FilePath $executable -ArgumentList '--credential', 'invalid' -WindowStyle Hidden -PassThru -Wait
+    if ($process.ExitCode -ne 2) {
+        throw "Expected --credential invalid to exit with 2, got $($process.ExitCode)."
+    }
+}
+
+function Test-SandboxLaunch([string] $executable) {
+    $sandbox = Join-Path $testRoot 'sandbox/target/release'
+    New-Item -ItemType Directory -Path $sandbox -Force | Out-Null
+    $copy = Join-Path $sandbox ([IO.Path]::GetFileName($executable))
+    Copy-Item -LiteralPath $executable -Destination $copy
+    $child = $null
+    try {
+        $child = Start-Process -FilePath $copy -WorkingDirectory $sandbox -PassThru
+        if ($child.WaitForExit(2000)) {
+            throw "Sandbox desktop exited prematurely with $($child.ExitCode)."
+        }
+        Write-Output 'Sandbox desktop started cleanly and remained running.'
+    } finally {
+        if ($child -and !$child.HasExited -and (!$child.CloseMainWindow() -or !$child.WaitForExit(5000))) {
+            Stop-Process -Id $child.Id -ErrorAction SilentlyContinue
+            $child.WaitForExit()
+        }
+    }
+}
+
 function Test-NativeWindow([string] $executable) {
-    # Use the desktop user's local volume for WebView2 data and the sandbox copy.
+    # Use the desktop user's local volume for the sandbox copy.
     # Hosted Windows images can put the checkout and build output on ReFS.
     $local = [Environment]::GetFolderPath('LocalApplicationData')
     $fixture = Join-Path $local "KorvexorGatewayTest-$([Guid]::NewGuid())"
     $copy = Join-Path $fixture ([IO.Path]::GetFileName($executable))
-    $originalDataFolder = $env:WEBVIEW2_USER_DATA_FOLDER
     $child = $null
     New-Item -ItemType Directory -Path $fixture | Out-Null
     try {
         Copy-Item -LiteralPath $executable -Destination $copy
-        $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $fixture 'webview'
         $child = Start-Process -FilePath $copy -WorkingDirectory $fixture -PassThru
         $deadline = (Get-Date).AddSeconds(45)
         do {
             $child.Refresh()
             if ($child.HasExited) { throw "Sandbox desktop exited with $($child.ExitCode) before opening its window." }
             if ($child.MainWindowHandle -ne [IntPtr]::Zero -and $child.MainWindowTitle -eq 'Korvexor Gateway') {
-                if ($child.WaitForExit(1000)) { throw "Sandbox desktop exited with $($child.ExitCode) just after startup." }
+                if ($child.WaitForExit(2000)) { throw "Sandbox desktop exited with $($child.ExitCode) just after startup." }
                 Write-Output 'Sandbox desktop opened its native Windows window.'
                 return
             }
@@ -118,7 +176,6 @@ function Test-NativeWindow([string] $executable) {
         } while ((Get-Date) -lt $deadline)
         throw 'The sandbox desktop did not open its native Windows window within 45 seconds.'
     } finally {
-        $env:WEBVIEW2_USER_DATA_FOLDER = $originalDataFolder
         if ($child -and !$child.HasExited -and (!$child.CloseMainWindow() -or !$child.WaitForExit(5000))) {
             Stop-Process -Id $child.Id
             $child.WaitForExit()
@@ -193,11 +250,14 @@ static class GatewayDataFixtures
         Check(GatewayDataActions.CanRemoveFiles(roaming, local, codex), "settled local data");
         var targets = new List<string>();
         GatewayDataActions.RemoveGatewayCredentials(targets.Add);
-        Check(targets.Count == 4 &&
+        Check(targets.Count == 7 &&
               targets.Contains("codex.com.korvexor.gateway-desktop") &&
               targets.Contains("claude.com.korvexor.gateway-desktop") &&
               targets.Contains("codex-transaction-backup.com.korvexor.gateway-desktop") &&
-              targets.Contains("claude-transaction-backup.com.korvexor.gateway-desktop"), "exact credential targets");
+              targets.Contains("claude-transaction-backup.com.korvexor.gateway-desktop") &&
+              targets.Contains("account-access.com.korvexor.gateway-desktop") &&
+              targets.Contains("account-refresh.com.korvexor.gateway-desktop") &&
+              targets.Contains("account-email.com.korvexor.gateway-desktop"), "exact credential targets");
         GatewayDataActions.RemoveData(roaming, local, false);
         Check(!Directory.Exists(roaming) && !Directory.Exists(local), "app-owned directories removed");
         Check(File.ReadAllText(config) == "# Previously tried Korvexor\nmodel = 'unrelated'", "Codex config unchanged");
@@ -218,6 +278,7 @@ static class GatewayDataFixtures
 
 Push-Location -LiteralPath $repo
 try {
+    Test-MsiContainsNoWebView2 $package
     Test-CleanupFixtures
     $result = Invoke-TestInstaller '/i' (Join-Path $testRoot 'default-install.log')
     if ($result -ne 0) { throw "Default MSI installation failed with $result. Logs are in $testRoot." }
@@ -309,15 +370,12 @@ try {
         }
     }
     $exe = Test-InstalledLinksAndRegistration $installed
+    Test-CredentialInvalidExitCode $exe
     # Run a copy outside the registered installation so Desktop never opens this Windows user's live configuration.
     if ($NativeWindowSmoke) {
         Test-NativeWindow $exe
     } else {
-        $sandbox = Join-Path $testRoot 'sandbox/target/release'
-        New-Item -ItemType Directory -Path $sandbox -Force | Out-Null
-        Copy-Item -LiteralPath $exe -Destination $sandbox
-        node tests/windows-webview-smoke.mjs (Join-Path $sandbox 'korvexor-gateway-desktop.exe')
-        if ($LASTEXITCODE -ne 0) { throw 'A sandbox copy of the installed application failed the WebView test.' }
+        Test-SandboxLaunch $exe
     }
 } finally {
     Pop-Location

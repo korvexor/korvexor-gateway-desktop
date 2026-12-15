@@ -75,9 +75,6 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: "22"
       - name: Check upload intake
         run: python -B scripts/desktop-preview-release.py $env:VERSION probe
       - name: Test desktop
@@ -88,7 +85,6 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked --features live --all-targets
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          node --test tests/ui.mjs tests/key-state-ui.mjs tests/windows-package.mjs
       - name: Install pinned WiX with the custom action SDK
         run: |
           $archive = Join-Path $env:RUNNER_TEMP 'wix314-binaries.zip'
@@ -168,9 +164,6 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: "22"
       - name: Check upload intake
         run: python3 -B scripts/desktop-preview-release.py "$VERSION" probe
       - name: Test desktop
@@ -180,9 +173,9 @@ jobs:
           rustup default stable
           rustup target add "$TARGET"
           cargo test --locked --features live --all-targets
-          node --test tests/ui.mjs tests/key-state-ui.mjs
       - name: Build complete macOS disk image
-        run: npx --yes --package @tauri-apps/cli@2.13.0 tauri build --features live --target "$TARGET" --bundles app,dmg --ci -- --locked
+        shell: bash
+        run: bash scripts/build-macos-bundle.sh --target "$TARGET"
       - name: Verify mounted app and transfer disk image directly to release intake
         shell: bash
         run: |

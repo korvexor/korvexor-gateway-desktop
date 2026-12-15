@@ -5,11 +5,12 @@ use crate::account::{
 use crate::desktop::installer_jobs::InstallProgress;
 use crate::desktop::updater::{UpdateProgress, UpdateStatus};
 use crate::desktop::{Action, Client, ClientState, Status};
+use std::fmt;
 
-pub const CONSOLE_URL: &str = "https://console.korvexor.cn";
-pub const UPGRADE_URL: &str = "https://console.korvexor.cn/billing";
-pub const BIND_PROVIDER_URL: &str = "https://console.korvexor.cn/providers";
-pub const ACCOUNTS_URL: &str = "https://accounts.korvexor.cn";
+pub const CONSOLE_URL: &str = crate::account::CONSOLE_ROOT;
+pub const UPGRADE_URL: &str = crate::account::UPGRADE_URL;
+pub const BIND_PROVIDER_URL: &str = crate::account::BIND_PROVIDER_URL;
+pub const ACCOUNTS_URL: &str = crate::account::ACCOUNTS_ROOT;
 pub const WEBSITE_URL: &str = "https://www.korvexor.com/";
 
 pub fn client_index(client: Client) -> usize {
@@ -214,7 +215,7 @@ pub fn installer_note(install: &InstallProgress) -> ClientNote {
             && let Some(total) = install.total
             && total > 0
         {
-            let percent = ((install.received as u128 * 100) / (total as u128)).min(100) as u64;
+            let percent = clamped_percent(install.received, total);
             format!("{base} {percent}%")
         } else {
             base.to_string()
@@ -325,7 +326,7 @@ pub struct EditorAccountPrompt {
     pub enabled: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct KeyEditorDialog {
     pub client: Client,
     pub mode: KeyEditorMode,
@@ -337,6 +338,23 @@ pub struct KeyEditorDialog {
     pub show_official_download: bool,
     pub key_input: String,
     pub error: String,
+}
+
+impl fmt::Debug for KeyEditorDialog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyEditorDialog")
+            .field("client", &self.client)
+            .field("mode", &self.mode)
+            .field("title", &self.title)
+            .field("submit_label", &self.submit_label)
+            .field("hint", &self.hint)
+            .field("placeholder", &self.placeholder)
+            .field("required", &self.required)
+            .field("show_official_download", &self.show_official_download)
+            .field("key_input", &"[REDACTED]")
+            .field("error", &self.error)
+            .finish()
+    }
 }
 
 impl KeyEditorDialog {
@@ -374,7 +392,7 @@ pub struct AccountProfileView {
     pub trial_meter: Option<TrialMeterView>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AccountDialog {
     pub panel: AccountPanel,
     pub register_email: String,
@@ -388,6 +406,25 @@ pub struct AccountDialog {
     pub turnstile_message: Option<String>,
     pub turnstile_url: Option<String>,
     pub error: String,
+}
+
+impl fmt::Debug for AccountDialog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccountDialog")
+            .field("panel", &self.panel)
+            .field("register_email", &self.register_email)
+            .field("register_password", &"[REDACTED]")
+            .field("email_exists", &self.email_exists)
+            .field("verify_email", &self.verify_email)
+            .field("verify_code", &"[REDACTED]")
+            .field("verify_hint", &self.verify_hint)
+            .field("login_email", &self.login_email)
+            .field("login_password", &"[REDACTED]")
+            .field("turnstile_message", &self.turnstile_message)
+            .field("turnstile_url", &self.turnstile_url)
+            .field("error", &self.error)
+            .finish()
+    }
 }
 
 impl AccountDialog {
@@ -426,6 +463,9 @@ impl AccountDialog {
     }
 
     pub fn switch_panel(&mut self, panel: AccountPanel) {
+        if self.panel != panel {
+            self.clear_secrets();
+        }
         self.clear_notices();
         self.panel = panel;
     }
@@ -559,6 +599,13 @@ fn cooldown_seconds(raw: u64) -> u32 {
     } else {
         raw.min(u32::MAX as u64) as u32
     }
+}
+
+fn clamped_percent(done: u64, total: u64) -> u8 {
+    if total == 0 {
+        return 0;
+    }
+    ((done as u128 * 100) / (total as u128)).min(100) as u8
 }
 
 impl AppModel {
@@ -941,6 +988,7 @@ impl AppModel {
         } else {
             format!("v{}", self.app_version)
         };
+        let show_install_update = self.update_version.is_some() && !self.updating;
         let show_cancel_update =
             self.updating && self.update_phase.as_deref() == Some("downloading");
         HeaderView {
@@ -950,8 +998,8 @@ impl AppModel {
             can_open_account: !self.busy,
             version_label,
             can_check_update: !self.busy && !self.checking_update && !self.app_version.is_empty(),
-            show_install_update: self.update_version.is_some() && !self.updating,
-            can_install_update: !self.busy && !self.checking_update,
+            show_install_update,
+            can_install_update: show_install_update && !self.busy && !self.checking_update,
             install_update_tooltip: self
                 .update_version
                 .as_ref()
@@ -976,6 +1024,34 @@ impl AppModel {
     pub fn apply_status_error(&mut self, error: impl AsRef<str>) {
         self.global_status = format!("状态回读失败 · {}", error.as_ref());
         self.global_status_error = true;
+    }
+
+    pub fn begin_client_operation(&mut self, client: Client, operation: ClientOperation) {
+        let idx = client_index(client);
+        self.busy = true;
+        self.notes[idx] = Some(ClientNote::info(operation.in_progress_label(), ""));
+        if let Some(ActiveDialog::KeyEditor(editor)) = &mut self.active_dialog
+            && editor.client == client
+        {
+            editor.error.clear();
+        }
+    }
+
+    pub fn apply_client_error(
+        &mut self,
+        client: Client,
+        operation: ClientOperation,
+        error: impl Into<String>,
+    ) {
+        let message = error.into();
+        let idx = client_index(client);
+        self.busy = false;
+        self.notes[idx] = Some(ClientNote::error(operation.error_label(), &message));
+        if let Some(ActiveDialog::KeyEditor(editor)) = &mut self.active_dialog
+            && editor.client == client
+        {
+            editor.error = message;
+        }
     }
 
     pub fn apply_client_action(
@@ -1012,10 +1088,27 @@ impl AppModel {
             error: is_error,
             official_download: false,
         });
-        if action.state == "restart_pending" {
-            self.clients[idx].restart_state = "pending";
-        } else if matches!(action.state, "restarted" | "restored") {
-            self.clients[idx].restart_state = "completed";
+        match action.state {
+            "restart_pending" => {
+                self.clients[idx].restart_state = "pending";
+            }
+            "restarted" => {
+                self.clients[idx].restart_state = "completed";
+            }
+            "configured" => {
+                self.clients[idx].configuration_state = "configured";
+                self.clients[idx].configured = true;
+                self.clients[idx].restart_state = "completed";
+                self.clients[idx].error = None;
+            }
+            "restored" => {
+                self.clients[idx].configuration_state = "unconfigured";
+                self.clients[idx].configured = false;
+                self.clients[idx].profile_path = None;
+                self.clients[idx].error = None;
+                self.clients[idx].restart_state = "completed";
+            }
+            _ => {}
         }
         if action.state == "import" {
             self.clients[idx].configuration_state = "import_pending";
@@ -1028,12 +1121,12 @@ impl AppModel {
             self.open_client_status(client);
         } else if !is_error {
             let should_close = match &self.active_dialog {
-                Some(ActiveDialog::KeyEditor(_)) => true,
+                Some(ActiveDialog::KeyEditor(editor)) => editor.client == client,
                 Some(ActiveDialog::ClientStatus(dialog)) => dialog.client == Some(client),
                 _ => false,
             };
             if should_close {
-                self.active_dialog = None;
+                self.set_dialog(None);
             }
         }
         if !is_error {
@@ -1083,7 +1176,7 @@ impl AppModel {
             }
         }
         if matches!(self.active_dialog, Some(ActiveDialog::KeyEditor(_))) {
-            self.active_dialog = None;
+            self.set_dialog(None);
         }
         if let Some(client) = import_client {
             self.open_client_status(client);
@@ -1099,6 +1192,10 @@ impl AppModel {
 
     pub fn apply_account_summary(&mut self, summary: AccountSummary) {
         self.account = summary;
+        self.resend_seconds = 0;
+        if self.account.signed_in {
+            self.pending_verify_email.clear();
+        }
         if let Some(ActiveDialog::Account(dialog)) = &mut self.active_dialog {
             if self.account.signed_in {
                 dialog.panel = AccountPanel::Profile;
@@ -1110,6 +1207,30 @@ impl AppModel {
                 dialog.clear_notices();
             }
         }
+    }
+
+    pub fn apply_account_error(&mut self, error: impl Into<String>) {
+        let message = error.into();
+        self.account_loading = false;
+        if let Some(ActiveDialog::Account(dialog)) = &mut self.active_dialog {
+            dialog.clear_notices();
+            dialog.error = message;
+        } else {
+            self.global_status = message;
+            self.global_status_error = true;
+        }
+    }
+
+    pub fn apply_logout_success(&mut self, summary: AccountSummary) {
+        self.account_loading = false;
+        self.account = summary;
+        self.resend_seconds = 0;
+        self.pending_verify_email.clear();
+        if matches!(self.active_dialog, Some(ActiveDialog::Account(_))) {
+            self.set_dialog(None);
+        }
+        self.global_status = "已退出登录".into();
+        self.global_status_error = false;
     }
 
     pub fn apply_register_response(&mut self, email: String, response: RegisterResponse) {
@@ -1141,6 +1262,7 @@ impl AppModel {
                     response.message
                 };
                 let dialog = self.ensure_account_dialog(AccountPanel::Register);
+                dialog.clear_notices();
                 dialog.email_exists = true;
                 dialog.error = msg;
             }
@@ -1158,7 +1280,7 @@ impl AppModel {
                     self.account = AccountSummary::basic_fallback(&target_email);
                 }
                 if matches!(self.active_dialog, Some(ActiveDialog::Account(_))) {
-                    self.active_dialog = None;
+                    self.set_dialog(None);
                 }
             }
             _ => {
@@ -1168,6 +1290,7 @@ impl AppModel {
                     response.message
                 };
                 let dialog = self.ensure_account_dialog(AccountPanel::Register);
+                dialog.clear_notices();
                 dialog.error = msg;
             }
         }
@@ -1178,7 +1301,7 @@ impl AppModel {
         self.resend_seconds = 0;
         self.pending_verify_email.clear();
         if matches!(self.active_dialog, Some(ActiveDialog::Account(_))) {
-            self.active_dialog = None;
+            self.set_dialog(None);
         }
     }
 
@@ -1213,7 +1336,7 @@ impl AppModel {
                     self.account = AccountSummary::basic_fallback(fallback_email);
                 }
                 if matches!(self.active_dialog, Some(ActiveDialog::Account(_))) {
-                    self.active_dialog = None;
+                    self.set_dialog(None);
                 }
             }
             "turnstile_required" => {
@@ -1264,6 +1387,7 @@ impl AppModel {
                     response.message
                 };
                 let dialog = self.ensure_account_dialog(AccountPanel::Login);
+                dialog.clear_notices();
                 dialog.error = msg;
             }
         }
@@ -1300,6 +1424,21 @@ impl AppModel {
         self.installs[idx] = progress;
     }
 
+    pub fn hydrate_saved_installer(&mut self, client: Client, progress: Option<InstallProgress>) {
+        if self.sandbox {
+            return;
+        }
+        let idx = client_index(client);
+        if self.installs[idx].is_some() {
+            return;
+        }
+        if let Some(p) = progress
+            && p.phase == "ready"
+        {
+            self.installs[idx] = Some(p);
+        }
+    }
+
     pub fn begin_update_check(&mut self, manual: bool) {
         self.checking_update = true;
         if manual {
@@ -1310,8 +1449,9 @@ impl AppModel {
 
     pub fn apply_update_status(&mut self, status: UpdateStatus, manual: bool) {
         self.checking_update = false;
-        if status.state == "available" && !status.version.trim().is_empty() {
-            self.update_version = Some(status.version);
+        let version = status.version.trim();
+        if status.state == "available" && !version.is_empty() {
+            self.update_version = Some(version.to_owned());
             if manual {
                 self.update_status.clear();
                 self.update_status_error = false;
@@ -1352,8 +1492,7 @@ impl AppModel {
             if let Some(total) = progress.total
                 && total > 0
             {
-                let percent =
-                    ((progress.downloaded as u128 * 100) / (total as u128)).min(100) as u64;
+                let percent = clamped_percent(progress.downloaded, total);
                 self.update_status = format!("正在下载更新… {percent}%");
             } else {
                 self.update_status = "正在下载更新…".into();
@@ -1426,7 +1565,7 @@ impl AppModel {
         } else {
             String::new()
         };
-        self.active_dialog = Some(ActiveDialog::KeyEditor(KeyEditorDialog {
+        self.set_dialog(Some(ActiveDialog::KeyEditor(KeyEditorDialog {
             client,
             mode,
             title,
@@ -1437,7 +1576,7 @@ impl AppModel {
             show_official_download: is_download,
             key_input: String::new(),
             error: String::new(),
-        }));
+        })));
     }
 
     pub fn open_account_dialog(&mut self, panel: AccountPanel) {
@@ -1446,10 +1585,10 @@ impl AppModel {
         } else {
             panel
         };
-        self.active_dialog = Some(ActiveDialog::Account(AccountDialog::new(
+        self.set_dialog(Some(ActiveDialog::Account(AccountDialog::new(
             effective,
             self.pending_verify_email.clone(),
-        )));
+        ))));
     }
 
     pub fn open_client_status(&mut self, client: Client) {
@@ -1476,7 +1615,7 @@ impl AppModel {
         };
         let show_confirm_restore = !note.official_download
             && info.is_some_and(|i| i.configuration_state == "restore_confirmation");
-        self.active_dialog = Some(ActiveDialog::ClientStatus(ClientStatusDialog {
+        self.set_dialog(Some(ActiveDialog::ClientStatus(ClientStatusDialog {
             client,
             title: note.label,
             detail: note.detail,
@@ -1487,7 +1626,7 @@ impl AppModel {
             show_official_download: note.official_download,
             confirm_action: None,
             close_label: "关闭".into(),
-        }));
+        })));
     }
 
     pub fn open_confirm_dialog(
@@ -1498,7 +1637,7 @@ impl AppModel {
     ) {
         let label = label.into();
         let detail = detail.into();
-        self.active_dialog = Some(ActiveDialog::ClientStatus(ClientStatusDialog {
+        self.set_dialog(Some(ActiveDialog::ClientStatus(ClientStatusDialog {
             client: None,
             title: label.clone(),
             detail,
@@ -1509,22 +1648,35 @@ impl AppModel {
             show_official_download: false,
             confirm_action: Some(PendingConfirm { label, kind }),
             close_label: "取消".into(),
-        }));
+        })));
     }
 
     pub fn close_dialog(&mut self) {
-        if matches!(self.active_dialog, Some(ActiveDialog::Account(_))) {
-            self.resend_seconds = 0;
+        self.set_dialog(None);
+    }
+
+    fn set_dialog(&mut self, next: Option<ActiveDialog>) {
+        if let Some(prev) = &mut self.active_dialog {
+            match prev {
+                ActiveDialog::KeyEditor(editor) => editor.key_input.clear(),
+                ActiveDialog::Account(dialog) => {
+                    dialog.clear_secrets();
+                    if !matches!(next, Some(ActiveDialog::Account(_))) {
+                        self.resend_seconds = 0;
+                    }
+                }
+                ActiveDialog::ClientStatus(_) => {}
+            }
         }
-        self.active_dialog = None;
+        self.active_dialog = next;
     }
 
     fn ensure_account_dialog(&mut self, default_panel: AccountPanel) -> &mut AccountDialog {
         if !matches!(self.active_dialog, Some(ActiveDialog::Account(_))) {
-            self.active_dialog = Some(ActiveDialog::Account(AccountDialog::new(
+            self.set_dialog(Some(ActiveDialog::Account(AccountDialog::new(
                 default_panel,
                 self.pending_verify_email.clone(),
-            )));
+            ))));
         }
         match &mut self.active_dialog {
             Some(ActiveDialog::Account(dialog)) => dialog,
@@ -2364,7 +2516,7 @@ mod tests {
         assert!(!import_dialog.show_confirm_restore);
         assert_eq!(import_dialog.close_label, "关闭");
 
-        // Confirming manual import closes the open ClientStatusDialog for Claude
+        // Confirming manual import closes the open ClientStatusDialog and immediately updates card view
         model.apply_client_action(
             Client::Claude,
             ClientOperation::ConfirmImport,
@@ -2375,13 +2527,10 @@ mod tests {
             },
         );
         assert_eq!(model.active_dialog, None);
-        assert_eq!(
-            model.notes[client_index(Client::Claude)]
-                .as_ref()
-                .unwrap()
-                .label,
-            "已确认导入"
-        );
+        let claude_confirmed = model.client_card_view(Client::Claude);
+        assert_eq!(claude_confirmed.badge_text, "已配置");
+        assert_eq!(claude_confirmed.badge_tone, BadgeTone::Connected);
+        assert_eq!(claude_confirmed.note.unwrap().label, "已确认导入");
 
         // Manual restore confirmation opens ClientStatusDialog with confirm_restore
         model.apply_client_action(
@@ -2399,7 +2548,7 @@ mod tests {
         assert!(restore_dialog.show_confirm_restore);
         assert!(!restore_dialog.show_confirm_import);
 
-        // Confirming manual restore closes the open ClientStatusDialog for Claude
+        // Confirming manual restore closes ClientStatusDialog and immediately updates card view
         model.apply_client_action(
             Client::Claude,
             ClientOperation::ConfirmRestore,
@@ -2410,13 +2559,11 @@ mod tests {
             },
         );
         assert_eq!(model.active_dialog, None);
-        assert_eq!(
-            model.notes[client_index(Client::Claude)]
-                .as_ref()
-                .unwrap()
-                .label,
-            "配置已恢复"
-        );
+        let claude_restored = model.client_card_view(Client::Claude);
+        assert_eq!(claude_restored.badge_text, "未配置");
+        assert_eq!(claude_restored.badge_tone, BadgeTone::Neutral);
+        assert_eq!(claude_restored.note.unwrap().label, "配置已恢复");
+        assert_eq!(model.client_state(Client::Claude).profile_path, None);
 
         // Restart pending closes key editor and preserves note on status refresh error
         model.open_key_editor(Client::Codex, KeyEditorMode::Apply);
@@ -2677,5 +2824,199 @@ mod tests {
             model.client_card_view(Client::Codex).note.unwrap(),
             ClientNote::error("连接异常", "Key 无效")
         );
+    }
+
+    #[test]
+    fn dialogs_redact_secrets_in_debug_and_clear_secrets_and_stale_notices_on_transitions() {
+        let mut model = AppModel::new();
+        model.open_key_editor(Client::Codex, KeyEditorMode::Apply);
+        if let Some(ActiveDialog::KeyEditor(editor)) = &mut model.active_dialog {
+            editor.key_input = "kvx_super_secret_987654".into();
+            let debug_output = format!("{editor:?}");
+            assert!(!debug_output.contains("kvx_super_secret_987654"));
+            assert!(debug_output.contains("[REDACTED]"));
+        }
+
+        // Opening AccountDialog replaces KeyEditor cleanly; secrets in AccountDialog are redacted in Debug
+        model.open_account_dialog(AccountPanel::Register);
+        model.resend_seconds = 45;
+        if let Some(ActiveDialog::Account(dialog)) = &mut model.active_dialog {
+            dialog.register_email = "sec@korvexor.cn".into();
+            dialog.register_password = "RegSecretPassword!".into();
+            dialog.login_password = "LoginSecretPassword!".into();
+            dialog.verify_code = "654321".into();
+            let debug_output = format!("{dialog:?}");
+            assert!(!debug_output.contains("RegSecretPassword!"));
+            assert!(!debug_output.contains("LoginSecretPassword!"));
+            assert!(!debug_output.contains("654321"));
+            assert!(debug_output.contains("[REDACTED]"));
+
+            // Switching tabs clears secrets and notices
+            dialog.email_exists = true;
+            dialog.error = "old error".into();
+            dialog.switch_panel(AccountPanel::Login);
+            assert_eq!(dialog.panel, AccountPanel::Login);
+            assert_eq!(dialog.register_password, "");
+            assert_eq!(dialog.login_password, "");
+            assert_eq!(dialog.verify_code, "");
+            assert!(!dialog.email_exists);
+            assert_eq!(dialog.error, "");
+        }
+
+        // Stale turnstile notice is cleared when a new login error arrives
+        model.apply_login_response(LoginResponse {
+            status: "turnstile_required".into(),
+            email: "sec@korvexor.cn".into(),
+            retry_after_seconds: None,
+            web_login_url: Some(ACCOUNTS_URL.into()),
+            message: "需要人机验证".into(),
+            summary: None,
+        });
+        model.apply_login_response(LoginResponse {
+            status: "error".into(),
+            email: "sec@korvexor.cn".into(),
+            retry_after_seconds: None,
+            web_login_url: None,
+            message: "邮箱或密码错误".into(),
+            summary: None,
+        });
+        if let Some(ActiveDialog::Account(dialog)) = &model.active_dialog {
+            assert_eq!(dialog.turnstile_message, None);
+            assert_eq!(dialog.turnstile_url, None);
+            assert_eq!(dialog.error, "邮箱或密码错误");
+        }
+
+        // Replacing AccountDialog with KeyEditor resets resend_seconds via set_dialog
+        model.resend_seconds = 33;
+        model.open_key_editor(Client::Claude, KeyEditorMode::Apply);
+        assert_eq!(model.resend_seconds, 0);
+
+        // apply_account_summary clears resend_seconds and pending_verify_email on sign-in
+        model.resend_seconds = 25;
+        model.pending_verify_email = "pending@korvexor.cn".into();
+        model.apply_account_summary(make_trial_summary());
+        assert_eq!(model.resend_seconds, 0);
+        assert_eq!(model.pending_verify_email, "");
+    }
+
+    #[test]
+    fn task6_ergonomic_helpers_and_guards_behave_consistently() {
+        let mut model = AppModel::new();
+        model.apply_status(make_status(
+            false,
+            make_client(Client::Codex),
+            make_client(Client::Claude),
+        ));
+
+        // can_install_update is false when no update_version is available
+        assert!(!model.header_view().show_install_update);
+        assert!(!model.header_view().can_install_update);
+
+        // apply_update_status trims version whitespace
+        model.apply_update_status(
+            UpdateStatus {
+                state: "available",
+                version: "  0.2.2  ".into(),
+                message: "ok".into(),
+            },
+            false,
+        );
+        assert_eq!(model.update_version.as_deref(), Some("0.2.2"));
+        assert!(model.header_view().can_install_update);
+
+        // begin_client_operation & apply_client_error update busy, card note, and matching KeyEditor
+        model.open_key_editor(Client::Codex, KeyEditorMode::Apply);
+        model.begin_client_operation(Client::Codex, ClientOperation::Apply);
+        assert!(model.busy);
+        assert_eq!(
+            model.client_card_view(Client::Codex).note.unwrap().label,
+            "正在处理"
+        );
+        model.apply_client_error(Client::Codex, ClientOperation::Apply, "写入失败");
+        assert!(!model.busy);
+        assert_eq!(
+            model.client_card_view(Client::Codex).note.unwrap(),
+            ClientNote::error("操作未完成", "写入失败")
+        );
+        if let Some(ActiveDialog::KeyEditor(editor)) = &model.active_dialog {
+            assert_eq!(editor.error, "写入失败");
+        } else {
+            panic!("expected Codex KeyEditor to remain open on error");
+        }
+
+        // Action completing for Claude must NOT close KeyEditor open for Codex
+        model.apply_client_action(
+            Client::Claude,
+            ClientOperation::TestInference,
+            Action {
+                state: "verified",
+                message: "ok".into(),
+                profile_path: None,
+            },
+        );
+        assert!(matches!(
+            model.active_dialog,
+            Some(ActiveDialog::KeyEditor(KeyEditorDialog {
+                client: Client::Codex,
+                ..
+            }))
+        ));
+
+        // hydrate_saved_installer populates ready installer without clobbering active downloads or sandbox
+        model.hydrate_saved_installer(
+            Client::Claude,
+            Some(InstallProgress {
+                phase: "ready".into(),
+                message: "已保存".into(),
+                received: 0,
+                total: None,
+            }),
+        );
+        assert!(model.client_card_view(Client::Claude).show_open_installer);
+        // Active download is preserved against hydrate overwrite
+        model.apply_installer_progress(
+            Client::Codex,
+            Some(InstallProgress {
+                phase: "downloading".into(),
+                message: "下载中".into(),
+                received: 10,
+                total: Some(100),
+            }),
+        );
+        model.hydrate_saved_installer(
+            Client::Codex,
+            Some(InstallProgress {
+                phase: "ready".into(),
+                message: "旧安装包".into(),
+                received: 0,
+                total: None,
+            }),
+        );
+        assert_eq!(
+            model.installs[client_index(Client::Codex)]
+                .as_ref()
+                .unwrap()
+                .phase,
+            "downloading"
+        );
+
+        // apply_account_error routes to AccountDialog when open, otherwise global_status
+        model.open_account_dialog(AccountPanel::Login);
+        model.account_loading = true;
+        model.apply_account_error("网络不可用");
+        assert!(!model.account_loading);
+        if let Some(ActiveDialog::Account(dialog)) = &model.active_dialog {
+            assert_eq!(dialog.error, "网络不可用");
+        }
+        // apply_logout_success closes AccountDialog, clears account, and sets status
+        model.apply_logout_success(AccountSummary::signed_out());
+        assert_eq!(model.active_dialog, None);
+        assert!(!model.account.signed_in);
+        assert_eq!(model.global_status, "已退出登录");
+        assert!(!model.global_status_error);
+        // Error when AccountDialog is closed goes to global_status
+        model.apply_account_error("获取账号状态失败");
+        assert_eq!(model.global_status, "获取账号状态失败");
+        assert!(model.global_status_error);
     }
 }

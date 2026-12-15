@@ -37,26 +37,16 @@ try {
     $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0) { throw 'Unable to read Cargo output paths.' }
     $targetDirectory = $metadata.target_directory
+    $packageMeta = $metadata.packages | Where-Object { $_.name -eq 'korvexor-gateway-desktop' } | Select-Object -First 1
+    if (!$packageMeta -or !$packageMeta.version) {
+        throw 'Unable to determine korvexor-gateway-desktop version from Cargo metadata.'
+    }
+    $version = $packageMeta.version
     $application = Join-Path $targetDirectory 'release/korvexor-gateway-desktop.exe'
     $output = Join-Path $targetDirectory 'windows-msi'
     if ($LocalBuild) { $output = Join-Path $output 'local' }
     New-Item -ItemType Directory -Force -Path $output | Out-Null
 
-    $bootstrapper = Join-Path $output 'MicrosoftEdgeWebview2Setup.exe'
-    if (!(Test-Path -LiteralPath $bootstrapper)) {
-        $existingBootstrapper = Join-Path $targetDirectory 'windows-msi/MicrosoftEdgeWebview2Setup.exe'
-        if ($LocalBuild -and (Test-Path -LiteralPath $existingBootstrapper -PathType Leaf)) {
-            Copy-Item -LiteralPath $existingBootstrapper -Destination $bootstrapper
-        } else {
-            Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $bootstrapper -TimeoutSec 75
-        }
-    }
-    $signature = Get-AuthenticodeSignature -LiteralPath $bootstrapper
-    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(^|,\s*)O=Microsoft Corporation(,|$)') {
-        throw 'The WebView2 bootstrapper does not have a valid Microsoft signature.'
-    }
-
-    $version = (Get-Content -Raw -LiteralPath 'tauri.conf.json' | ConvertFrom-Json).version
     $windowsSources = Join-Path $repo 'packaging/windows'
     $infoFile = Join-Path $output 'build-info.json'
     $revision = git rev-parse HEAD
@@ -82,7 +72,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Gateway Desktop MSI custom action compilation failed.' }
     & $makeSfx $actions $sfx $actionsAssembly $dtf (Join-Path $windowsSources 'CustomAction.config')
     if ($LASTEXITCODE -ne 0) { throw 'Gateway Desktop MSI custom action packaging failed.' }
-    & (Join-Path $wix 'candle.exe') -nologo -arch x64 "-dProductVersion=$version" "-dApplicationExe=$application" "-dWebView2Bootstrapper=$bootstrapper" "-dIconFile=$icon" "-dGatewayDataActions=$actions" "-dBuildInformation=$infoFile" "-dWindowsSources=$windowsSources" "-dAllowSameVersionUpgrades=$allowSameVersion" -out $object $source
+    & (Join-Path $wix 'candle.exe') -nologo -arch x64 "-dProductVersion=$version" "-dApplicationExe=$application" "-dIconFile=$icon" "-dGatewayDataActions=$actions" "-dBuildInformation=$infoFile" "-dWindowsSources=$windowsSources" "-dAllowSameVersionUpgrades=$allowSameVersion" -out $object $source
     if ($LASTEXITCODE -ne 0) { throw 'WiX compilation failed.' }
     & (Join-Path $wix 'candle.exe') -nologo -arch x64 -out $uiObject $ui
     if ($LASTEXITCODE -ne 0) { throw 'WiX wizard compilation failed.' }

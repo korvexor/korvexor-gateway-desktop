@@ -1,6 +1,6 @@
 # Korvexor Gateway 桌面工具
 
-用于配置 ChatGPT 桌面版中的 Codex 和 Claude Desktop。使用 Rust 和 Tauri 2，默认连接 `https://api.korvexor.cn`。
+用于配置 ChatGPT 桌面版中的 Codex 和 Claude Desktop。使用纯 Rust 原生（egui / eframe），默认连接 `https://api.korvexor.cn`。
 
 ## 下载
 
@@ -30,7 +30,7 @@ Windows 预览版安装包使用自签名证书。macOS 预览版安装包使用
 
 ## Windows 安装
 
-Windows MSI 默认安装到 `C:\Program Files\Korvexor Gateway`，并在桌面、开始菜单和控制面板中登记。可在向导中选择本地磁盘上的应用目录，安装程序会创建缺失的多级目录。安装和卸载需要管理员批准。系统缺少计算机范围的 Microsoft Edge WebView2 Runtime 时，安装包会尝试通过微软的引导程序安装运行时。安装过程自动生成日志，失败页面显示日志路径。
+Windows MSI 默认安装到 `C:\Program Files\Korvexor Gateway`，并在桌面、开始菜单和控制面板中登记。可在向导中选择本地磁盘上的应用目录，安装程序会创建缺失的多级目录。安装和卸载需要管理员批准。安装过程自动生成日志，失败页面显示日志路径。
 
 从 0.1.6 或更早的当前用户版迁移时，先用旧版恢复已配置的客户端，卸载旧版，再安装新版并重新配置。
 
@@ -49,7 +49,7 @@ Codex 桌面版和 CLI 可读取同一份用户配置。设计首版覆盖桌面
 
 ```sh
 cargo test --locked --all-targets
-node --test tests/ui.mjs
+cargo test --locked --features live --all-targets
 cargo run --locked --features desktop
 ```
 
@@ -69,22 +69,22 @@ Windows 本地测试可双击仓库根目录的 `Build-Windows.cmd`，也可执�
 
 本地交付位于 `releases/windows/<版本号>/`，包含 MSI、SHA-256、构建信息和 `Install.cmd`。双击 `Install.cmd` 安装会从一开始记录详细日志，失败时打开日志位置。修改完成后重新打包到同版本目录，生成的本地 MSI 允许替换同版本安装。构建日志位于 `target/build-logs/`。本地发布目录已加入 Git 忽略规则。
 
-安装目录包含主程序、`build-info.json`、`resources/`、`docs/` 和 `support/`。主程序保留在安装目录根部，凭据助手继续使用该路径。Tauri 界面资源和 Rust 依赖嵌入主程序。安装日志保存在 `%LOCALAPPDATA%\com.korvexor.gateway-desktop\logs\install`，也可运行安装目录中的 `support\open-logs.cmd` 查看。
+安装目录包含主程序、`build-info.json`、`resources/`、`docs/` 和 `support/`。主程序保留在安装目录根部，凭据助手继续使用该路径。原生界面资源与 Rust 依赖直接编译进主程序。安装日志保存在 `%LOCALAPPDATA%\com.korvexor.gateway-desktop\logs\install`，也可运行安装目录中的 `support\open-logs.cmd` 查看。
 
-需要 Rust 和 Tauri 系统依赖。在 Windows x64 上使用 PowerShell、包含 SDK 的 WiX Toolset 3.14 和 .NET Framework 4.x 编译器构建 MSI，验证脚本另需 Node.js。脚本默认查找 Tauri 的 WiX 工具缓存，也可用 `-WixDirectory` 提供 `candle.exe` 所在目录。
+在 Windows x64 上需要 Rust 工具链、PowerShell、包含 SDK 的 WiX Toolset 3.14 和 .NET Framework 4.x 编译器构建与验证 MSI（无需 Node.js）。可用 `-WixDirectory` 提供 `candle.exe` 所在目录。
 
 ```powershell
 ./scripts/build-windows-msi.ps1
-$version = (Get-Content -Raw tauri.conf.json | ConvertFrom-Json).version
+$version = ((cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object { $_.name -eq 'korvexor-gateway-desktop' }).version
 ./scripts/test-windows-msi.ps1 -Msi "./target/windows-msi/korvexor-gateway-desktop-$version-windows-x64.msi"
 ```
 
 卸载默认保留本地数据。从开始菜单打开「Uninstall Korvexor Gateway Desktop」，可在完整卸载向导中勾选清理当前 Windows 账号的工具数据和已保存的 Gateway Key。客户端仍引用这些凭据时，请先在工具里恢复该客户端的配置。
 
-在 macOS 上构建验证应用包。
+在 macOS 上构建验证应用包、DMG 和更新归档。
 
 ```sh
-APPLE_SIGNING_IDENTITY=- npx --yes --package @tauri-apps/cli@2.13.0 tauri build --features live --bundles app,dmg --ci -- --locked
+APPLE_SIGNING_IDENTITY=- bash scripts/build-macos-bundle.sh
 ```
 
 macOS 版本使用系统钥匙串。Codex 走配置和重启。Claude 当前走官方 3P 导入，生成的 JSON 只有凭据助手引用。清理前先通过 Claude Desktop 切回原配置。macOS 构建、签名、公证和客户端端到端验收需要 macOS 环境。

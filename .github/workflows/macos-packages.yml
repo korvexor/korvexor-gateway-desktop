@@ -38,9 +38,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
       - name: Verify external preview intake
         if: inputs.deliver_preview
         shell: bash
@@ -53,17 +50,17 @@ jobs:
           rustup default stable
           rustup target add "$TARGET"
       - name: Test desktop
-        run: |
-          cargo test --locked --features live --all-targets
-          node --test tests/ui.mjs tests/key-state-ui.mjs
+        run: cargo test --locked --features live --all-targets
       - name: Build app and DMG
-        run: npx --yes --package @tauri-apps/cli@2.13.0 tauri build --features live --target "$TARGET" --bundles app,dmg --ci -- --locked
+        shell: bash
+        run: bash scripts/build-macos-bundle.sh --target "$TARGET"
       - name: Verify mounted app
         shell: bash
         run: |
           set -euo pipefail
-          version=$(node -p 'JSON.parse(require("node:fs").readFileSync("tauri.conf.json")).version')
+          version=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "korvexor-gateway-desktop"))')
           bundle="target/$TARGET/release/bundle"
+          test -f "$bundle/macos/korvexor-gateway-desktop-${version}-macos-${ARCH}.app.tar.gz"
           set -- "$bundle"/dmg/*.dmg
           test "$#" -eq 1
           image="$1"

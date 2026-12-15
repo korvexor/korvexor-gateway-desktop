@@ -42,12 +42,6 @@
     </SetProperty>
     <SetProperty Id="ARPINSTALLLOCATION" Value="[INSTALLDIR]" After="CostFinalize" />
 
-    <Property Id="WEBVIEW2_MACHINE">
-      <RegistrySearch Id="WebView2Machine" Root="HKLM"
-                      Key="SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
-                      Name="pv" Type="raw" Win64="no" />
-    </Property>
-    <Binary Id="WebView2Bootstrapper" SourceFile="$(var.WebView2Bootstrapper)" />
     <Binary Id="GatewayDataActions" SourceFile="$(var.GatewayDataActions)" />
     <CustomAction Id="PreserveGatewayInstallLog" BinaryKey="GatewayDataActions" DllEntry="PreserveGatewayInstallLog" Execute="immediate" Return="ignore" />
     <CustomAction Id="OpenGatewayInstallLogs" BinaryKey="GatewayDataActions" DllEntry="OpenGatewayInstallLogs" Execute="immediate" Return="ignore" />
@@ -65,13 +59,8 @@
     <SetProperty Id="RemoveGatewayData" Value="UserSid=[GATEWAY_CLEANUP_USER]" Before="RemoveGatewayData" Sequence="execute">
       Installed AND REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE AND UILevel = 5 AND GATEWAY_REMOVE_DATA = "1"
     </SetProperty>
-    <CustomAction Id="InstallWebView2" BinaryKey="WebView2Bootstrapper"
-                  ExeCommand="/silent /install" Execute="deferred" Impersonate="no" Return="check" />
     <InstallExecuteSequence>
       <Custom Action="ValidateGatewayInstallDirectory" After="InstallInitialize">NOT Installed</Custom>
-      <Custom Action="InstallWebView2" Before="InstallFiles">
-        NOT Installed AND NOT (WEBVIEW2_MACHINE AND WEBVIEW2_MACHINE &lt;&gt; "0.0.0.0")
-      </Custom>
       <Custom Action="RemoveGatewayData" Before="InstallFinalize">
         Installed AND REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE AND UILevel = 5 AND GATEWAY_REMOVE_DATA = "1"
       </Custom>

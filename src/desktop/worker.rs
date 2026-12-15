@@ -47,7 +47,9 @@ pub enum WorkerCommand {
         operation: ClientOperation,
         key: Option<String>,
     },
-    RefreshAccount,
+    RefreshAccount {
+        epoch: u64,
+    },
     Register {
         email: String,
         password: String,
@@ -102,7 +104,10 @@ pub enum AppEvent {
         result: Result<(Action, Status), String>,
         fallback_status: Option<Status>,
     },
-    AccountLoaded(Result<Box<AccountSummary>, String>),
+    AccountLoaded {
+        epoch: u64,
+        result: Result<Box<AccountSummary>, String>,
+    },
     Registered {
         email: String,
         result: Result<Box<RegisterResponse>, String>,
@@ -139,6 +144,7 @@ pub enum AppEvent {
         status: Option<Status>,
     },
     InstallerCancelled {
+        client: Client,
         result: Result<bool, String>,
     },
     InstallerOpened {
@@ -239,7 +245,6 @@ impl Worker {
                 let tx = self.tx.clone();
                 let ctx = self.ctx.clone();
                 std::thread::spawn(move || {
-                    let _guard = guard;
                     let (result, fallback_status) = {
                         match desktop.lock() {
                             Ok(mut service) => {
@@ -273,6 +278,7 @@ impl Worker {
                             Err(_) => (Err("桌面服务不可用".into()), None),
                         }
                     };
+                    drop(guard);
                     Self::emit(
                         &tx,
                         &ctx,
@@ -286,14 +292,14 @@ impl Worker {
                 });
             }
 
-            WorkerCommand::RefreshAccount => {
+            WorkerCommand::RefreshAccount { epoch } => {
                 let desktop = Arc::clone(&self.desktop);
                 let account = self.account.clone();
                 let tx = self.tx.clone();
                 let ctx = self.ctx.clone();
                 std::thread::spawn(move || {
                     let result = account.summary(&desktop).map(Box::new);
-                    Self::emit(&tx, &ctx, AppEvent::AccountLoaded(result));
+                    Self::emit(&tx, &ctx, AppEvent::AccountLoaded { epoch, result });
                 });
             }
 
@@ -401,10 +407,10 @@ impl Worker {
                 let tx = self.tx.clone();
                 let ctx = self.ctx.clone();
                 std::thread::spawn(move || {
-                    let _guard = guard;
                     let result = account.auto_apply(&desktop, client).map(Box::new);
                     let status = desktop.lock().ok().map(|d| d.status());
                     let summary = account.summary(&desktop).ok().map(Box::new);
+                    drop(guard);
                     Self::emit(
                         &tx,
                         &ctx,
@@ -470,12 +476,12 @@ impl Worker {
                 let tx = self.tx.clone();
                 let ctx = self.ctx.clone();
                 std::thread::spawn(move || {
-                    let _guard = guard;
                     let downloads_dir = match paths::download_dir() {
                         Ok(dir) => dir,
                         Err(error) => {
                             let fallback_progress =
                                 installers.progress(None, client).ok().flatten();
+                            drop(guard);
                             Self::emit(
                                 &tx,
                                 &ctx,
@@ -514,6 +520,7 @@ impl Worker {
                         None
                     };
                     let status = desktop.lock().ok().map(|d| d.status());
+                    drop(guard);
                     Self::emit(
                         &tx,
                         &ctx,
@@ -529,7 +536,11 @@ impl Worker {
 
             WorkerCommand::CancelInstaller { client } => {
                 let result = self.installers.cancel(client);
-                Self::emit(&self.tx, &self.ctx, AppEvent::InstallerCancelled { result });
+                Self::emit(
+                    &self.tx,
+                    &self.ctx,
+                    AppEvent::InstallerCancelled { client, result },
+                );
             }
 
             WorkerCommand::OpenInstaller { client } => {
@@ -573,7 +584,6 @@ impl Worker {
                 let tx = self.tx.clone();
                 let ctx = self.ctx.clone();
                 std::thread::spawn(move || {
-                    let _guard = guard;
                     let tx_progress = tx.clone();
                     let ctx_progress = ctx.clone();
                     let result = updater.install_update(
@@ -591,6 +601,7 @@ impl Worker {
                             );
                         },
                     );
+                    drop(guard);
                     match result {
                         Ok(outcome) => Self::emit(&tx, &ctx, AppEvent::UpdateInstalled(outcome)),
                         Err(error) => Self::emit(&tx, &ctx, AppEvent::UpdateInstallFailed(error)),

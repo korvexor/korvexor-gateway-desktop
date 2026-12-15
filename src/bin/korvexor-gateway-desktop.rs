@@ -52,7 +52,7 @@ fn main() {
     let install_outcome: Arc<Mutex<Option<InstallOutcome>>> = Arc::new(Mutex::new(None));
     let outcome_for_app = Arc::clone(&install_outcome);
 
-    let _ = eframe::run_native(
+    if let Err(error) = eframe::run_native(
         "Korvexor Gateway",
         options,
         Box::new(move |cc| {
@@ -63,7 +63,9 @@ fn main() {
                 outcome_for_app,
             )))
         }),
-    );
+    ) {
+        eprintln!("Korvexor Gateway UI exited with error: {error}");
+    }
 
     drop(instance_guard.take());
 

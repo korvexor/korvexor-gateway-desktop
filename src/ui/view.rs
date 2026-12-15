@@ -9,9 +9,9 @@ use crate::ui::model::{
 };
 use crate::ui::theme::{self, Palette};
 use egui::{
-    Align, Align2, Area, Button, CentralPanel, Color32, CornerRadius, Frame, Id, Image, Key,
-    Layout, Margin, Order, PointerButton, RichText, Sense, Stroke, TextEdit, TextureHandle,
-    TopBottomPanel, Vec2, ViewportCommand, Window, vec2,
+    Align, Button, CentralPanel, Color32, CornerRadius, FontId, Frame, Id, Image, Key, Label,
+    Layout, Margin, Modal, Order, PointerButton, Rect, RichText, ScrollArea, Sense, Stroke,
+    TextEdit, TextureHandle, TopBottomPanel, Vec2, ViewportCommand, vec2,
 };
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
@@ -58,6 +58,7 @@ pub struct GatewayApp {
     last_countdown_tick: Option<Instant>,
     closing_for_update: bool,
     install_outcome: Arc<Mutex<Option<InstallOutcome>>>,
+    account_epoch: u64,
     report_account_errors: bool,
     pending_auto_apply_clients: Vec<Client>,
 }
@@ -76,9 +77,12 @@ impl GatewayApp {
         let (tx, rx) = mpsc::channel();
         let worker = Worker::new(desktop, installed_executable, tx, cc.egui_ctx.clone());
         let mut model = AppModel::new();
+        let initial_account_epoch = 1;
 
         worker.dispatch(WorkerCommand::RefreshStatus);
-        worker.dispatch(WorkerCommand::RefreshAccount);
+        worker.dispatch(WorkerCommand::RefreshAccount {
+            epoch: initial_account_epoch,
+        });
         worker.dispatch(WorkerCommand::HydrateInstallers);
         model.begin_update_check(false);
         worker.dispatch(WorkerCommand::CheckUpdate { manual: false });
@@ -91,9 +95,15 @@ impl GatewayApp {
             last_countdown_tick: None,
             closing_for_update: false,
             install_outcome,
+            account_epoch: initial_account_epoch,
             report_account_errors: false,
             pending_auto_apply_clients: Vec::new(),
         }
+    }
+
+    fn next_account_epoch(&mut self) -> u64 {
+        self.account_epoch = self.account_epoch.wrapping_add(1);
+        self.account_epoch
     }
 
     fn handle_event(&mut self, ctx: &egui::Context, event: AppEvent) {
@@ -124,7 +134,10 @@ impl GatewayApp {
                 }
             }
 
-            AppEvent::AccountLoaded(result) => {
+            AppEvent::AccountLoaded { epoch, result } => {
+                if epoch != self.account_epoch {
+                    return;
+                }
                 let report = self.report_account_errors;
                 self.report_account_errors = false;
                 self.model.account_loading = false;
@@ -300,12 +313,18 @@ impl GatewayApp {
                 }
             }
 
-            AppEvent::InstallerCancelled { result } => {
-                if let Err(error) = result {
+            AppEvent::InstallerCancelled { client, result } => match result {
+                Ok(true) => {
+                    if let Some(progress) = &mut self.model.installs[client_index(client)] {
+                        progress.message = "正在取消下载".into();
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => {
                     self.model.global_status = error;
                     self.model.global_status_error = true;
                 }
-            }
+            },
 
             AppEvent::InstallerOpened { client, result } => {
                 self.model.busy = false;
@@ -329,6 +348,9 @@ impl GatewayApp {
 
             AppEvent::UpdateInstalled(outcome) => {
                 let _ = self.model.finish_update_install(Ok(()));
+                // Keep UI locked while the window shuts down to hand off to the installer/relaunch.
+                self.model.busy = true;
+                self.model.updating = true;
                 if let Ok(mut slot) = self.install_outcome.lock() {
                     *slot = Some(outcome);
                 }
@@ -450,6 +472,7 @@ impl GatewayApp {
         if self.model.busy || self.model.account_loading {
             return;
         }
+        let _ = self.next_account_epoch();
         self.model.busy = true;
         if let Some(ActiveDialog::KeyEditor(editor)) = &mut self.model.active_dialog {
             editor.error.clear();
@@ -475,12 +498,13 @@ impl GatewayApp {
         if self.model.busy || self.model.account_loading {
             return;
         }
+        let epoch = self.next_account_epoch();
         self.model.account_loading = true;
         self.report_account_errors = report_errors;
         if let Some(ActiveDialog::Account(dialog)) = &mut self.model.active_dialog {
             dialog.error.clear();
         }
-        self.worker.dispatch(WorkerCommand::RefreshAccount);
+        self.worker.dispatch(WorkerCommand::RefreshAccount { epoch });
         self.worker.dispatch(WorkerCommand::RefreshStatus);
     }
 
@@ -488,6 +512,7 @@ impl GatewayApp {
         if self.model.busy || self.model.account_loading {
             return;
         }
+        let _ = self.next_account_epoch();
         self.model.account_loading = true;
         if let Some(ActiveDialog::Account(dialog)) = &mut self.model.active_dialog {
             dialog.error.clear();
@@ -513,8 +538,9 @@ impl GatewayApp {
 
     fn render_top_bar(&mut self, ctx: &egui::Context) {
         let header = self.model.header_view();
-        let mut any_control_hovered = false;
-        let mut header_rect = egui::Rect::NOTHING;
+        let mut control_rects: Vec<Rect> = Vec::with_capacity(8);
+        let mut header_rect = Rect::NOTHING;
+        let mut drag_started = false;
 
         TopBottomPanel::top("top_bar")
             .exact_height(56.0)
@@ -531,6 +557,9 @@ impl GatewayApp {
             )
             .show(ctx, |ui| {
                 header_rect = ui.max_rect();
+                let drag_resp = ui.interact(header_rect, Id::new("titlebar_drag"), Sense::drag());
+                drag_started = drag_resp.drag_started_by(PointerButton::Primary);
+
                 ui.painter().line_segment(
                     [header_rect.left_bottom(), header_rect.right_bottom()],
                     Stroke::new(1.0_f32, Palette::BORDER),
@@ -563,11 +592,13 @@ impl GatewayApp {
                                     w.inactive.fg_stroke = Stroke::new(1.0_f32, Palette::MUTED);
                                     w.hovered.weak_bg_fill = Palette::CLOSE_HOVER;
                                     w.hovered.bg_fill = Palette::CLOSE_HOVER;
-                                    w.hovered.bg_stroke = Stroke::new(1.0_f32, Palette::CLOSE_HOVER);
+                                    w.hovered.bg_stroke =
+                                        Stroke::new(1.0_f32, Palette::CLOSE_HOVER);
                                     w.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
                                     w.active.weak_bg_fill = Palette::CLOSE_HOVER;
                                     w.active.bg_fill = Palette::CLOSE_HOVER;
-                                    w.active.bg_stroke = Stroke::new(1.0_f32, Palette::CLOSE_HOVER);
+                                    w.active.bg_stroke =
+                                        Stroke::new(1.0_f32, Palette::CLOSE_HOVER);
                                     w.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
                                     ui.add_sized(
                                         vec2(30.0, 28.0),
@@ -579,8 +610,7 @@ impl GatewayApp {
                             })
                             .inner
                             .on_hover_text("关闭");
-                        any_control_hovered |=
-                            close_resp.hovered() || close_resp.is_pointer_button_down_on();
+                        control_rects.push(close_resp.rect);
                         if close_resp.clicked() {
                             ctx.send_viewport_cmd(ViewportCommand::Close);
                         }
@@ -605,8 +635,7 @@ impl GatewayApp {
                             })
                             .inner
                             .on_hover_text("最小化");
-                        any_control_hovered |=
-                            min_resp.hovered() || min_resp.is_pointer_button_down_on();
+                        control_rects.push(min_resp.rect);
                         if min_resp.clicked() {
                             ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
                         }
@@ -625,8 +654,7 @@ impl GatewayApp {
                                     quiet_button(ui, "取消更新", 12.5)
                                 })
                                 .inner;
-                            any_control_hovered |=
-                                resp.hovered() || resp.is_pointer_button_down_on();
+                            control_rects.push(resp.rect);
                             if resp.clicked() {
                                 self.model.update_status = "正在取消更新…".into();
                                 self.model.update_status_error = false;
@@ -644,8 +672,7 @@ impl GatewayApp {
                             if let Some(tip) = &header.install_update_tooltip {
                                 resp = resp.on_hover_text(tip);
                             }
-                            any_control_hovered |=
-                                resp.hovered() || resp.is_pointer_button_down_on();
+                            control_rects.push(resp.rect);
                             if resp.clicked()
                                 && let Some(version) = self.model.update_version.clone()
                             {
@@ -675,8 +702,7 @@ impl GatewayApp {
                                 })
                                 .inner
                                 .on_hover_text("检查更新");
-                            any_control_hovered |=
-                                resp.hovered() || resp.is_pointer_button_down_on();
+                            control_rects.push(resp.rect);
                             if resp.clicked() {
                                 self.start_update_check(true);
                             }
@@ -684,23 +710,26 @@ impl GatewayApp {
 
                         // Website button
                         let web_resp = quiet_button(ui, "官网 ↗", 12.5);
-                        any_control_hovered |=
-                            web_resp.hovered() || web_resp.is_pointer_button_down_on();
+                        control_rects.push(web_resp.rect);
                         if web_resp.clicked() {
                             self.worker.dispatch(WorkerCommand::OpenWebsite);
                         }
 
                         // Console button
                         let console_resp = quiet_button(ui, "控制台 ↗", 12.5);
-                        any_control_hovered |=
-                            console_resp.hovered() || console_resp.is_pointer_button_down_on();
+                        control_rects.push(console_resp.rect);
                         if console_resp.clicked() {
                             let url = self.model.console_url();
                             self.worker.dispatch(WorkerCommand::OpenAccountLink { url });
                         }
 
-                        // Account pill
-                        let display_label = truncate_chars(&header.account_label, 18);
+                        // Account pill with pixel-bounded truncation so wide CJK text never collides
+                        let display_label = ellipsize_to_width(
+                            ui,
+                            &header.account_label,
+                            FontId::proportional(12.5),
+                            116.0,
+                        );
                         let account_resp = ui
                             .add_enabled_ui(header.can_open_account, |ui| {
                                 ui.scope(|ui| {
@@ -736,17 +765,18 @@ impl GatewayApp {
                                     w.active.bg_stroke = Stroke::new(1.0_f32, border_hover);
                                     w.active.fg_stroke = Stroke::new(1.0_f32, fg);
                                     ui.add(
-                                        Button::new(RichText::new(display_label).size(12.5).color(fg))
-                                            .corner_radius(CornerRadius::same(14))
-                                            .min_size(vec2(0.0, 28.0)),
+                                        Button::new(
+                                            RichText::new(display_label).size(12.5).color(fg),
+                                        )
+                                        .corner_radius(CornerRadius::same(14))
+                                        .min_size(vec2(0.0, 28.0)),
                                     )
                                 })
                                 .inner
                             })
                             .inner
                             .on_hover_text(&header.account_tooltip);
-                        any_control_hovered |=
-                            account_resp.hovered() || account_resp.is_pointer_button_down_on();
+                        control_rects.push(account_resp.rect);
                         if account_resp.clicked() {
                             let panel = if self.model.account.signed_in {
                                 AccountPanel::Profile
@@ -759,15 +789,16 @@ impl GatewayApp {
                 });
             });
 
-        // Start frameless window drag on empty header press
-        if self.model.active_dialog.is_none() && !any_control_hovered {
-            let pressed_in_header = ctx.input(|i| {
-                i.pointer.button_pressed(PointerButton::Primary)
-                    && i.pointer
-                        .interact_pos()
-                        .is_some_and(|pos| header_rect.contains(pos))
+        // Start frameless window drag only on an actual primary drag outside all header controls
+        if self.model.active_dialog.is_none() && drag_started {
+            let pointer_pos = ctx.input(|i| {
+                i.pointer
+                    .press_origin()
+                    .or_else(|| i.pointer.interact_pos())
             });
-            if pressed_in_header {
+            let on_control = pointer_pos
+                .is_some_and(|pos| control_rects.iter().any(|rect| rect.contains(pos)));
+            if pointer_pos.is_some_and(|pos| header_rect.contains(pos)) && !on_control {
                 ctx.send_viewport_cmd(ViewportCommand::StartDrag);
             }
         }
@@ -782,50 +813,69 @@ impl GatewayApp {
                     .inner_margin(Margin::symmetric(20, 4)),
             )
             .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    if self.model.sandbox {
-                        Frame::new()
-                            .fill(Palette::WARN_BG)
-                            .stroke(Stroke::new(1.0_f32, Palette::WARN_BORDER))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::symmetric(8, 2))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new("隔离开发模式")
-                                        .size(11.5)
-                                        .strong()
-                                        .color(Palette::WARN_INK),
-                                );
-                            });
-                    }
-
-                    if !self.model.global_status.is_empty() {
-                        let color = if self.model.global_status_error {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !self.model.update_status.is_empty() {
+                        let color = if self.model.update_status_error {
                             Palette::ERR_INK
                         } else {
                             Palette::MUTED
                         };
-                        ui.label(
-                            RichText::new(&self.model.global_status)
-                                .size(12.0)
-                                .color(color),
+                        ui.allocate_ui_with_layout(
+                            vec2(260.0_f32.min(ui.available_width() * 0.45), 22.0),
+                            Layout::right_to_left(Align::Center),
+                            |ui| {
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(&self.model.update_status)
+                                            .size(12.0)
+                                            .color(color),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&self.model.update_status);
+                            },
                         );
                     }
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if !self.model.update_status.is_empty() {
-                            let color = if self.model.update_status_error {
-                                Palette::ERR_INK
-                            } else {
-                                Palette::MUTED
-                            };
-                            ui.label(
-                                RichText::new(&self.model.update_status)
-                                    .size(12.0)
-                                    .color(color),
-                            );
-                        }
-                    });
+                    let left_w = ui.available_width().max(40.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(left_w, 22.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            if self.model.sandbox {
+                                Frame::new()
+                                    .fill(Palette::WARN_BG)
+                                    .stroke(Stroke::new(1.0_f32, Palette::WARN_BORDER))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::symmetric(8, 2))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new("隔离开发模式")
+                                                .size(11.5)
+                                                .strong()
+                                                .color(Palette::WARN_INK),
+                                        );
+                                    });
+                            }
+
+                            if !self.model.global_status.is_empty() {
+                                let color = if self.model.global_status_error {
+                                    Palette::ERR_INK
+                                } else {
+                                    Palette::MUTED
+                                };
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(&self.model.global_status)
+                                            .size(12.0)
+                                            .color(color),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&self.model.global_status);
+                            }
+                        },
+                    );
                 });
             });
     }
@@ -863,48 +913,67 @@ impl GatewayApp {
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.label(RichText::new(&view.title).size(13.0).strong().color(title_color));
-                        if !view.sub.is_empty() {
-                            ui.label(RichText::new(&view.sub).size(12.0).color(sub_color));
-                        }
-                    });
+                // Lay out right-aligned action buttons first so long titles/subs never clip them
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if let Some(btn) = &view.tertiary
+                        && ui
+                            .add_enabled_ui(btn.enabled, |ui| quiet_button(ui, &btn.label, 12.5))
+                            .inner
+                            .clicked()
+                    {
+                        triggered_intent = Some(btn.intent.clone());
+                    }
+                    if let Some(btn) = &view.secondary
+                        && ui
+                            .add_enabled_ui(btn.enabled, |ui| {
+                                secondary_button(ui, &btn.label, Some(vec2(0.0, 30.0)), 12.5)
+                            })
+                            .inner
+                            .clicked()
+                    {
+                        triggered_intent = Some(btn.intent.clone());
+                    }
+                    if let Some(btn) = &view.primary
+                        && ui
+                            .add_enabled_ui(btn.enabled, |ui| {
+                                primary_button(ui, &btn.label, Some(vec2(0.0, 30.0)), 12.5)
+                            })
+                            .inner
+                            .clicked()
+                    {
+                        triggered_intent = Some(btn.intent.clone());
+                    }
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        if let Some(btn) = &view.tertiary
-                            && ui
-                                .add_enabled_ui(btn.enabled, |ui| {
-                                    quiet_button(ui, &btn.label, 12.5)
-                                })
-                                .inner
-                                .clicked()
-                        {
-                            triggered_intent = Some(btn.intent.clone());
-                        }
-                        if let Some(btn) = &view.secondary
-                            && ui
-                                .add_enabled_ui(btn.enabled, |ui| {
-                                    secondary_button(ui, &btn.label, Some(vec2(0.0, 30.0)), 12.5)
-                                })
-                                .inner
-                                .clicked()
-                        {
-                            triggered_intent = Some(btn.intent.clone());
-                        }
-                        if let Some(btn) = &view.primary
-                            && ui
-                                .add_enabled_ui(btn.enabled, |ui| {
-                                    primary_button(ui, &btn.label, Some(vec2(0.0, 30.0)), 12.5)
-                                })
-                                .inner
-                                .clicked()
-                        {
-                            triggered_intent = Some(btn.intent.clone());
-                        }
-                    });
+                    ui.add_space(6.0);
+                    let copy_w = ui.available_width().max(80.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(copy_w, 36.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.set_max_width(copy_w);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.add(
+                                Label::new(
+                                    RichText::new(&view.title)
+                                        .size(13.0)
+                                        .strong()
+                                        .color(title_color),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&view.title);
+                            if !view.sub.is_empty() {
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(&view.sub).size(12.0).color(sub_color),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&view.sub);
+                            }
+                        },
+                    );
                 });
             });
 
@@ -993,7 +1062,9 @@ impl GatewayApp {
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(8, 2))
                             .show(ui, |ui| {
-                                ui.label(RichText::new(card.badge_text).size(12.0).strong().color(fg));
+                                ui.label(
+                                    RichText::new(card.badge_text).size(12.0).strong().color(fg),
+                                );
                             });
                     });
                 });
@@ -1157,16 +1228,6 @@ impl GatewayApp {
             return;
         }
 
-        // Translucent scrim blocking background interaction
-        let screen = ctx.screen_rect();
-        Area::new(Id::new("modal_scrim"))
-            .fixed_pos(screen.min)
-            .order(Order::Middle)
-            .show(ctx, |ui| {
-                let _ = ui.allocate_response(screen.size(), Sense::click());
-                ui.painter().rect_filled(screen, 0.0, Palette::SCRIM);
-            });
-
         let busy = self.model.busy;
         let account_loading = self.model.account_loading;
         let locked = busy || account_loading;
@@ -1182,17 +1243,12 @@ impl GatewayApp {
             Some(ActiveDialog::Account(_)) => 440.0,
             _ => 420.0,
         };
+        let content_width = dialog_width - 40.0;
 
         let mut action: Option<DialogAction> = None;
 
-        Window::new("modal_dialog")
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .order(Order::Foreground)
-            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .min_width(dialog_width)
-            .max_width(dialog_width)
+        Modal::new(Id::new("modal_dialog"))
+            .backdrop_color(Palette::SCRIM)
             .frame(
                 Frame::new()
                     .fill(Palette::CARD)
@@ -1200,89 +1256,108 @@ impl GatewayApp {
                     .corner_radius(CornerRadius::same(12))
                     .inner_margin(Margin::same(20)),
             )
-            .show(ctx, |ui| match &mut self.model.active_dialog {
-                Some(ActiveDialog::KeyEditor(editor)) => {
-                    ui.label(
-                        RichText::new(&editor.title)
-                            .size(16.0)
-                            .strong()
-                            .color(Palette::INK),
-                    );
-                    ui.add_space(10.0);
-                    ui.label(RichText::new("Gateway API Key").size(13.0).strong().color(Palette::INK));
-                    ui.add_space(4.0);
+            .show(ctx, |ui| {
+                ui.set_width(content_width);
+                ui.set_max_width(content_width);
 
-                    let input_resp = ui
-                        .add_enabled_ui(!busy, |ui| {
-                            ui.add(
-                                TextEdit::singleline(&mut editor.key_input)
-                                    .password(true)
-                                    .hint_text(&editor.placeholder)
-                                    .desired_width(f32::INFINITY)
-                                    .margin(Margin::symmetric(10, 8)),
-                            )
-                        })
-                        .inner;
-                    let submitted_via_enter = input_resp.lost_focus()
-                        && ui.input(|i| i.key_pressed(Key::Enter))
-                        && editor.can_submit(busy);
+                match &mut self.model.active_dialog {
+                    Some(ActiveDialog::KeyEditor(editor)) => {
+                        ui.label(
+                            RichText::new(&editor.title)
+                                .size(16.0)
+                                .strong()
+                                .color(Palette::INK),
+                        );
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new("Gateway API Key")
+                                .size(13.0)
+                                .strong()
+                                .color(Palette::INK),
+                        );
+                        ui.add_space(4.0);
 
-                    if !editor.hint.is_empty() {
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(&editor.hint).size(12.5).color(Palette::MUTED));
-                    }
-                    if !editor.error.is_empty() {
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(&editor.error).size(12.5).color(Palette::ERR_INK));
-                    }
-
-                    ui.add_space(14.0);
-                    let can_submit = editor.can_submit(busy);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        if ui
-                            .add_enabled_ui(can_submit, |ui| {
-                                primary_button(ui, &editor.submit_label, Some(vec2(0.0, 32.0)), 13.0)
+                        let input_resp = ui
+                            .add_enabled_ui(!busy, |ui| {
+                                ui.add(
+                                    TextEdit::singleline(&mut editor.key_input)
+                                        .password(true)
+                                        .hint_text(&editor.placeholder)
+                                        .desired_width(f32::INFINITY)
+                                        .margin(Margin::symmetric(10, 8)),
+                                )
                             })
-                            .inner
-                            .clicked()
-                            || submitted_via_enter
-                        {
-                            action = Some(DialogAction::SubmitKey {
-                                client: editor.client,
-                                mode: editor.mode,
-                                key: editor.submitted_key(),
-                            });
+                            .inner;
+                        let submitted_via_enter = input_resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(Key::Enter))
+                            && editor.can_submit(busy);
+
+                        if !editor.hint.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(&editor.hint).size(12.5).color(Palette::MUTED));
+                        }
+                        if !editor.error.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(&editor.error)
+                                    .size(12.5)
+                                    .color(Palette::ERR_INK),
+                            );
                         }
 
-                        if ui
-                            .add_enabled_ui(!busy, |ui| quiet_button(ui, "取消", 13.0))
-                            .inner
-                            .clicked()
-                        {
-                            action = Some(DialogAction::Close);
-                        }
-
-                        if editor.show_official_download
-                            && ui
-                                .add_enabled_ui(!busy, |ui| quiet_button(ui, "官方下载", 13.0))
+                        ui.add_space(14.0);
+                        let can_submit = editor.can_submit(busy);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if ui
+                                .add_enabled_ui(can_submit, |ui| {
+                                    primary_button(
+                                        ui,
+                                        &editor.submit_label,
+                                        Some(vec2(0.0, 32.0)),
+                                        13.0,
+                                    )
+                                })
                                 .inner
                                 .clicked()
-                        {
-                            action = Some(DialogAction::OpenOfficialDownload(editor.client));
-                        }
-                    });
+                                || submitted_via_enter
+                            {
+                                action = Some(DialogAction::SubmitKey {
+                                    client: editor.client,
+                                    mode: editor.mode,
+                                    key: editor.submitted_key(),
+                                });
+                            }
 
-                    ui.add_space(12.0);
-                    let sep = ui.available_rect_before_wrap();
-                    ui.painter().line_segment(
-                        [egui::pos2(sep.left(), sep.top()), egui::pos2(sep.right(), sep.top())],
-                        Stroke::new(1.0_f32, Palette::BORDER),
-                    );
-                    ui.add_space(10.0);
+                            if ui
+                                .add_enabled_ui(!busy, |ui| quiet_button(ui, "取消", 13.0))
+                                .inner
+                                .clicked()
+                            {
+                                action = Some(DialogAction::Close);
+                            }
 
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(editor_prompt.text).size(12.5).color(Palette::MUTED));
+                            if editor.show_official_download
+                                && ui
+                                    .add_enabled_ui(!busy, |ui| quiet_button(ui, "官方下载", 13.0))
+                                    .inner
+                                    .clicked()
+                            {
+                                action = Some(DialogAction::OpenOfficialDownload(editor.client));
+                            }
+                        });
+
+                        ui.add_space(12.0);
+                        let sep = ui.available_rect_before_wrap();
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(sep.left(), sep.top()),
+                                egui::pos2(sep.right(), sep.top()),
+                            ],
+                            Stroke::new(1.0_f32, Palette::BORDER),
+                        );
+                        ui.add_space(10.0);
+
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if editor_prompt.show_quick_register
                                 && ui
@@ -1304,140 +1379,160 @@ impl GatewayApp {
                             {
                                 action = Some(DialogAction::AutoApplyClient(editor.client));
                             }
-                        });
-                    });
-                }
-
-                Some(ActiveDialog::Account(dialog)) => {
-                    // Header
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Korvexor 账号")
-                                .size(16.0)
-                                .strong()
-                                .color(Palette::INK),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .add_enabled_ui(!locked, |ui| quiet_button(ui, "关闭", 12.5))
-                                .inner
-                                .clicked()
-                            {
-                                action = Some(DialogAction::Close);
-                            }
-                        });
-                    });
-
-                    // Tabs (Register / Login)
-                    if dialog.show_tabs() {
-                        ui.add_space(10.0);
-                        Frame::new()
-                            .fill(Palette::SURFACE_2)
-                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::same(3))
-                            .show(ui, |ui| {
-                                let tab_w = (ui.available_width() - 4.0) / 2.0;
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    if ui
-                                        .add_enabled_ui(!locked, |ui| {
-                                            tab_button(
-                                                ui,
-                                                "邮箱快速注册",
-                                                dialog.panel == AccountPanel::Register,
-                                                tab_w,
-                                            )
-                                        })
-                                        .inner
-                                        .clicked()
-                                    {
-                                        action =
-                                            Some(DialogAction::SwitchAccountPanel(AccountPanel::Register));
-                                    }
-                                    if ui
-                                        .add_enabled_ui(!locked, |ui| {
-                                            tab_button(
-                                                ui,
-                                                "邮箱登录",
-                                                dialog.panel == AccountPanel::Login,
-                                                tab_w,
-                                            )
-                                        })
-                                        .inner
-                                        .clicked()
-                                    {
-                                        action =
-                                            Some(DialogAction::SwitchAccountPanel(AccountPanel::Login));
-                                    }
-                                });
-                            });
-                    }
-
-                    // Error banner
-                    if !dialog.error.is_empty() {
-                        ui.add_space(10.0);
-                        Frame::new()
-                            .fill(Palette::ERR_BG)
-                            .stroke(Stroke::new(1.0_f32, Palette::ERR_BORDER))
-                            .corner_radius(CornerRadius::same(7))
-                            .inner_margin(Margin::symmetric(10, 8))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(
-                                    RichText::new(&dialog.error)
-                                        .size(12.5)
-                                        .color(Palette::ERR_INK),
-                                );
-                            });
-                    }
-
-                    ui.add_space(12.0);
-
-                    match dialog.panel {
-                        AccountPanel::Register => {
-                            ui.label(RichText::new("邮箱地址").size(13.0).strong().color(Palette::INK));
-                            ui.add_space(4.0);
-                            ui.add_enabled_ui(!locked, |ui| {
-                                ui.add(
-                                    TextEdit::singleline(&mut dialog.register_email)
-                                        .hint_text("you@example.com")
-                                        .desired_width(f32::INFINITY)
-                                        .margin(Margin::symmetric(10, 7)),
-                                )
-                            });
-                            ui.add_space(8.0);
-                            ui.label(RichText::new("设置密码").size(13.0).strong().color(Palette::INK));
-                            ui.add_space(4.0);
-                            let pw_resp = ui
-                                .add_enabled_ui(!locked, |ui| {
+                            let left_w = ui.available_width().max(40.0);
+                            ui.allocate_ui_with_layout(
+                                vec2(left_w, 22.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
                                     ui.add(
-                                        TextEdit::singleline(&mut dialog.register_password)
-                                            .password(true)
-                                            .hint_text("至少 8 位密码")
+                                        Label::new(
+                                            RichText::new(editor_prompt.text)
+                                                .size(12.5)
+                                                .color(Palette::MUTED),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+                        });
+                    }
+
+                    Some(ActiveDialog::Account(dialog)) => {
+                        // Header
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Korvexor 账号")
+                                    .size(16.0)
+                                    .strong()
+                                    .color(Palette::INK),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add_enabled_ui(!locked, |ui| quiet_button(ui, "关闭", 12.5))
+                                    .inner
+                                    .clicked()
+                                {
+                                    action = Some(DialogAction::Close);
+                                }
+                            });
+                        });
+
+                        // Tabs (Register / Login)
+                        if dialog.show_tabs() {
+                            ui.add_space(10.0);
+                            Frame::new()
+                                .fill(Palette::SURFACE_2)
+                                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::same(3))
+                                .show(ui, |ui| {
+                                    let tab_w = (ui.available_width() - 4.0) / 2.0;
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        if ui
+                                            .add_enabled_ui(!locked, |ui| {
+                                                tab_button(
+                                                    ui,
+                                                    "邮箱快速注册",
+                                                    dialog.panel == AccountPanel::Register,
+                                                    tab_w,
+                                                )
+                                            })
+                                            .inner
+                                            .clicked()
+                                        {
+                                            action = Some(DialogAction::SwitchAccountPanel(
+                                                AccountPanel::Register,
+                                            ));
+                                        }
+                                        if ui
+                                            .add_enabled_ui(!locked, |ui| {
+                                                tab_button(
+                                                    ui,
+                                                    "邮箱登录",
+                                                    dialog.panel == AccountPanel::Login,
+                                                    tab_w,
+                                                )
+                                            })
+                                            .inner
+                                            .clicked()
+                                        {
+                                            action = Some(DialogAction::SwitchAccountPanel(
+                                                AccountPanel::Login,
+                                            ));
+                                        }
+                                    });
+                                });
+                        }
+
+                        // Error banner
+                        if !dialog.error.is_empty() {
+                            ui.add_space(10.0);
+                            Frame::new()
+                                .fill(Palette::ERR_BG)
+                                .stroke(Stroke::new(1.0_f32, Palette::ERR_BORDER))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new(&dialog.error)
+                                            .size(12.5)
+                                            .color(Palette::ERR_INK),
+                                    );
+                                });
+                        }
+
+                        ui.add_space(12.0);
+
+                        match dialog.panel {
+                            AccountPanel::Register => {
+                                ui.label(
+                                    RichText::new("邮箱地址")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(Palette::INK),
+                                );
+                                ui.add_space(4.0);
+                                ui.add_enabled_ui(!locked, |ui| {
+                                    ui.add(
+                                        TextEdit::singleline(&mut dialog.register_email)
+                                            .hint_text("you@example.com")
                                             .desired_width(f32::INFINITY)
                                             .margin(Margin::symmetric(10, 7)),
                                     )
-                                })
-                                .inner;
-                            let enter = pw_resp.lost_focus()
-                                && ui.input(|i| i.key_pressed(Key::Enter))
-                                && !locked;
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new("至少 8 位密码，注册即领 10 万免费体验 Token")
-                                    .size(12.0)
-                                    .color(Palette::MUTED),
-                            );
-
-                            if dialog.email_exists {
+                                });
                                 ui.add_space(8.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("该邮箱已注册")
-                                            .size(12.5)
-                                            .color(Palette::MUTED),
-                                    );
+                                ui.label(
+                                    RichText::new("设置密码")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(Palette::INK),
+                                );
+                                ui.add_space(4.0);
+                                let pw_resp = ui
+                                    .add_enabled_ui(!locked, |ui| {
+                                        ui.add(
+                                            TextEdit::singleline(&mut dialog.register_password)
+                                                .password(true)
+                                                .hint_text("至少 8 位密码")
+                                                .desired_width(f32::INFINITY)
+                                                .margin(Margin::symmetric(10, 7)),
+                                        )
+                                    })
+                                    .inner;
+                                let enter = pw_resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(Key::Enter))
+                                    && !locked;
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new("至少 8 位密码，注册即领 10 万免费体验 Token")
+                                        .size(12.0)
+                                        .color(Palette::MUTED),
+                                );
+
+                                if dialog.email_exists {
+                                    ui.add_space(8.0);
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if ui
                                             .add_enabled_ui(!locked, |ui| {
@@ -1448,48 +1543,58 @@ impl GatewayApp {
                                         {
                                             action = Some(DialogAction::SwitchRegisterToLogin);
                                         }
+                                        let left_w = ui.available_width().max(40.0);
+                                        ui.allocate_ui_with_layout(
+                                            vec2(left_w, 22.0),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    Label::new(
+                                                        RichText::new("该邮箱已注册")
+                                                            .size(12.5)
+                                                            .color(Palette::MUTED),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
                                     });
+                                }
+
+                                ui.add_space(14.0);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    if ui
+                                        .add_enabled_ui(!locked, |ui| {
+                                            primary_button(
+                                                ui,
+                                                "发送验证码并注册",
+                                                Some(vec2(0.0, 32.0)),
+                                                13.0,
+                                            )
+                                        })
+                                        .inner
+                                        .clicked()
+                                        || enter
+                                    {
+                                        action = Some(DialogAction::SubmitRegister {
+                                            email: dialog.register_email.clone(),
+                                            password: dialog.register_password.clone(),
+                                        });
+                                    }
+                                    if ui
+                                        .add_enabled_ui(!locked, |ui| quiet_button(ui, "取消", 13.0))
+                                        .inner
+                                        .clicked()
+                                    {
+                                        action = Some(DialogAction::Close);
+                                    }
                                 });
                             }
 
-                            ui.add_space(14.0);
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                if ui
-                                    .add_enabled_ui(!locked, |ui| {
-                                        primary_button(
-                                            ui,
-                                            "发送验证码并注册",
-                                            Some(vec2(0.0, 32.0)),
-                                            13.0,
-                                        )
-                                    })
-                                    .inner
-                                    .clicked()
-                                    || enter
-                                {
-                                    action = Some(DialogAction::SubmitRegister {
-                                        email: dialog.register_email.clone(),
-                                        password: dialog.register_password.clone(),
-                                    });
-                                }
-                                if ui
-                                    .add_enabled_ui(!locked, |ui| quiet_button(ui, "取消", 13.0))
-                                    .inner
-                                    .clicked()
-                                {
-                                    action = Some(DialogAction::Close);
-                                }
-                            });
-                        }
-
-                        AccountPanel::Verify => {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!("验证码已发送至 {}", dialog.verify_email))
-                                        .size(12.5)
-                                        .color(Palette::MUTED),
-                                );
+                            AccountPanel::Verify => {
+                                // Right-aligned button first so long email never clips "修改邮箱"
+                                let sent_text = format!("验证码已发送至 {}", dialog.verify_email);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if ui
                                         .add_enabled_ui(!locked, |ui| {
@@ -1500,40 +1605,50 @@ impl GatewayApp {
                                     {
                                         action = Some(DialogAction::BackToRegister);
                                     }
+                                    let left_w = ui.available_width().max(60.0);
+                                    ui.allocate_ui_with_layout(
+                                        vec2(left_w, 22.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new(&sent_text)
+                                                        .size(12.5)
+                                                        .color(Palette::MUTED),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&sent_text);
+                                        },
+                                    );
                                 });
-                            });
 
-                            ui.add_space(10.0);
-                            ui.label(
-                                RichText::new("6 位邮箱验证码")
-                                    .size(13.0)
-                                    .strong()
-                                    .color(Palette::INK),
-                            );
-                            ui.add_space(4.0);
-                            let code_resp = ui
-                                .add_enabled_ui(!locked, |ui| {
-                                    ui.add(
-                                        TextEdit::singleline(&mut dialog.verify_code)
-                                            .font(egui::FontId::monospace(18.0))
-                                            .hint_text("000000")
-                                            .char_limit(6)
-                                            .desired_width(f32::INFINITY)
-                                            .margin(Margin::symmetric(10, 8)),
-                                    )
-                                })
-                                .inner;
-                            let enter = code_resp.lost_focus()
-                                && ui.input(|i| i.key_pressed(Key::Enter))
-                                && !locked;
-
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
+                                ui.add_space(10.0);
                                 ui.label(
-                                    RichText::new(&dialog.verify_hint)
-                                        .size(12.5)
-                                        .color(Palette::MUTED),
+                                    RichText::new("6 位邮箱验证码")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(Palette::INK),
                                 );
+                                ui.add_space(4.0);
+                                let code_resp = ui
+                                    .add_enabled_ui(!locked, |ui| {
+                                        ui.add(
+                                            TextEdit::singleline(&mut dialog.verify_code)
+                                                .font(FontId::monospace(18.0))
+                                                .hint_text("000000")
+                                                .char_limit(6)
+                                                .desired_width(f32::INFINITY)
+                                                .margin(Margin::symmetric(10, 8)),
+                                        )
+                                    })
+                                    .inner;
+                                let enter = code_resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(Key::Enter))
+                                    && !locked;
+
+                                ui.add_space(8.0);
+                                // Right-aligned resend button first so long server message never clips it
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if ui
                                         .add_enabled_ui(can_resend, |ui| {
@@ -1544,381 +1659,442 @@ impl GatewayApp {
                                     {
                                         action = Some(DialogAction::ResendCode);
                                     }
+                                    let left_w = ui.available_width().max(60.0);
+                                    ui.allocate_ui_with_layout(
+                                        vec2(left_w, 22.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new(&dialog.verify_hint)
+                                                        .size(12.5)
+                                                        .color(Palette::MUTED),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&dialog.verify_hint);
+                                        },
+                                    );
                                 });
+
+                                ui.add_space(14.0);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    if ui
+                                        .add_enabled_ui(!locked, |ui| {
+                                            primary_button(
+                                                ui,
+                                                "验证并登录",
+                                                Some(vec2(0.0, 32.0)),
+                                                13.0,
+                                            )
+                                        })
+                                        .inner
+                                        .clicked()
+                                        || enter
+                                    {
+                                        action = Some(DialogAction::SubmitVerify {
+                                            code: dialog.verify_code.clone(),
+                                        });
+                                    }
+                                    if ui
+                                        .add_enabled_ui(!locked, |ui| quiet_button(ui, "返回", 13.0))
+                                        .inner
+                                        .clicked()
+                                    {
+                                        action = Some(DialogAction::BackToRegister);
+                                    }
+                                });
+                            }
+
+                            AccountPanel::Login => {
+                                ui.label(
+                                    RichText::new("邮箱地址")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(Palette::INK),
+                                );
+                                ui.add_space(4.0);
+                                ui.add_enabled_ui(!locked, |ui| {
+                                    ui.add(
+                                        TextEdit::singleline(&mut dialog.login_email)
+                                            .hint_text("you@example.com")
+                                            .desired_width(f32::INFINITY)
+                                            .margin(Margin::symmetric(10, 7)),
+                                    )
+                                });
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new("密码")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(Palette::INK),
+                                );
+                                ui.add_space(4.0);
+                                let pw_resp = ui
+                                    .add_enabled_ui(!locked, |ui| {
+                                        ui.add(
+                                            TextEdit::singleline(&mut dialog.login_password)
+                                                .password(true)
+                                                .desired_width(f32::INFINITY)
+                                                .margin(Margin::symmetric(10, 7)),
+                                        )
+                                    })
+                                    .inner;
+                                let enter = pw_resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(Key::Enter))
+                                    && !locked;
+
+                                if let Some(msg) = &dialog.turnstile_message {
+                                    let url = dialog
+                                        .turnstile_url
+                                        .clone()
+                                        .filter(|u| !u.trim().is_empty())
+                                        .unwrap_or_else(|| {
+                                            if pending_web_login_url.trim().is_empty() {
+                                                ACCOUNTS_URL.to_owned()
+                                            } else {
+                                                pending_web_login_url.clone()
+                                            }
+                                        });
+                                    ui.add_space(10.0);
+                                    Frame::new()
+                                        .fill(Palette::WARN_BG)
+                                        .stroke(Stroke::new(1.0_f32, Palette::WARN_BORDER))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .inner_margin(Margin::symmetric(12, 10))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.label(
+                                                RichText::new(msg)
+                                                    .size(12.5)
+                                                    .color(Palette::WARN_INK),
+                                            );
+                                            ui.add_space(8.0);
+                                            if ui
+                                                .add_enabled_ui(!locked, |ui| {
+                                                    primary_button(
+                                                        ui,
+                                                        "去网页登录 ↗",
+                                                        Some(vec2(0.0, 30.0)),
+                                                        12.5,
+                                                    )
+                                                })
+                                                .inner
+                                                .clicked()
+                                            {
+                                                action = Some(DialogAction::OpenExternal(url));
+                                            }
+                                        });
+                                }
+
+                                ui.add_space(14.0);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    if ui
+                                        .add_enabled_ui(!locked, |ui| {
+                                            primary_button(ui, "登录", Some(vec2(0.0, 32.0)), 13.0)
+                                        })
+                                        .inner
+                                        .clicked()
+                                        || enter
+                                    {
+                                        action = Some(DialogAction::SubmitLogin {
+                                            email: dialog.login_email.clone(),
+                                            password: dialog.login_password.clone(),
+                                        });
+                                    }
+                                    if ui
+                                        .add_enabled_ui(!locked, |ui| quiet_button(ui, "取消", 13.0))
+                                        .inner
+                                        .clicked()
+                                    {
+                                        action = Some(DialogAction::Close);
+                                    }
+                                });
+                            }
+
+                            AccountPanel::Profile => {
+                                let col_w = (content_width - 8.0) / 2.0;
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    profile_stat_card(ui, "账号邮箱", &profile_view.email, col_w);
+                                    profile_stat_card(ui, "工作区", &profile_view.workspace, col_w);
+                                });
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    profile_stat_card(ui, "套餐方案", &profile_view.tier, col_w);
+                                    profile_stat_card(
+                                        ui,
+                                        "近 30 天用量 / AST 省钱",
+                                        &profile_view.usage_30d,
+                                        col_w,
+                                    );
+                                });
+
+                                if let Some(meter) = &profile_view.trial_meter {
+                                    ui.add_space(10.0);
+                                    Frame::new()
+                                        .fill(Palette::SURFACE)
+                                        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .inner_margin(Margin::symmetric(12, 10))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new("体验包余量")
+                                                        .size(12.5)
+                                                        .color(Palette::MUTED),
+                                                );
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new(&meter.text)
+                                                                .size(12.5)
+                                                                .strong()
+                                                                .color(Palette::INK),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                            ui.add_space(6.0);
+                                            let (bar_rect, _) = ui.allocate_exact_size(
+                                                vec2(ui.available_width(), 7.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().rect_filled(
+                                                bar_rect,
+                                                CornerRadius::same(4),
+                                                Palette::BORDER,
+                                            );
+                                            let fill_w = bar_rect.width()
+                                                * (f32::from(meter.percent) / 100.0);
+                                            if fill_w > 0.0 {
+                                                let fill_rect = Rect::from_min_size(
+                                                    bar_rect.min,
+                                                    vec2(fill_w, bar_rect.height()),
+                                                );
+                                                let fill_color = if meter.warn {
+                                                    Palette::WARN_INK
+                                                } else {
+                                                    Palette::ACCENT
+                                                };
+                                                ui.painter().rect_filled(
+                                                    fill_rect,
+                                                    CornerRadius::same(4),
+                                                    fill_color,
+                                                );
+                                            }
+                                        });
+                                }
+
+                                ui.add_space(14.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                                    if ui
+                                        .add_enabled_ui(!locked, |ui| {
+                                            primary_button(
+                                                ui,
+                                                "打开控制台 ↗",
+                                                Some(vec2(0.0, 30.0)),
+                                                12.5,
+                                            )
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        action =
+                                            Some(DialogAction::OpenExternal(console_url.clone()));
+                                    }
+                                    if ui
+                                        .add_enabled_ui(!locked, |ui| {
+                                            secondary_button(
+                                                ui,
+                                                "升级 / 绑自有 Key ↗",
+                                                Some(vec2(0.0, 30.0)),
+                                                12.5,
+                                            )
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        action =
+                                            Some(DialogAction::OpenExternal(upgrade_url.clone()));
+                                    }
+                                    if ui
+                                        .add_enabled_ui(!locked, |ui| {
+                                            quiet_button(ui, "刷新状态", 12.5)
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        action = Some(DialogAction::RefreshAccount(true));
+                                    }
+                                    if ui
+                                        .add_enabled_ui(!locked, |ui| {
+                                            quiet_button(ui, "退出登录", 12.5)
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        action = Some(DialogAction::Logout);
+                                    }
+                                });
+                            }
+                        }
+                    }
+
+                    Some(ActiveDialog::ClientStatus(dialog)) => {
+                        ui.label(
+                            RichText::new(&dialog.title)
+                                .size(16.0)
+                                .strong()
+                                .color(Palette::INK),
+                        );
+                        ui.add_space(8.0);
+                        ScrollArea::vertical()
+                            .max_height(220.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(&dialog.detail)
+                                            .size(13.0)
+                                            .color(Palette::INK_SUB),
+                                    )
+                                    .wrap(),
+                                );
                             });
 
-                            ui.add_space(14.0);
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                if ui
-                                    .add_enabled_ui(!locked, |ui| {
+                        if let Some(path) = &dialog.profile_path {
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new("配置文件")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(Palette::INK),
+                            );
+                            ui.add_space(4.0);
+                            let mut readonly = path.as_str();
+                            Frame::new()
+                                .fill(Palette::SURFACE_2)
+                                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        TextEdit::singleline(&mut readonly)
+                                            .frame(false)
+                                            .desired_width(f32::INFINITY)
+                                            .text_color(Palette::INK_SUB),
+                                    );
+                                });
+                        }
+
+                        ui.add_space(16.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+
+                            if ui
+                                .add_enabled_ui(!busy, |ui| {
+                                    quiet_button(ui, &dialog.close_label, 13.0)
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                action = Some(DialogAction::Close);
+                            }
+
+                            if dialog.show_official_download
+                                && let Some(client) = dialog.client
+                                && ui
+                                    .add_enabled_ui(!busy, |ui| {
                                         primary_button(
                                             ui,
-                                            "验证并登录",
+                                            "官方下载",
                                             Some(vec2(0.0, 32.0)),
                                             13.0,
                                         )
                                     })
                                     .inner
                                     .clicked()
-                                    || enter
-                                {
-                                    action = Some(DialogAction::SubmitVerify {
-                                        code: dialog.verify_code.clone(),
-                                    });
-                                }
-                                if ui
-                                    .add_enabled_ui(!locked, |ui| quiet_button(ui, "返回", 13.0))
-                                    .inner
-                                    .clicked()
-                                {
-                                    action = Some(DialogAction::BackToRegister);
-                                }
-                            });
-                        }
-
-                        AccountPanel::Login => {
-                            ui.label(RichText::new("邮箱地址").size(13.0).strong().color(Palette::INK));
-                            ui.add_space(4.0);
-                            ui.add_enabled_ui(!locked, |ui| {
-                                ui.add(
-                                    TextEdit::singleline(&mut dialog.login_email)
-                                        .hint_text("you@example.com")
-                                        .desired_width(f32::INFINITY)
-                                        .margin(Margin::symmetric(10, 7)),
-                                )
-                            });
-                            ui.add_space(8.0);
-                            ui.label(RichText::new("密码").size(13.0).strong().color(Palette::INK));
-                            ui.add_space(4.0);
-                            let pw_resp = ui
-                                .add_enabled_ui(!locked, |ui| {
-                                    ui.add(
-                                        TextEdit::singleline(&mut dialog.login_password)
-                                            .password(true)
-                                            .desired_width(f32::INFINITY)
-                                            .margin(Margin::symmetric(10, 7)),
-                                    )
-                                })
-                                .inner;
-                            let enter = pw_resp.lost_focus()
-                                && ui.input(|i| i.key_pressed(Key::Enter))
-                                && !locked;
-
-                            if let Some(msg) = &dialog.turnstile_message {
-                                let url = dialog
-                                    .turnstile_url
-                                    .clone()
-                                    .filter(|u| !u.trim().is_empty())
-                                    .unwrap_or_else(|| {
-                                        if pending_web_login_url.trim().is_empty() {
-                                            ACCOUNTS_URL.to_owned()
-                                        } else {
-                                            pending_web_login_url.clone()
-                                        }
-                                    });
-                                ui.add_space(10.0);
-                                Frame::new()
-                                    .fill(Palette::WARN_BG)
-                                    .stroke(Stroke::new(1.0_f32, Palette::WARN_BORDER))
-                                    .corner_radius(CornerRadius::same(8))
-                                    .inner_margin(Margin::symmetric(12, 10))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.label(
-                                            RichText::new(msg)
-                                                .size(12.5)
-                                                .color(Palette::WARN_INK),
-                                        );
-                                        ui.add_space(8.0);
-                                        if ui
-                                            .add_enabled_ui(!locked, |ui| {
-                                                primary_button(
-                                                    ui,
-                                                    "去网页登录 ↗",
-                                                    Some(vec2(0.0, 30.0)),
-                                                    12.5,
-                                                )
-                                            })
-                                            .inner
-                                            .clicked()
-                                        {
-                                            action = Some(DialogAction::OpenExternal(url));
-                                        }
-                                    });
+                            {
+                                action = Some(DialogAction::OpenOfficialDownload(client));
                             }
 
-                            ui.add_space(14.0);
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                if ui
-                                    .add_enabled_ui(!locked, |ui| {
-                                        primary_button(ui, "登录", Some(vec2(0.0, 32.0)), 13.0)
-                                    })
-                                    .inner
-                                    .clicked()
-                                    || enter
-                                {
-                                    action = Some(DialogAction::SubmitLogin {
-                                        email: dialog.login_email.clone(),
-                                        password: dialog.login_password.clone(),
-                                    });
-                                }
-                                if ui
-                                    .add_enabled_ui(!locked, |ui| quiet_button(ui, "取消", 13.0))
-                                    .inner
-                                    .clicked()
-                                {
-                                    action = Some(DialogAction::Close);
-                                }
-                            });
-                        }
-
-                        AccountPanel::Profile => {
-                            let col_w = (ui.available_width() - 8.0) / 2.0;
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                profile_stat_card(ui, "账号邮箱", &profile_view.email, col_w);
-                                profile_stat_card(ui, "工作区", &profile_view.workspace, col_w);
-                            });
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                profile_stat_card(ui, "套餐方案", &profile_view.tier, col_w);
-                                profile_stat_card(
-                                    ui,
-                                    "近 30 天用量 / AST 省钱",
-                                    &profile_view.usage_30d,
-                                    col_w,
-                                );
-                            });
-
-                            if let Some(meter) = &profile_view.trial_meter {
-                                ui.add_space(10.0);
-                                Frame::new()
-                                    .fill(Palette::SURFACE)
-                                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                                    .corner_radius(CornerRadius::same(8))
-                                    .inner_margin(Margin::symmetric(12, 10))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new("体验包余量")
-                                                    .size(12.5)
-                                                    .color(Palette::MUTED),
-                                            );
-                                            ui.with_layout(
-                                                Layout::right_to_left(Align::Center),
-                                                |ui| {
-                                                    ui.label(
-                                                        RichText::new(&meter.text)
-                                                            .size(12.5)
-                                                            .strong()
-                                                            .color(Palette::INK),
-                                                    );
-                                                },
-                                            );
-                                        });
-                                        ui.add_space(6.0);
-                                        let (bar_rect, _) = ui.allocate_exact_size(
-                                            vec2(ui.available_width(), 7.0),
-                                            Sense::hover(),
-                                        );
-                                        ui.painter().rect_filled(
-                                            bar_rect,
-                                            CornerRadius::same(4),
-                                            Palette::BORDER,
-                                        );
-                                        let fill_w =
-                                            bar_rect.width() * (f32::from(meter.percent) / 100.0);
-                                        if fill_w > 0.0 {
-                                            let fill_rect = egui::Rect::from_min_size(
-                                                bar_rect.min,
-                                                vec2(fill_w, bar_rect.height()),
-                                            );
-                                            let fill_color = if meter.warn {
-                                                Palette::WARN_INK
-                                            } else {
-                                                Palette::ACCENT
-                                            };
-                                            ui.painter().rect_filled(
-                                                fill_rect,
-                                                CornerRadius::same(4),
-                                                fill_color,
-                                            );
-                                        }
-                                    });
-                            }
-
-                            ui.add_space(14.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                                if ui
-                                    .add_enabled_ui(!locked, |ui| {
+                            if let Some(confirm) = &dialog.confirm_action
+                                && ui
+                                    .add_enabled_ui(!busy, |ui| {
                                         primary_button(
                                             ui,
-                                            "打开控制台 ↗",
-                                            Some(vec2(0.0, 30.0)),
-                                            12.5,
+                                            &confirm.label,
+                                            Some(vec2(0.0, 32.0)),
+                                            13.0,
                                         )
                                     })
                                     .inner
                                     .clicked()
-                                {
-                                    action = Some(DialogAction::OpenExternal(console_url.clone()));
-                                }
-                                if ui
-                                    .add_enabled_ui(!locked, |ui| {
-                                        secondary_button(
-                                            ui,
-                                            "升级 / 绑自有 Key ↗",
-                                            Some(vec2(0.0, 30.0)),
-                                            12.5,
-                                        )
-                                    })
-                                    .inner
-                                    .clicked()
-                                {
-                                    action = Some(DialogAction::OpenExternal(upgrade_url.clone()));
-                                }
-                                if ui
-                                    .add_enabled_ui(!locked, |ui| quiet_button(ui, "刷新状态", 12.5))
-                                    .inner
-                                    .clicked()
-                                {
-                                    action = Some(DialogAction::RefreshAccount(true));
-                                }
-                                if ui
-                                    .add_enabled_ui(!locked, |ui| quiet_button(ui, "退出登录", 12.5))
-                                    .inner
-                                    .clicked()
-                                {
-                                    action = Some(DialogAction::Logout);
-                                }
-                            });
-                        }
-                    }
-                }
-
-                Some(ActiveDialog::ClientStatus(dialog)) => {
-                    ui.label(
-                        RichText::new(&dialog.title)
-                            .size(16.0)
-                            .strong()
-                            .color(Palette::INK),
-                    );
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(&dialog.detail)
-                            .size(13.0)
-                            .color(Palette::INK_SUB),
-                    );
-
-                    if let Some(path) = &dialog.profile_path {
-                        ui.add_space(10.0);
-                        ui.label(
-                            RichText::new("配置文件")
-                                .size(13.0)
-                                .strong()
-                                .color(Palette::INK),
-                        );
-                        ui.add_space(4.0);
-                        let mut readonly = path.clone();
-                        Frame::new()
-                            .fill(Palette::SURFACE_2)
-                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                            .corner_radius(CornerRadius::same(7))
-                            .inner_margin(Margin::symmetric(8, 6))
-                            .show(ui, |ui| {
-                                ui.add(
-                                    TextEdit::singleline(&mut readonly)
-                                        .interactive(false)
-                                        .frame(false)
-                                        .desired_width(f32::INFINITY)
-                                        .text_color(Palette::INK_SUB),
-                                );
-                            });
-                    }
-
-                    ui.add_space(16.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-
-                        if ui
-                            .add_enabled_ui(!busy, |ui| quiet_button(ui, &dialog.close_label, 13.0))
-                            .inner
-                            .clicked()
-                        {
-                            action = Some(DialogAction::Close);
-                        }
-
-                        if dialog.show_official_download
-                            && let Some(client) = dialog.client
-                            && ui
-                                .add_enabled_ui(!busy, |ui| {
-                                    primary_button(ui, "官方下载", Some(vec2(0.0, 32.0)), 13.0)
-                                })
-                                .inner
-                                .clicked()
-                        {
-                            action = Some(DialogAction::OpenOfficialDownload(client));
-                        }
-
-                        if let Some(confirm) = &dialog.confirm_action
-                            && ui
-                                .add_enabled_ui(!busy, |ui| {
-                                    primary_button(ui, &confirm.label, Some(vec2(0.0, 32.0)), 13.0)
-                                })
-                                .inner
-                                .clicked()
-                        {
-                            action = Some(DialogAction::ExecuteConfirm(confirm.kind.clone()));
-                        }
-
-                        if dialog.show_confirm_restore
-                            && let Some(client) = dialog.client
-                            && ui
-                                .add_enabled_ui(!busy, |ui| {
-                                    primary_button(ui, "确认恢复", Some(vec2(0.0, 32.0)), 13.0)
-                                })
-                                .inner
-                                .clicked()
-                        {
-                            action = Some(DialogAction::ConfirmRestore(client));
-                        }
-
-                        if dialog.show_confirm_import
-                            && let Some(client) = dialog.client
-                            && ui
-                                .add_enabled_ui(!busy, |ui| {
-                                    primary_button(ui, "确认导入", Some(vec2(0.0, 32.0)), 13.0)
-                                })
-                                .inner
-                                .clicked()
-                        {
-                            action = Some(DialogAction::ConfirmImport(client));
-                        }
-
-                        if let Some(path) = &dialog.profile_path {
-                            let label = if dialog.copied {
-                                "已复制"
-                            } else {
-                                "复制路径"
-                            };
-                            if ui
-                                .add_enabled_ui(!busy, |ui| quiet_button(ui, label, 13.0))
-                                .inner
-                                .clicked()
                             {
-                                ctx.copy_text(path.clone());
-                                dialog.copied = true;
+                                action = Some(DialogAction::ExecuteConfirm(confirm.kind.clone()));
                             }
-                        }
-                    });
-                }
 
-                None => {}
+                            if dialog.show_confirm_restore
+                                && let Some(client) = dialog.client
+                                && ui
+                                    .add_enabled_ui(!busy, |ui| {
+                                        primary_button(
+                                            ui,
+                                            "确认恢复",
+                                            Some(vec2(0.0, 32.0)),
+                                            13.0,
+                                        )
+                                    })
+                                    .inner
+                                    .clicked()
+                            {
+                                action = Some(DialogAction::ConfirmRestore(client));
+                            }
+
+                            if dialog.show_confirm_import
+                                && let Some(client) = dialog.client
+                                && ui
+                                    .add_enabled_ui(!busy, |ui| {
+                                        primary_button(
+                                            ui,
+                                            "确认导入",
+                                            Some(vec2(0.0, 32.0)),
+                                            13.0,
+                                        )
+                                    })
+                                    .inner
+                                    .clicked()
+                            {
+                                action = Some(DialogAction::ConfirmImport(client));
+                            }
+
+                            if let Some(path) = &dialog.profile_path {
+                                let label = if dialog.copied {
+                                    "已复制"
+                                } else {
+                                    "复制路径"
+                                };
+                                if ui
+                                    .add_enabled_ui(!busy, |ui| quiet_button(ui, label, 13.0))
+                                    .inner
+                                    .clicked()
+                                {
+                                    ctx.copy_text(path.clone());
+                                    dialog.copied = true;
+                                }
+                            }
+                        });
+                    }
+
+                    None => {}
+                }
             });
 
         if let Some(dialog_action) = action {
@@ -1959,8 +2135,12 @@ impl GatewayApp {
             }
             DialogAction::BackToRegister => self.model.account_back_to_register(),
             DialogAction::SubmitRegister { email, password } => {
+                if self.model.busy || self.model.account_loading {
+                    return;
+                }
                 match validate_register_inputs(&email, &password) {
                     Ok((email, password)) => {
+                        let _ = self.next_account_epoch();
                         if let Some(ActiveDialog::Account(dialog)) = &mut self.model.active_dialog {
                             dialog.clear_notices();
                         }
@@ -1976,33 +2156,42 @@ impl GatewayApp {
                     }
                 }
             }
-            DialogAction::SubmitVerify { code } => match validate_verify_code(&code) {
-                Ok(code) => {
-                    let email = self.model.pending_verify_email.trim().to_owned();
-                    if email.is_empty() {
-                        if let Some(ActiveDialog::Account(dialog)) = &mut self.model.active_dialog {
-                            dialog.error = "缺少待验证邮箱，请返回重试".into();
+            DialogAction::SubmitVerify { code } => {
+                if self.model.busy || self.model.account_loading {
+                    return;
+                }
+                match validate_verify_code(&code) {
+                    Ok(code) => {
+                        let email = self.model.pending_verify_email.trim().to_owned();
+                        if email.is_empty() {
+                            if let Some(ActiveDialog::Account(dialog)) =
+                                &mut self.model.active_dialog
+                            {
+                                dialog.error = "缺少待验证邮箱，请返回重试".into();
+                            }
+                            return;
                         }
-                        return;
+                        let _ = self.next_account_epoch();
+                        if let Some(ActiveDialog::Account(dialog)) = &mut self.model.active_dialog {
+                            dialog.clear_notices();
+                        }
+                        self.model.account_loading = true;
+                        self.worker
+                            .dispatch(WorkerCommand::VerifyEmail { email, code });
                     }
-                    if let Some(ActiveDialog::Account(dialog)) = &mut self.model.active_dialog {
-                        dialog.clear_notices();
+                    Err(error) => {
+                        if let Some(ActiveDialog::Account(dialog)) = &mut self.model.active_dialog {
+                            dialog.clear_notices();
+                            dialog.error = error;
+                        }
                     }
-                    self.model.account_loading = true;
-                    self.worker
-                        .dispatch(WorkerCommand::VerifyEmail { email, code });
                 }
-                Err(error) => {
-                    if let Some(ActiveDialog::Account(dialog)) = &mut self.model.active_dialog {
-                        dialog.clear_notices();
-                        dialog.error = error;
-                    }
-                }
-            },
+            }
             DialogAction::ResendCode => {
                 if !self.model.can_resend_code() {
                     return;
                 }
+                let _ = self.next_account_epoch();
                 let email = self.model.pending_verify_email.trim().to_owned();
                 if let Some(ActiveDialog::Account(dialog)) = &mut self.model.active_dialog {
                     dialog.error.clear();
@@ -2011,8 +2200,12 @@ impl GatewayApp {
                 self.worker.dispatch(WorkerCommand::ResendCode { email });
             }
             DialogAction::SubmitLogin { email, password } => {
+                if self.model.busy || self.model.account_loading {
+                    return;
+                }
                 match validate_login_inputs(&email, &password) {
                     Ok((email, password)) => {
+                        let _ = self.next_account_epoch();
                         if let Some(ActiveDialog::Account(dialog)) = &mut self.model.active_dialog {
                             dialog.clear_notices();
                         }
@@ -2087,16 +2280,12 @@ impl eframe::App for GatewayApp {
         self.render_status_bar(ctx);
 
         CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(Palette::SURFACE)
-                    .inner_margin(Margin {
-                        left: 20,
-                        right: 20,
-                        top: 14,
-                        bottom: 8,
-                    }),
-            )
+            .frame(Frame::new().fill(Palette::SURFACE).inner_margin(Margin {
+                left: 20,
+                right: 20,
+                top: 14,
+                bottom: 8,
+            }))
             .show(ctx, |ui| {
                 self.render_onboarding_bar(ui);
                 ui.add_space(12.0);
@@ -2109,13 +2298,16 @@ impl eframe::App for GatewayApp {
 
         // Crisp 1px outer frame around the frameless window
         let screen = ctx.screen_rect();
-        ctx.layer_painter(egui::LayerId::new(Order::Foreground, Id::new("window_border")))
-            .rect_stroke(
-                screen.shrink(0.5),
-                CornerRadius::ZERO,
-                Stroke::new(1.0_f32, Palette::BORDER),
-                egui::StrokeKind::Inside,
-            );
+        ctx.layer_painter(egui::LayerId::new(
+            Order::Foreground,
+            Id::new("window_border"),
+        ))
+        .rect_stroke(
+            screen.shrink(0.5),
+            CornerRadius::ZERO,
+            Stroke::new(1.0_f32, Palette::BORDER),
+            egui::StrokeKind::Inside,
+        );
     }
 }
 
@@ -2139,8 +2331,13 @@ fn primary_button(
         w.active.bg_fill = Palette::ACCENT_HOVER;
         w.active.bg_stroke = Stroke::new(1.0_f32, Palette::ACCENT_HOVER);
         w.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-        let mut btn = Button::new(RichText::new(text).size(font_size).strong().color(Color32::WHITE))
-            .corner_radius(CornerRadius::same(7));
+        let mut btn = Button::new(
+            RichText::new(text)
+                .size(font_size)
+                .strong()
+                .color(Color32::WHITE),
+        )
+        .corner_radius(CornerRadius::same(7));
         if let Some(size) = min_size {
             btn = btn.min_size(size);
         }
@@ -2260,33 +2457,49 @@ fn tab_button(ui: &mut egui::Ui, text: &str, selected: bool, width: f32) -> egui
 }
 
 fn profile_stat_card(ui: &mut egui::Ui, label: &str, value: &str, width: f32) {
+    let inner_w = (width - 22.0).max(80.0);
     Frame::new()
         .fill(Palette::SURFACE)
         .stroke(Stroke::new(1.0_f32, Palette::BORDER))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(11, 9))
         .show(ui, |ui| {
-            ui.set_width((width - 22.0).max(80.0));
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(RichText::new(label).size(11.5).color(Palette::MUTED));
-                ui.label(
-                    RichText::new(truncate_chars(value, 24))
-                        .size(13.0)
-                        .strong()
-                        .color(Palette::INK),
+                ui.add(Label::new(RichText::new(label).size(11.5).color(Palette::MUTED)).truncate());
+                ui.add(
+                    Label::new(RichText::new(value).size(13.0).strong().color(Palette::INK))
+                        .truncate(),
                 )
                 .on_hover_text(value);
             });
         });
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let prefix: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{prefix}…")
-    } else {
-        prefix
-    }
+fn ellipsize_to_width(ui: &egui::Ui, text: &str, font_id: FontId, max_width: f32) -> String {
+    ui.fonts(|fonts| {
+        let total = fonts
+            .layout_no_wrap(text.to_owned(), font_id.clone(), Palette::INK)
+            .size()
+            .x;
+        if total <= max_width {
+            return text.to_owned();
+        }
+        let ellipsis_w = fonts.glyph_width(&font_id, '…');
+        let budget = (max_width - ellipsis_w).max(0.0);
+        let mut used = 0.0_f32;
+        let mut out = String::new();
+        for ch in text.chars() {
+            let w = fonts.glyph_width(&font_id, ch);
+            if used + w > budget && !out.is_empty() {
+                break;
+            }
+            used += w;
+            out.push(ch);
+        }
+        out.push('…');
+        out
+    })
 }

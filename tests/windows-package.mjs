@@ -64,6 +64,7 @@ test('Windows MSI uninstall cleanup removes both client keys and account keyring
     const values = [...match[2].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
     arrays.set(match[1], values);
   }
+  assert.deepEqual(arrays.get('Clients'), ['codex', 'claude']);
 
   const deletedTargets = new Set();
   for (const match of body.matchAll(/foreach\s*\(string\s+(\w+)\s+in\s+(\w+)\)\s*\{([\s\S]*?)\}/g)) {

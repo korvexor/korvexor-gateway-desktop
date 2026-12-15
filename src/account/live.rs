@@ -1,6 +1,6 @@
 use super::{
     ACCOUNTS_ROOT, AccountSession, KeyCreateFetch, ParsedLogin, ParsedRegister, RefreshFetch,
-    ResendResponse, SummaryFetch, parse_key_create_response, parse_login_response,
+    ResendResponse, SummaryFetch, is_valid_token, parse_key_create_response, parse_login_response,
     parse_refresh_response, parse_register_response, parse_resend_response, parse_summary_response,
     parse_verify_confirm_response,
 };
@@ -46,10 +46,6 @@ fn read_bounded_response(
         return Err(format!("{service}响应超出预期长度"));
     }
     Ok((status, body))
-}
-
-fn is_valid_bearer(token: &str) -> bool {
-    !token.is_empty() && token.chars().all(|c| c.is_ascii_graphic())
 }
 
 fn send_json(
@@ -125,7 +121,7 @@ pub fn login(email: &str, password: &str) -> Result<ParsedLogin, String> {
 }
 
 pub fn refresh(email: &str, refresh_token: &str) -> Result<RefreshFetch, String> {
-    if !is_valid_bearer(refresh_token) {
+    if !is_valid_token(refresh_token) {
         return Ok(RefreshFetch::Unauthorized);
     }
     let url = format!("{ACCOUNTS_ROOT}/v1/auth/refresh");
@@ -137,7 +133,7 @@ pub fn refresh(email: &str, refresh_token: &str) -> Result<RefreshFetch, String>
 }
 
 pub fn fetch_desktop_summary(email: &str, access_token: &str) -> Result<SummaryFetch, String> {
-    if !is_valid_bearer(access_token) {
+    if !is_valid_token(access_token) {
         return Ok(SummaryFetch::Unauthorized);
     }
     let url = format!("{GATEWAY_ROOT}/v1/desktop/summary");
@@ -146,7 +142,7 @@ pub fn fetch_desktop_summary(email: &str, access_token: &str) -> Result<SummaryF
 }
 
 pub fn create_desktop_api_key(access_token: &str, label: &str) -> Result<KeyCreateFetch, String> {
-    if !is_valid_bearer(access_token) {
+    if !is_valid_token(access_token) {
         return Ok(KeyCreateFetch::Unauthorized);
     }
     let url = format!("{GATEWAY_ROOT}/v1/key-actions");

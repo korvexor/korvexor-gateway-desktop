@@ -132,6 +132,43 @@ pub fn initial_client_state(client: Client) -> ClientState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientOperation {
+    Apply,
+    TestInference,
+    Restart,
+    Restore,
+    ConfirmImport,
+    ConfirmRestore,
+}
+
+impl ClientOperation {
+    pub fn default_success_label(self) -> &'static str {
+        match self {
+            Self::Apply => "配置已保存",
+            Self::TestInference => "连接正常",
+            Self::Restart => "应用已重启",
+            Self::Restore => "配置已恢复",
+            Self::ConfirmImport => "已确认导入",
+            Self::ConfirmRestore => "已确认恢复",
+        }
+    }
+
+    pub fn in_progress_label(self) -> &'static str {
+        match self {
+            Self::TestInference => "正在测试",
+            _ => "正在处理",
+        }
+    }
+
+    pub fn error_label(self) -> &'static str {
+        match self {
+            Self::TestInference => "连接异常",
+            _ => "操作未完成",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientNote {
     pub label: String,
@@ -941,19 +978,33 @@ impl AppModel {
         self.global_status_error = true;
     }
 
-    pub fn apply_client_action(&mut self, client: Client, action: Action) {
+    pub fn apply_client_action(
+        &mut self,
+        client: Client,
+        operation: ClientOperation,
+        action: Action,
+    ) {
         let idx = client_index(client);
-        let (label, detail, is_error) = match action.state {
-            "restart_pending" => ("待重启", action.message.clone(), false),
-            "restarted" => ("应用已重启", String::new(), false),
-            "restored" => ("配置已恢复", String::new(), false),
-            "import" => ("导入配置", action.message.clone(), false),
-            "restore_confirmation" => ("确认恢复", action.message.clone(), false),
-            "verified" | "inference_verified" | "simulated" => ("连接正常", String::new(), false),
-            "configured" => ("已确认导入", String::new(), false),
-            "key_updated" => ("配置已保存", action.message.clone(), false),
-            "rejected" | "model_unavailable" | "error" => ("连接异常", action.message.clone(), true),
-            _ => ("配置已保存", String::new(), false),
+        let is_error = matches!(action.state, "rejected" | "model_unavailable" | "error");
+        let label = if is_error {
+            operation.error_label()
+        } else {
+            match action.state {
+                "restored" => "配置已恢复",
+                "import" => "导入配置",
+                "restore_confirmation" => "确认恢复",
+                "restart_pending" => "待重启",
+                _ => operation.default_success_label(),
+            }
+        };
+        let detail = if is_error
+            || matches!(
+                action.state,
+                "restart_pending" | "import" | "restore_confirmation"
+            ) {
+            action.message.clone()
+        } else {
+            String::new()
         };
         self.notes[idx] = Some(ClientNote {
             label: label.to_owned(),
@@ -975,8 +1026,15 @@ impl AppModel {
         } else if action.state == "restore_confirmation" {
             self.clients[idx].configuration_state = "restore_confirmation";
             self.open_client_status(client);
-        } else if matches!(self.active_dialog, Some(ActiveDialog::KeyEditor(_))) && !is_error {
-            self.active_dialog = None;
+        } else if !is_error {
+            let should_close = match &self.active_dialog {
+                Some(ActiveDialog::KeyEditor(_)) => true,
+                Some(ActiveDialog::ClientStatus(dialog)) => dialog.client == Some(client),
+                _ => false,
+            };
+            if should_close {
+                self.active_dialog = None;
+            }
         }
         if !is_error {
             self.global_status.clear();
@@ -1088,6 +1146,7 @@ impl AppModel {
             }
             "signed_in" | "verified_immediately" => {
                 self.resend_seconds = 0;
+                self.pending_verify_email.clear();
                 if let Some(summary) = response.summary {
                     self.account = summary;
                 } else {
@@ -1098,10 +1157,8 @@ impl AppModel {
                     };
                     self.account = AccountSummary::basic_fallback(&target_email);
                 }
-                if let Some(ActiveDialog::Account(dialog)) = &mut self.active_dialog {
-                    dialog.clear_secrets();
-                    dialog.clear_notices();
-                    dialog.panel = AccountPanel::Profile;
+                if matches!(self.active_dialog, Some(ActiveDialog::Account(_))) {
+                    self.active_dialog = None;
                 }
             }
             _ => {
@@ -1116,19 +1173,47 @@ impl AppModel {
         }
     }
 
+    pub fn apply_verify_success(&mut self, summary: AccountSummary) {
+        self.account = summary;
+        self.resend_seconds = 0;
+        self.pending_verify_email.clear();
+        if matches!(self.active_dialog, Some(ActiveDialog::Account(_))) {
+            self.active_dialog = None;
+        }
+    }
+
+    pub fn account_back_to_register(&mut self) {
+        if self.account_loading || self.busy {
+            return;
+        }
+        self.resend_seconds = 0;
+        let pending = self.pending_verify_email.clone();
+        if let Some(ActiveDialog::Account(dialog)) = &mut self.active_dialog {
+            dialog.back_to_register(&pending);
+        }
+    }
+
     pub fn apply_login_response(&mut self, response: LoginResponse) {
+        let dialog_login_email = match &self.active_dialog {
+            Some(ActiveDialog::Account(dialog)) => dialog.login_email.trim().to_owned(),
+            _ => String::new(),
+        };
         match response.status.as_str() {
             "signed_in" => {
                 self.resend_seconds = 0;
+                self.pending_verify_email.clear();
                 if let Some(summary) = response.summary {
                     self.account = summary;
                 } else {
-                    self.account = AccountSummary::basic_fallback(&response.email);
+                    let fallback_email = if !response.email.trim().is_empty() {
+                        response.email.trim()
+                    } else {
+                        dialog_login_email.as_str()
+                    };
+                    self.account = AccountSummary::basic_fallback(fallback_email);
                 }
-                if let Some(ActiveDialog::Account(dialog)) = &mut self.active_dialog {
-                    dialog.clear_secrets();
-                    dialog.clear_notices();
-                    dialog.panel = AccountPanel::Profile;
+                if matches!(self.active_dialog, Some(ActiveDialog::Account(_))) {
+                    self.active_dialog = None;
                 }
             }
             "turnstile_required" => {
@@ -1149,7 +1234,13 @@ impl AppModel {
                 dialog.panel = AccountPanel::Login;
             }
             "verify_required" | "verification_required" | "unverified" => {
-                let target_email = response.email.trim().to_owned();
+                let target_email = if !response.email.trim().is_empty() {
+                    response.email.trim().to_owned()
+                } else if !dialog_login_email.is_empty() {
+                    dialog_login_email
+                } else {
+                    self.pending_verify_email.trim().to_owned()
+                };
                 if !target_email.is_empty() {
                     self.pending_verify_email = target_email.clone();
                 }
@@ -1159,15 +1250,10 @@ impl AppModel {
                 } else {
                     response.message
                 };
-                let verify_email = if target_email.is_empty() {
-                    self.pending_verify_email.clone()
-                } else {
-                    target_email
-                };
                 let dialog = self.ensure_account_dialog(AccountPanel::Verify);
                 dialog.clear_secrets();
                 dialog.clear_notices();
-                dialog.verify_email = verify_email;
+                dialog.verify_email = target_email;
                 dialog.verify_hint = hint;
                 dialog.panel = AccountPanel::Verify;
             }
@@ -2065,17 +2151,33 @@ mod tests {
         assert_eq!(model.resend_seconds, 45);
         assert_eq!(model.resend_button_label(), "45s 后重发");
 
-        // Closing account dialog resets resend countdown
-        model.close_dialog();
+        // account_back_to_register stops resend cooldown and restores pending email
+        model.account_back_to_register();
+        assert_eq!(model.resend_seconds, 0);
+        let Some(ActiveDialog::Account(back_dialog)) = &model.active_dialog else {
+            panic!("expected Account dialog on Register");
+        };
+        assert_eq!(back_dialog.panel, AccountPanel::Register);
+        assert_eq!(back_dialog.register_email, "new@korvexor.cn");
+
+        // Verify success closes AccountDialog and clears pending_verify_email/resend_seconds
+        model.open_account_dialog(AccountPanel::Verify);
+        model.resend_seconds = 30;
+        model.apply_verify_success(make_trial_summary());
+        assert!(model.account.signed_in);
         assert_eq!(model.active_dialog, None);
         assert_eq!(model.resend_seconds, 0);
+        assert_eq!(model.pending_verify_email, "");
 
-        // Immediate sign-in path switches open dialog to Profile
+        // Immediate sign-in on register closes AccountDialog so onboarding bar is visible
+        model.apply_account_summary(AccountSummary::signed_out());
         model.open_account_dialog(AccountPanel::Register);
+        model.pending_verify_email = "stale@korvexor.cn".into();
+        model.resend_seconds = 20;
         model.apply_register_response(
             "instant@korvexor.cn".into(),
             RegisterResponse {
-                status: "verified_immediately".into(),
+                status: "signed_in".into(),
                 email: "instant@korvexor.cn".into(),
                 retry_after_seconds: 0,
                 message: "注册成功".into(),
@@ -2083,10 +2185,9 @@ mod tests {
             },
         );
         assert!(model.account.signed_in);
-        let Some(ActiveDialog::Account(profile_dialog)) = &model.active_dialog else {
-            panic!("expected Account dialog on Profile");
-        };
-        assert_eq!(profile_dialog.panel, AccountPanel::Profile);
+        assert_eq!(model.active_dialog, None);
+        assert_eq!(model.resend_seconds, 0);
+        assert_eq!(model.pending_verify_email, "");
     }
 
     #[test]
@@ -2139,21 +2240,36 @@ mod tests {
             assert_eq!(dialog.turnstile_url.as_deref(), Some(ACCOUNTS_URL));
         }
 
-        // Unverified login switches to Verify + starts cooldown
+        // Unverified login with empty response.email falls back to dialog.login_email
         model.apply_login_response(LoginResponse {
-            status: "unverified".into(),
-            email: "existing@korvexor.cn".into(),
+            status: "verify_required".into(),
+            email: String::new(),
             retry_after_seconds: Some(30),
             web_login_url: None,
             message: "请先完成邮箱验证".into(),
             summary: None,
         });
         assert_eq!(model.resend_seconds, 30);
+        assert_eq!(model.pending_verify_email, "existing@korvexor.cn");
         if let Some(ActiveDialog::Account(dialog)) = &model.active_dialog {
             assert_eq!(dialog.panel, AccountPanel::Verify);
             assert_eq!(dialog.verify_email, "existing@korvexor.cn");
             assert_eq!(dialog.verify_hint, "请先完成邮箱验证");
         }
+
+        // Signed-in login closes AccountDialog and clears pending_verify_email/resend_seconds
+        model.apply_login_response(LoginResponse {
+            status: "signed_in".into(),
+            email: "existing@korvexor.cn".into(),
+            retry_after_seconds: None,
+            web_login_url: None,
+            message: "登录成功".into(),
+            summary: Some(make_trial_summary()),
+        });
+        assert!(model.account.signed_in);
+        assert_eq!(model.active_dialog, None);
+        assert_eq!(model.resend_seconds, 0);
+        assert_eq!(model.pending_verify_email, "");
     }
 
     #[test]
@@ -2228,6 +2344,7 @@ mod tests {
         // Manual Claude import opens ClientStatusDialog with profile_path and confirm_import
         model.apply_client_action(
             Client::Claude,
+            ClientOperation::Apply,
             Action {
                 state: "import",
                 message: "请导入配置文件".into(),
@@ -2247,9 +2364,29 @@ mod tests {
         assert!(!import_dialog.show_confirm_restore);
         assert_eq!(import_dialog.close_label, "关闭");
 
+        // Confirming manual import closes the open ClientStatusDialog for Claude
+        model.apply_client_action(
+            Client::Claude,
+            ClientOperation::ConfirmImport,
+            Action {
+                state: "configured",
+                message: "已记录 Claude 导入和重启确认。".into(),
+                profile_path: None,
+            },
+        );
+        assert_eq!(model.active_dialog, None);
+        assert_eq!(
+            model.notes[client_index(Client::Claude)]
+                .as_ref()
+                .unwrap()
+                .label,
+            "已确认导入"
+        );
+
         // Manual restore confirmation opens ClientStatusDialog with confirm_restore
         model.apply_client_action(
             Client::Claude,
+            ClientOperation::Restore,
             Action {
                 state: "restore_confirmation",
                 message: "切回原配置并重启后确认恢复".into(),
@@ -2262,10 +2399,30 @@ mod tests {
         assert!(restore_dialog.show_confirm_restore);
         assert!(!restore_dialog.show_confirm_import);
 
+        // Confirming manual restore closes the open ClientStatusDialog for Claude
+        model.apply_client_action(
+            Client::Claude,
+            ClientOperation::ConfirmRestore,
+            Action {
+                state: "restored",
+                message: "已清理 Claude 导入文件和对应的 Gateway Key。".into(),
+                profile_path: None,
+            },
+        );
+        assert_eq!(model.active_dialog, None);
+        assert_eq!(
+            model.notes[client_index(Client::Claude)]
+                .as_ref()
+                .unwrap()
+                .label,
+            "配置已恢复"
+        );
+
         // Restart pending closes key editor and preserves note on status refresh error
         model.open_key_editor(Client::Codex, KeyEditorMode::Apply);
         model.apply_client_action(
             Client::Codex,
+            ClientOperation::Apply,
             Action {
                 state: "restart_pending",
                 message: "配置已写入，客户端仍在运行。".into(),
@@ -2434,5 +2591,91 @@ mod tests {
         };
         assert_eq!(err_dialog.title, "部分客户端未完成");
         assert_eq!(err_dialog.detail, "部分客户端自动配置未完成");
+    }
+
+    #[test]
+    fn client_action_resolves_operation_aware_labels_for_simulated_and_restarted() {
+        let mut model = AppModel::new();
+        model.apply_status(make_status(
+            true,
+            make_client(Client::Codex),
+            make_client(Client::Claude),
+        ));
+
+        // Sandbox Apply returning "simulated" must show "配置已保存" (not "连接正常")
+        model.apply_client_action(
+            Client::Codex,
+            ClientOperation::Apply,
+            Action {
+                state: "simulated",
+                message: "客户端配置已应用（隔离开发模式）".into(),
+                profile_path: None,
+            },
+        );
+        assert_eq!(
+            model.client_card_view(Client::Codex).note.unwrap(),
+            ClientNote::info("配置已保存", "")
+        );
+
+        // Live Apply returning "restarted" must show "配置已保存" (not "应用已重启")
+        model.apply_client_action(
+            Client::Codex,
+            ClientOperation::Apply,
+            Action {
+                state: "restarted",
+                message: "客户端配置已应用".into(),
+                profile_path: None,
+            },
+        );
+        assert_eq!(
+            model.client_card_view(Client::Codex).note.unwrap(),
+            ClientNote::info("配置已保存", "")
+        );
+        assert_eq!(model.client_state(Client::Codex).restart_state, "completed");
+
+        // Restart returning "simulated" or "restarted" shows "应用已重启"
+        model.apply_client_action(
+            Client::Codex,
+            ClientOperation::Restart,
+            Action {
+                state: "simulated",
+                message: "客户端已重启（隔离开发模式）".into(),
+                profile_path: None,
+            },
+        );
+        assert_eq!(
+            model.client_card_view(Client::Codex).note.unwrap(),
+            ClientNote::info("应用已重启", "")
+        );
+
+        // TestInference returning "simulated" shows "连接正常"
+        model.apply_client_action(
+            Client::Codex,
+            ClientOperation::TestInference,
+            Action {
+                state: "simulated",
+                message: "测试连接正常。".into(),
+                profile_path: None,
+            },
+        );
+        assert_eq!(
+            model.client_card_view(Client::Codex).note.unwrap(),
+            ClientNote::info("连接正常", "")
+        );
+
+        // Error during TestInference uses "连接异常", error during Apply uses "操作未完成"
+        model.apply_client_action(
+            Client::Codex,
+            ClientOperation::TestInference,
+            Action {
+                state: "rejected",
+                message: "Key 无效".into(),
+                profile_path: None,
+            },
+        );
+        assert_eq!(
+            model.client_card_view(Client::Codex).note.unwrap(),
+            ClientNote::error("连接异常", "Key 无效")
+        );
     }
 }

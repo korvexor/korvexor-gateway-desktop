@@ -1,16 +1,5 @@
-#[cfg(all(
-    feature = "live",
-    any(windows, target_os = "macos"),
-    not(debug_assertions)
-))]
-use crate::desktop::Desktop;
-#[cfg(all(
-    feature = "live",
-    any(windows, target_os = "macos"),
-    not(debug_assertions)
-))]
 use crate::desktop::account_service::AccountRuntime;
-use crate::desktop::Client;
+use crate::desktop::{Client, Desktop};
 #[cfg(all(
     feature = "live",
     any(windows, target_os = "macos"),
@@ -135,43 +124,54 @@ impl InstallerJobs {
         downloads_dir: Option<&Path>,
         client: Client,
     ) -> Result<InstallProgress, String> {
-        let (directory, progress) = {
-            let mut pending = self.0.lock().map_err(|_| "无法读取下载记录")?;
-            let existing = pending.get(client.id()).and_then(|job| {
+        let cached = {
+            let pending = self.0.lock().map_err(|_| "无法读取下载记录")?;
+            if let Some(job) = pending.get(client.id()) {
+                if is_active_phase(&job.progress.phase) {
+                    return Err("请等待当前下载完成后再打开文件夹".into());
+                }
                 job.saved
                     .as_ref()
-                    .filter(|saved| saved.directory.is_dir())
                     .map(|saved| (saved.directory.clone(), job.progress.clone()))
-            });
-            match existing {
-                Some(pair) => pair,
-                None => {
-                    let downloads = downloads_dir.ok_or("无法定位系统下载文件夹")?;
-                    let saved = latest_saved_installer(downloads, client.id())
-                        .ok_or("下载文件夹已被移动，请从系统下载目录查找，或重新下载")?;
-                    let dir = saved.directory.clone();
-                    let progress = ready_progress(&saved);
-                    pending.insert(
-                        client.id(),
-                        Job {
-                            progress: progress.clone(),
-                            saved: Some(saved),
-                            cancel: None,
-                        },
-                    );
-                    (dir, progress)
-                }
+            } else {
+                None
             }
         };
+
+        let (directory, progress) = if let Some((dir, progress)) = cached
+            && dir.is_dir()
+        {
+            (dir, progress)
+        } else {
+            let downloads = downloads_dir.ok_or("无法定位系统下载文件夹")?;
+            let saved = latest_saved_installer(downloads, client.id())
+                .ok_or("下载文件夹已被移动，请从系统下载目录查找，或重新下载")?;
+            let dir = saved.directory.clone();
+            let progress = ready_progress(&saved);
+            {
+                let mut pending = self.0.lock().map_err(|_| "无法读取下载记录")?;
+                if pending
+                    .get(client.id())
+                    .is_some_and(|job| is_active_phase(&job.progress.phase))
+                {
+                    return Err("请等待当前下载完成后再打开文件夹".into());
+                }
+                pending.insert(
+                    client.id(),
+                    Job {
+                        progress: progress.clone(),
+                        saved: Some(saved),
+                        cancel: None,
+                    },
+                );
+            }
+            (dir, progress)
+        };
+
         open::that_detached(&directory).map_err(|_| "无法打开下载文件夹")?;
         Ok(progress)
     }
 
-    #[cfg(all(
-        feature = "live",
-        any(windows, target_os = "macos"),
-        not(debug_assertions)
-    ))]
     pub fn prepare<F>(
         &self,
         desktop: &Arc<Mutex<Desktop>>,
@@ -179,10 +179,10 @@ impl InstallerJobs {
         downloads_dir: &Path,
         client: Client,
         key: Option<&str>,
-        on_progress: F,
+        mut on_progress: F,
     ) -> Result<InstallProgress, String>
     where
-        F: Fn(InstallProgress) + Send + Sync + 'static,
+        F: FnMut(InstallProgress),
     {
         {
             let desktop = desktop.lock().map_err(|_| "桌面服务不可用")?;
@@ -190,79 +190,109 @@ impl InstallerJobs {
                 return Err("隔离开发模式不执行实际下载".into());
             }
         }
-        let key = account.resolve_live_download_key(desktop, client, key)?;
-        let cancel = Arc::new(AtomicBool::new(false));
-        let initial_progress = InstallProgress::new("authorizing", "正在准备下载", 0, None);
+
+        #[cfg(not(all(
+            feature = "live",
+            any(windows, target_os = "macos"),
+            not(debug_assertions)
+        )))]
         {
-            let mut pending = self.0.lock().map_err(|_| "无法记录下载进度")?;
-            if pending
-                .get(client.id())
-                .is_some_and(|job| is_active_phase(&job.progress.phase))
-            {
-                return Err("此客户端正在下载".into());
-            }
-            pending.insert(
-                client.id(),
-                Job {
-                    progress: initial_progress.clone(),
-                    saved: None,
-                    cancel: Some(Arc::clone(&cancel)),
+            let _ = (account, downloads_dir, client, key, &mut on_progress);
+            Err("隔离开发模式不执行实际下载".into())
+        }
+
+        #[cfg(all(
+            feature = "live",
+            any(windows, target_os = "macos"),
+            not(debug_assertions)
+        ))]
+        {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let initial_progress = InstallProgress::new("authorizing", "正在准备下载", 0, None);
+            let previous_job = {
+                let mut pending = self.0.lock().map_err(|_| "无法记录下载进度")?;
+                if pending
+                    .get(client.id())
+                    .is_some_and(|job| is_active_phase(&job.progress.phase))
+                {
+                    return Err("此客户端正在下载".into());
+                }
+                pending.insert(
+                    client.id(),
+                    Job {
+                        progress: initial_progress.clone(),
+                        saved: None,
+                        cancel: Some(Arc::clone(&cancel)),
+                    },
+                )
+            };
+            on_progress(initial_progress);
+
+            let key = match account.resolve_live_download_key(desktop, client, key) {
+                Ok(key) => key,
+                Err(error) => {
+                    if let Ok(mut pending) = self.0.lock() {
+                        match previous_job {
+                            Some(prev) => {
+                                pending.insert(client.id(), prev);
+                            }
+                            None => {
+                                pending.remove(client.id());
+                            }
+                        }
+                    }
+                    return Err(error);
+                }
+            };
+
+            let result = download_installer(
+                client,
+                &key,
+                downloads_dir,
+                Arc::clone(&cancel),
+                |phase, received, total| {
+                    let message = if cancel.load(Ordering::Acquire) {
+                        "正在取消下载"
+                    } else {
+                        match phase {
+                            "downloading" => "正在下载官方安装文件",
+                            "verifying" => "正在校验并保存文件",
+                            _ => "正在准备下载",
+                        }
+                    };
+                    let progress = InstallProgress::new(phase, message, received, total);
+                    if let Ok(mut pending) = self.0.lock()
+                        && let Some(job) = pending.get_mut(client.id())
+                    {
+                        job.progress = progress.clone();
+                    }
+                    on_progress(progress);
                 },
             );
-        }
-        let on_progress = Arc::new(on_progress);
-        on_progress(initial_progress);
 
-        let jobs_progress = Arc::clone(&self.0);
-        let cancel_progress = Arc::clone(&cancel);
-        let on_progress_step = Arc::clone(&on_progress);
-        let result = download_installer(
-            client,
-            &key,
-            downloads_dir,
-            cancel,
-            move |phase, received, total| {
-                let message = if cancel_progress.load(Ordering::Acquire) {
-                    "正在取消下载"
-                } else {
-                    match phase {
-                        "downloading" => "正在下载官方安装文件",
-                        "verifying" => "正在校验并保存文件",
-                        _ => "正在准备下载",
+            let final_progress = {
+                let mut pending = self.0.lock().map_err(|_| "无法记录下载进度")?;
+                let job = pending.get_mut(client.id()).ok_or("下载任务已丢失")?;
+                job.cancel = None;
+                match result {
+                    Ok(saved) => {
+                        job.progress = ready_progress(&saved);
+                        job.saved = Some(saved);
                     }
-                };
-                let progress = InstallProgress::new(phase, message, received, total);
-                if let Ok(mut pending) = jobs_progress.lock()
-                    && let Some(job) = pending.get_mut(client.id())
-                {
-                    job.progress = progress.clone();
+                    Err(error) if error == CANCELLED_ERROR => {
+                        job.progress.phase = "cancelled".into();
+                        job.progress.message = "已取消本次下载。".into();
+                    }
+                    Err(error) => {
+                        job.progress.phase = "failed".into();
+                        job.progress.message = error;
+                    }
                 }
-                on_progress_step(progress);
-            },
-        );
-
-        let final_progress = {
-            let mut pending = self.0.lock().map_err(|_| "无法记录下载进度")?;
-            let job = pending.get_mut(client.id()).ok_or("下载任务已丢失")?;
-            job.cancel = None;
-            match result {
-                Ok(saved) => {
-                    job.progress = ready_progress(&saved);
-                    job.saved = Some(saved);
-                }
-                Err(error) if error == CANCELLED_ERROR => {
-                    job.progress.phase = "cancelled".into();
-                    job.progress.message = "已取消本次下载。".into();
-                }
-                Err(error) => {
-                    job.progress.phase = "failed".into();
-                    job.progress.message = error;
-                }
-            }
-            job.progress.clone()
-        };
-        on_progress(final_progress.clone());
-        Ok(final_progress)
+                job.progress.clone()
+            };
+            on_progress(final_progress.clone());
+            Ok(final_progress)
+        }
     }
 }
 
@@ -271,6 +301,7 @@ mod tests {
     use super::*;
     use crate::installers::{InstallerGrant, save_verified_installer};
     use std::io::Cursor;
+    use std::sync::mpsc;
 
     fn sample_grant(version: &str) -> InstallerGrant {
         InstallerGrant {
@@ -331,7 +362,12 @@ mod tests {
         jobs.0.lock().unwrap().insert(
             Client::Codex.id(),
             Job {
-                progress: InstallProgress::new("downloading", "正在下载官方安装文件", 10, Some(100)),
+                progress: InstallProgress::new(
+                    "downloading",
+                    "正在下载官方安装文件",
+                    10,
+                    Some(100),
+                ),
                 saved: None,
                 cancel: Some(Arc::clone(&cancel_flag)),
             },
@@ -381,7 +417,11 @@ mod tests {
             .expect("saved installer should be discovered");
         assert_eq!(discovered.phase, "ready");
         assert!(discovered.message.contains("2.3.4"));
-        assert!(discovered.message.contains(&saved.directory.display().to_string()));
+        assert!(
+            discovered
+                .message
+                .contains(&saved.directory.display().to_string())
+        );
 
         // Cached in memory even without passing downloads_dir again.
         let cached = jobs
@@ -389,6 +429,35 @@ mod tests {
             .expect("cached progress ok")
             .expect("cached job present");
         assert_eq!(cached, discovered);
+    }
+
+    #[test]
+    fn prepare_rejects_sandbox_and_accepts_non_sync_fn_mut_callback() {
+        let desktop = Arc::new(Mutex::new(
+            Desktop::sandbox().expect("sandbox desktop should initialize"),
+        ));
+        let account = AccountRuntime::new();
+        let downloads = tempfile::tempdir().expect("temp downloads dir");
+        let jobs = InstallerJobs::new();
+        let (tx, _rx) = mpsc::channel::<InstallProgress>();
+        let mut count = 0usize;
+
+        // `tx` is `!Sync` and `count` is mutably borrowed, verifying the `FnMut` bound.
+        let err = jobs
+            .prepare(
+                &desktop,
+                &account,
+                downloads.path(),
+                Client::Codex,
+                None,
+                |progress| {
+                    count += 1;
+                    let _ = tx.send(progress);
+                },
+            )
+            .expect_err("sandbox prepare must fail");
+        assert_eq!(err, "隔离开发模式不执行实际下载");
+        assert_eq!(count, 0);
     }
 
     #[cfg(feature = "desktop")]
@@ -405,5 +474,47 @@ mod tests {
             .open(Some(empty_downloads.path()), Client::Claude)
             .expect_err("missing saved installer should fail");
         assert_eq!(err, "下载文件夹已被移动，请从系统下载目录查找，或重新下载");
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn open_refuses_while_download_is_active_without_clobbering_job() {
+        let downloads = tempfile::tempdir().expect("temp downloads dir");
+        save_verified_installer(
+            Cursor::new(b"abc"),
+            &sample_grant("2.3.4"),
+            downloads.path(),
+        )
+        .expect("save verified installer");
+
+        let jobs = InstallerJobs::new();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        jobs.0.lock().unwrap().insert(
+            Client::Claude.id(),
+            Job {
+                progress: InstallProgress::new(
+                    "downloading",
+                    "正在下载官方安装文件",
+                    42,
+                    Some(100),
+                ),
+                saved: None,
+                cancel: Some(Arc::clone(&cancel_flag)),
+            },
+        );
+
+        let err = jobs
+            .open(Some(downloads.path()), Client::Claude)
+            .expect_err("open must fail while active download is running");
+        assert_eq!(err, "请等待当前下载完成后再打开文件夹");
+
+        let progress = jobs
+            .progress(None, Client::Claude)
+            .expect("progress ok")
+            .expect("active job preserved");
+        assert_eq!(progress.phase, "downloading");
+        assert_eq!(progress.received, 42);
+        assert!(jobs.cancel(Client::Claude).expect("cancel handle intact"));
+        assert!(cancel_flag.load(Ordering::Acquire));
     }
 }

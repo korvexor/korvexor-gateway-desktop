@@ -71,7 +71,7 @@ fn is_sandbox(desktop: &Arc<Mutex<Desktop>>) -> Result<bool, String> {
 #[cfg(feature = "desktop")]
 pub fn open_account_link(url: &str) -> Result<(), String> {
     let valid = validate_external_url(url)?;
-    open::that(valid).map_err(|_| "无法打开链接".into())
+    open::that_detached(valid).map_err(|_| "无法打开链接".into())
 }
 
 impl AccountRuntime {

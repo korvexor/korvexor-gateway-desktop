@@ -36,10 +36,11 @@ impl fmt::Debug for AccountSession {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AccountSummary {
-    pub email: String,
+    pub signed_in: bool,
+    pub email: Option<String>,
     pub tenant_id: Option<String>,
     pub tenant_name: Option<String>,
-    pub tier: String,
+    pub tier: Option<String>,
     pub workspace_mode: String,
     pub call_ready: bool,
     pub has_byok_credential: bool,
@@ -61,12 +62,41 @@ pub struct AccountSummary {
 }
 
 impl AccountSummary {
-    pub fn basic_fallback(email: &str) -> Self {
+    pub fn signed_out() -> Self {
         Self {
-            email: email.trim().to_owned(),
+            signed_in: false,
+            email: None,
             tenant_id: None,
             tenant_name: None,
-            tier: "free".into(),
+            tier: None,
+            workspace_mode: "signed_out".into(),
+            call_ready: false,
+            has_byok_credential: false,
+            has_gateway_api_key: false,
+            trial_enabled: false,
+            trial_provisioned: false,
+            trial_total_tokens: 0,
+            trial_used_tokens: 0,
+            trial_remaining_tokens: 0,
+            trial_expire_at: None,
+            trial_exhausted: false,
+            requests_30d: 0,
+            saved_tokens_30d: 0,
+            saved_pct_30d: 0.0,
+            console_url: CONSOLE_ROOT.into(),
+            upgrade_url: UPGRADE_URL.into(),
+            bind_provider_url: BIND_PROVIDER_URL.into(),
+            degraded: false,
+        }
+    }
+
+    pub fn basic_fallback(email: &str) -> Self {
+        Self {
+            signed_in: true,
+            email: Some(email.trim().to_owned()),
+            tenant_id: None,
+            tenant_name: None,
+            tier: None,
             workspace_mode: "basic".into(),
             call_ready: false,
             has_byok_credential: false,
@@ -91,16 +121,16 @@ impl AccountSummary {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RegisterResponse {
-    pub state: String,
+    pub status: String,
     pub email: String,
-    pub retry_after_seconds: Option<u64>,
+    pub retry_after_seconds: u64,
     pub message: String,
     pub summary: Option<AccountSummary>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LoginResponse {
-    pub state: String,
+    pub status: String,
     pub email: String,
     pub retry_after_seconds: Option<u64>,
     pub web_login_url: Option<String>,
@@ -236,8 +266,14 @@ pub fn validate_external_url(raw: &str) -> Result<String, String> {
 struct ErrorMeta {
     code: Option<String>,
     message: Option<String>,
+    success_message: Option<String>,
     retry_after_seconds: Option<u64>,
     email_verification_required: bool,
+    captcha_required: bool,
+}
+
+fn is_generic_envelope_message(msg: &str) -> bool {
+    matches!(msg.trim().to_ascii_lowercase().as_str(), "success" | "ok")
 }
 
 fn unwrap_data(root: &Value) -> &Value {
@@ -293,12 +329,14 @@ fn f64_field(value: &Value, keys: &[&str]) -> Option<f64> {
     for key in keys {
         match value.get(*key) {
             Some(Value::Number(n)) => {
-                if let Some(v) = n.as_f64() {
+                if let Some(v) = n.as_f64().filter(|v| v.is_finite()) {
                     return Some(v);
                 }
             }
             Some(Value::String(s)) => {
-                if let Ok(v) = s.trim().parse::<f64>() {
+                if let Ok(v) = s.trim().parse::<f64>()
+                    && v.is_finite()
+                {
                     return Some(v);
                 }
             }
@@ -320,15 +358,28 @@ fn extract_error_meta(root: Option<&Value>) -> ErrorMeta {
     let data = root.get("data");
     let err_obj = root.get("error").filter(|v| v.is_object());
 
-    let code = non_empty_str(root, &["code", "errorCode", "error_code"])
-        .or_else(|| err_obj.and_then(|e| non_empty_str(e, &["code", "errorCode", "error_code"])))
-        .or_else(|| root.get("error").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
-        .or_else(|| data.and_then(|d| non_empty_str(d, &["code", "errorCode", "error_code"])))
-        .map(str::to_owned);
+    let code = string_or_number(root, &["code", "errorCode", "error_code"])
+        .or_else(|| err_obj.and_then(|e| string_or_number(e, &["code", "errorCode", "error_code"])))
+        .or_else(|| {
+            root.get("error")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| data.and_then(|d| string_or_number(d, &["code", "errorCode", "error_code"])));
 
     let message = non_empty_str(root, &["message", "detail"])
         .or_else(|| err_obj.and_then(|e| non_empty_str(e, &["message", "detail"])))
         .or_else(|| data.and_then(|d| non_empty_str(d, &["message", "detail"])))
+        .map(str::to_owned);
+
+    let success_message = data
+        .and_then(|d| non_empty_str(d, &["message", "detail"]))
+        .filter(|m| !is_generic_envelope_message(m))
+        .or_else(|| {
+            non_empty_str(root, &["message", "detail"]).filter(|m| !is_generic_envelope_message(m))
+        })
         .map(str::to_owned);
 
     let retry_after_seconds = u64_field(root, &["retryAfterSeconds", "retry_after_seconds"])
@@ -351,11 +402,24 @@ fn extract_error_meta(root: Option<&Value>) -> ErrorMeta {
             })
             .unwrap_or(false);
 
+    let captcha_keys = [
+        "captchaRequired",
+        "captcha_required",
+        "turnstileRequired",
+        "turnstile_required",
+    ];
+    let captcha_required = bool_field(root, &captcha_keys)
+        .or_else(|| data.and_then(|d| bool_field(d, &captcha_keys)))
+        .or_else(|| err_obj.and_then(|e| bool_field(e, &captcha_keys)))
+        .unwrap_or(false);
+
     ErrorMeta {
         code,
         message,
+        success_message,
         retry_after_seconds,
         email_verification_required,
+        captcha_required,
     }
 }
 
@@ -372,7 +436,7 @@ fn combined_error_text(meta: &ErrorMeta) -> String {
 }
 
 fn is_email_conflict(status: u16, meta: &ErrorMeta) -> bool {
-    if status == 409 {
+    if status == 409 || meta.code.as_deref() == Some("20003") {
         return true;
     }
     let text = combined_error_text(meta);
@@ -391,6 +455,9 @@ fn is_email_conflict(status: u16, meta: &ErrorMeta) -> bool {
 }
 
 fn is_turnstile_required(meta: &ErrorMeta) -> bool {
+    if meta.captcha_required || meta.code.as_deref() == Some("20008") {
+        return true;
+    }
     let text = combined_error_text(meta);
     [
         "turnstile",
@@ -404,7 +471,7 @@ fn is_turnstile_required(meta: &ErrorMeta) -> bool {
 }
 
 fn is_verify_required(meta: &ErrorMeta) -> bool {
-    if meta.email_verification_required {
+    if meta.email_verification_required || meta.code.as_deref() == Some("20009") {
         return true;
     }
     let text = combined_error_text(meta);
@@ -412,6 +479,8 @@ fn is_verify_required(meta: &ErrorMeta) -> bool {
         "email_not_verified",
         "email_verification",
         "verify_email",
+        "email is not verified",
+        "not verified",
         "unverified",
         "未验证邮箱",
         "邮箱未验证",
@@ -481,7 +550,7 @@ pub fn parse_register_response(
                 email: resolve_auth_email(email, payload),
                 retry_after_seconds: retry_after_or_default(&meta),
                 message: meta
-                    .message
+                    .success_message
                     .unwrap_or_else(|| "验证码已发送至邮箱，请查收并完成验证".into()),
             });
         }
@@ -544,7 +613,7 @@ pub fn parse_resend_response(
             email: email.trim().to_owned(),
             retry_after_seconds: retry_after_or_default(&meta),
             message: meta
-                .message
+                .success_message
                 .unwrap_or_else(|| "验证码已重新发送，请查收邮箱".into()),
         });
     }
@@ -572,7 +641,7 @@ pub fn parse_login_response(
                 email: resolve_auth_email(email, payload),
                 retry_after_seconds: retry_after_or_default(&meta),
                 message: meta
-                    .message
+                    .success_message
                     .unwrap_or_else(|| "请先完成邮箱验证后再登录".into()),
             });
         }
@@ -583,8 +652,17 @@ pub fn parse_login_response(
             return Ok(ParsedLogin::TurnstileRequired {
                 web_login_url: ACCOUNTS_ROOT.into(),
                 message: meta
-                    .message
+                    .success_message
                     .unwrap_or_else(|| "当前需要完成人机验证，请前往网页登录".into()),
+            });
+        }
+        if is_verify_required(&meta) {
+            return Ok(ParsedLogin::VerifyRequired {
+                email: resolve_auth_email(email, payload),
+                retry_after_seconds: retry_after_or_default(&meta),
+                message: meta
+                    .success_message
+                    .unwrap_or_else(|| "请先完成邮箱验证后再登录".into()),
             });
         }
         return Err("登录响应缺少有效凭据".into());
@@ -692,7 +770,7 @@ pub fn parse_summary_response(
         Some(value) if value.is_object() => value,
         Some(_) => return Err("账号摘要响应格式无效".into()),
         None if root.is_object()
-            && ["account", "workspace", "trial", "metrics30d", "links"]
+            && ["account", "workspace", "trial", "metrics30d", "metrics_30d", "links"]
                 .iter()
                 .any(|key| root.get(*key).is_some()) =>
         {
@@ -704,15 +782,19 @@ pub fn parse_summary_response(
     let account = data.get("account");
     let workspace = data.get("workspace");
     let trial = data.get("trial");
-    let metrics = data.get("metrics30d");
+    let metrics = data.get("metrics30d").or_else(|| data.get("metrics_30d"));
     let links = data.get("links");
 
     let resolved_email = account
         .and_then(|a| non_empty_str(a, &["email"]))
         .map(str::to_owned)
-        .unwrap_or_else(|| email.trim().to_owned());
+        .or_else(|| {
+            let trimmed = email.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
 
     let summary = AccountSummary {
+        signed_in: true,
         email: resolved_email,
         tenant_id: account.and_then(|a| string_or_number(a, &["tenantId", "tenant_id"])),
         tenant_name: account
@@ -720,8 +802,7 @@ pub fn parse_summary_response(
             .map(str::to_owned),
         tier: account
             .and_then(|a| non_empty_str(a, &["tier"]))
-            .unwrap_or("free")
-            .to_owned(),
+            .map(str::to_owned),
         workspace_mode: workspace
             .and_then(|w| non_empty_str(w, &["mode"]))
             .unwrap_or("basic")
@@ -973,6 +1054,58 @@ mod tests {
             ParsedRegister::EmailExists { .. }
         ));
 
+        let conflict_numeric = br#"{"code":20003,"message":"Email already exists"}"#;
+        assert!(matches!(
+            parse_register_response("alice@example.com", 409, conflict_numeric).unwrap(),
+            ParsedRegister::EmailExists { .. }
+        ));
+
+        let conflict_numeric_400 = br#"{"code":20003,"message":"conflict"}"#;
+        assert!(matches!(
+            parse_register_response("alice@example.com", 400, conflict_numeric_400).unwrap(),
+            ParsedRegister::EmailExists { .. }
+        ));
+
+        let generic_success_verify = br#"{
+            "code": 0,
+            "message": "success",
+            "data": {
+                "emailVerificationRequired": true,
+                "retryAfterSeconds": 60,
+                "user": { "email": "dave@example.com" }
+            }
+        }"#;
+        let ParsedRegister::VerifyRequired {
+            email: dave_email,
+            retry_after_seconds: dave_retry,
+            message: dave_msg,
+        } = parse_register_response("dave@example.com", 200, generic_success_verify).unwrap()
+        else {
+            panic!("expected VerifyRequired for generic success envelope");
+        };
+        assert_eq!(dave_email, "dave@example.com");
+        assert_eq!(dave_retry, 60);
+        assert_ne!(dave_msg.to_ascii_lowercase(), "success");
+
+        let data_message_verify = r#"{
+            "code": 0,
+            "message": "success",
+            "data": {
+                "emailVerificationRequired": true,
+                "message": "请查收注册验证码",
+                "retryAfterSeconds": 45
+            }
+        }"#
+        .as_bytes();
+        let ParsedRegister::VerifyRequired {
+            message: custom_msg,
+            ..
+        } = parse_register_response("dave@example.com", 200, data_message_verify).unwrap()
+        else {
+            panic!("expected VerifyRequired");
+        };
+        assert_eq!(custom_msg, "请查收注册验证码");
+
         let rate_limited = parse_register_response(
             "alice@example.com",
             429,
@@ -1030,6 +1163,18 @@ mod tests {
         .unwrap();
         assert_eq!(resend_custom.retry_after_seconds, 90);
         assert_eq!(resend_custom.message, "已发送");
+
+        let resend_generic_success = parse_resend_response(
+            "alice@example.com",
+            200,
+            br#"{"code":0,"message":"success","data":{"retryAfterSeconds":75}}"#,
+        )
+        .unwrap();
+        assert_eq!(resend_generic_success.retry_after_seconds, 75);
+        assert_ne!(
+            resend_generic_success.message.to_ascii_lowercase(),
+            "success"
+        );
 
         assert!(parse_resend_response("alice@example.com", 429, br#"{}"#).is_err());
 
@@ -1098,6 +1243,20 @@ mod tests {
                 403,
                 br#"{"code":"BOT_CHECK_FAILED","message":"Blocked by bot_check"}"#.as_slice(),
             ),
+            (
+                400,
+                br#"{"code":20008,"message":"Captcha invalid"}"#.as_slice(),
+            ),
+            (
+                401,
+                br#"{"code":20001,"message":"Invalid credentials","data":{"captchaRequired":true}}"#
+                    .as_slice(),
+            ),
+            (
+                403,
+                br#"{"code":20001,"message":"Blocked","data":{"turnstileRequired":true}}"#
+                    .as_slice(),
+            ),
         ] {
             let parsed = parse_login_response("alice@example.com", status, body).unwrap();
             assert!(
@@ -1125,17 +1284,38 @@ mod tests {
             }
         );
 
-        let verify_on_200 = br#"{
-            "emailVerificationRequired": true,
-            "user": { "email": "alice@example.com" }
+        let verify_numeric_20009 = br#"{
+            "code": 20009,
+            "message": "Email is not verified",
+            "data": { "retryAfterSeconds": 55 }
         }"#;
-        assert!(matches!(
-            parse_login_response("alice@example.com", 200, verify_on_200).unwrap(),
+        assert_eq!(
+            parse_login_response("alice@example.com", 403, verify_numeric_20009).unwrap(),
             ParsedLogin::VerifyRequired {
-                retry_after_seconds: 60,
-                ..
+                email: "alice@example.com".into(),
+                retry_after_seconds: 55,
+                message: "Email is not verified".into(),
             }
-        ));
+        );
+
+        let verify_on_200 = br#"{
+            "code": 0,
+            "message": "success",
+            "data": {
+                "emailVerificationRequired": true,
+                "user": { "email": "alice@example.com" }
+            }
+        }"#;
+        let ParsedLogin::VerifyRequired {
+            retry_after_seconds,
+            message,
+            ..
+        } = parse_login_response("alice@example.com", 200, verify_on_200).unwrap()
+        else {
+            panic!("expected VerifyRequired on 200");
+        };
+        assert_eq!(retry_after_seconds, 60);
+        assert_ne!(message.to_ascii_lowercase(), "success");
 
         assert!(
             parse_login_response(
@@ -1193,10 +1373,11 @@ mod tests {
         let SummaryFetch::Ok(summary) = fetched else {
             panic!("expected SummaryFetch::Ok, got {fetched:?}");
         };
-        assert_eq!(summary.email, "session@example.com");
+        assert!(summary.signed_in);
+        assert_eq!(summary.email.as_deref(), Some("session@example.com"));
         assert_eq!(summary.tenant_id.as_deref(), Some("ten_123"));
         assert_eq!(summary.tenant_name.as_deref(), Some("Personal Workspace"));
-        assert_eq!(summary.tier, "pro");
+        assert_eq!(summary.tier.as_deref(), Some("pro"));
         assert_eq!(summary.workspace_mode, "trial");
         assert!(summary.call_ready);
         assert!(!summary.has_byok_credential);
@@ -1223,7 +1404,20 @@ mod tests {
             "code": 0,
             "data": {
                 "account": { "email": "gw@example.com" },
-                "workspace": { "mode": "byok" }
+                "workspace": { "mode": "setup_required", "callReady": false },
+                "trial": {
+                    "enabled": true,
+                    "provisioned": true,
+                    "totalTokens": 500000,
+                    "usedTokens": 500000,
+                    "remainingTokens": 0,
+                    "exhausted": true
+                },
+                "metrics_30d": {
+                    "requests": 9,
+                    "saved_tokens": 3000,
+                    "saved_pct": "NaN"
+                }
             }
         }"#;
         let SummaryFetch::Ok(gw_summary) =
@@ -1231,8 +1425,16 @@ mod tests {
         else {
             panic!("expected SummaryFetch::Ok");
         };
-        assert_eq!(gw_summary.email, "gw@example.com");
-        assert_eq!(gw_summary.workspace_mode, "byok");
+        assert!(gw_summary.signed_in);
+        assert_eq!(gw_summary.email.as_deref(), Some("gw@example.com"));
+        assert_eq!(gw_summary.tier, None);
+        assert_eq!(gw_summary.workspace_mode, "setup_required");
+        assert!(!gw_summary.call_ready);
+        assert!(gw_summary.trial_exhausted);
+        assert_eq!(gw_summary.trial_remaining_tokens, 0);
+        assert_eq!(gw_summary.requests_30d, 9);
+        assert_eq!(gw_summary.saved_tokens_30d, 3000);
+        assert_eq!(gw_summary.saved_pct_30d, 0.0);
         assert_eq!(gw_summary.console_url, CONSOLE_ROOT);
 
         assert_eq!(
@@ -1244,12 +1446,48 @@ mod tests {
         let SummaryFetch::NotFoundFallback(fallback) = not_found else {
             panic!("expected NotFoundFallback, got {not_found:?}");
         };
-        assert_eq!(fallback.email, "session@example.com");
+        assert!(fallback.signed_in);
+        assert_eq!(fallback.email.as_deref(), Some("session@example.com"));
+        assert_eq!(fallback.tier, None);
         assert_eq!(fallback.workspace_mode, "basic");
         assert!(fallback.degraded);
         assert_eq!(fallback.console_url, CONSOLE_ROOT);
         assert_eq!(fallback.upgrade_url, UPGRADE_URL);
         assert_eq!(fallback.bind_provider_url, BIND_PROVIDER_URL);
+
+        let signed_out = AccountSummary::signed_out();
+        assert!(!signed_out.signed_in);
+        assert_eq!(signed_out.email, None);
+        assert_eq!(signed_out.tenant_id, None);
+        assert_eq!(signed_out.tenant_name, None);
+        assert_eq!(signed_out.tier, None);
+        assert_eq!(signed_out.workspace_mode, "signed_out");
+        assert!(!signed_out.degraded);
+        assert_eq!(signed_out.console_url, CONSOLE_ROOT);
+        assert_eq!(signed_out.upgrade_url, UPGRADE_URL);
+        assert_eq!(signed_out.bind_provider_url, BIND_PROVIDER_URL);
+
+        let reg_dto = RegisterResponse {
+            status: "verify_required".into(),
+            email: "alice@example.com".into(),
+            retry_after_seconds: 60,
+            message: "已发送".into(),
+            summary: None,
+        };
+        let reg_json = serde_json::to_value(&reg_dto).unwrap();
+        assert_eq!(reg_json["status"], "verify_required");
+        assert_eq!(reg_json["retry_after_seconds"], 60);
+
+        let login_dto = LoginResponse {
+            status: "authenticated".into(),
+            email: "alice@example.com".into(),
+            retry_after_seconds: None,
+            web_login_url: None,
+            message: "ok".into(),
+            summary: Some(signed_out),
+        };
+        let login_json = serde_json::to_value(&login_dto).unwrap();
+        assert_eq!(login_json["status"], "authenticated");
 
         assert!(parse_summary_response("session@example.com", 200, br#"{"code":0,"data":null}"#).is_err());
         assert!(parse_summary_response("session@example.com", 500, b"error").is_err());

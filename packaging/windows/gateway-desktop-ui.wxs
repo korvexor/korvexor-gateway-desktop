@@ -148,7 +148,7 @@
           <Condition Action="disable">GatewayDataCanBeRemoved &lt;&gt; "1"</Condition>
         </Control>
         <Control Id="CleanupExplanation" Type="Text" X="32" Y="119" Width="318" Height="40"
-                 Text="Deletes Gateway Desktop settings, WebView data, and saved Gateway keys for [LogonUser]. Codex and Claude settings and other Windows accounts are kept." />
+                 Text="Deletes Gateway Desktop settings, local data, and saved Gateway keys for [LogonUser]. Codex and Claude settings and other Windows accounts are kept." />
         <Control Id="CleanupUnavailable" Type="Text" X="32" Y="168" Width="318" Height="46" Hidden="yes"
                  Text="To clear data while a client is connected or recovery is pending, cancel removal, open Gateway Desktop and restore that client's original settings. Then run uninstall again.">
           <Condition Action="show">GatewayDataCanBeRemoved &lt;&gt; "1"</Condition>

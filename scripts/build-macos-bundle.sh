@@ -80,6 +80,10 @@ case "$TARGET" in
     ;;
 esac
 
+if [[ -n "$OUTPUT_DIR" && "$OUTPUT_DIR" != /* ]]; then
+  OUTPUT_DIR="$PWD/$OUTPUT_DIR"
+fi
+
 cd "$REPO_ROOT"
 
 METADATA_JSON="$(cargo metadata --locked --no-deps --format-version 1)"
@@ -153,7 +157,14 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-codesign --force --deep --sign "${APPLE_SIGNING_IDENTITY:--}" "$APP_BUNDLE"
+plutil -lint "$APP_BUNDLE/Contents/Info.plist"
+
+SIGN_IDENTITY="${APPLE_SIGNING_IDENTITY:--}"
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+  codesign --force --deep --sign "-" "$APP_BUNDLE"
+else
+  codesign --force --deep --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+fi
 
 ARCHIVE_PATH="$MACOS_DIR/korvexor-gateway-desktop-${VERSION}-macos-${ARCH}.app.tar.gz"
 rm -f "$ARCHIVE_PATH"
@@ -166,12 +177,28 @@ trap 'rm -rf "$DMG_STAGING"' EXIT
 ditto "$APP_BUNDLE" "$DMG_STAGING/Korvexor Gateway.app"
 ln -s /Applications "$DMG_STAGING/Applications"
 
-hdiutil create \
-  -volname "Korvexor Gateway" \
-  -srcfolder "$DMG_STAGING" \
-  -ov \
-  -format UDZO \
-  "$DMG_PATH"
+DMG_CREATED=0
+for attempt in 1 2 3 4 5; do
+  rm -f "$DMG_PATH"
+  if hdiutil create \
+    -volname "Korvexor Gateway" \
+    -srcfolder "$DMG_STAGING" \
+    -ov \
+    -format UDZO \
+    "$DMG_PATH"; then
+    DMG_CREATED=1
+    break
+  fi
+  if [[ "$attempt" -lt 5 ]]; then
+    echo "Warning: hdiutil create failed (attempt ${attempt}/5); retrying in 3s..." >&2
+    rm -f "$DMG_PATH"
+    sleep 3
+  fi
+done
+if [[ "$DMG_CREATED" -ne 1 ]]; then
+  echo "Error: hdiutil create failed after 5 attempts" >&2
+  exit 1
+fi
 
 echo "Built app bundle: $APP_BUNDLE"
 echo "Built updater archive: $ARCHIVE_PATH"

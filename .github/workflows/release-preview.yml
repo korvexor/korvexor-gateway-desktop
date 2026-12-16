@@ -186,7 +186,7 @@ jobs:
           hdiutil verify "$image"
           mount=$(mktemp -d)
           hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$image"
-          trap 'hdiutil detach "$mount"; rmdir "$mount"' EXIT
+          trap 'hdiutil detach "$mount" || hdiutil detach -force "$mount" || true; rmdir "$mount" || true' EXIT
           app="$mount/Korvexor Gateway.app"
           plist="$app/Contents/Info.plist"
           binary=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$plist")

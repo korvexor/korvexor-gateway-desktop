@@ -102,6 +102,7 @@ function Test-MsiContainsNoWebView2([string] $msiPath) {
             @{ Query = "SELECT ``Action`` FROM ``CustomAction`` WHERE ``Action`` = 'InstallWebView2'"; Label = 'CustomAction InstallWebView2' }
             @{ Query = "SELECT ``Action`` FROM ``InstallExecuteSequence`` WHERE ``Action`` = 'InstallWebView2'"; Label = 'InstallExecuteSequence InstallWebView2' }
             @{ Query = "SELECT ``Property`` FROM ``Property`` WHERE ``Property`` = 'WEBVIEW2_MACHINE'"; Label = 'Property WEBVIEW2_MACHINE' }
+            @{ Query = "SELECT ``Property`` FROM ``AppSearch`` WHERE ``Property`` = 'WEBVIEW2_MACHINE'"; Label = 'AppSearch WEBVIEW2_MACHINE' }
         )
         foreach ($check in $checks) {
             $view = $database.OpenView($check.Query)
@@ -113,7 +114,7 @@ function Test-MsiContainsNoWebView2([string] $msiPath) {
                     throw "Built MSI must not contain legacy $($check.Label)."
                 }
             } finally {
-                $view.Close()
+                try { $view.Close() } catch {}
                 [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($view)
             }
         }

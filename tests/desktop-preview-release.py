@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -90,6 +91,29 @@ class PreviewReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'download differs'):
                 preview.finalize(self.version, self.sha)
             release.assert_not_called()
+
+    def test_app_version_reads_cargo_toml_and_requires_matching_lockfile(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'Cargo.toml').write_text(
+                f'[package]\nname = "{preview.PRODUCT}"\nversion = "0.2.0"\n',
+                encoding='utf-8',
+            )
+            (root / 'Cargo.lock').write_text(
+                f'[[package]]\nname = "{preview.PRODUCT}"\nversion = "0.2.0"\n',
+                encoding='utf-8',
+            )
+            with patch.object(preview, 'ROOT', root):
+                self.assertEqual(preview.app_version(), '0.2.0')
+
+            (root / 'Cargo.lock').write_text(
+                f'[[package]]\nname = "{preview.PRODUCT}"\nversion = "0.1.9"\n',
+                encoding='utf-8',
+            )
+            with patch.object(preview, 'ROOT', root), self.assertRaisesRegex(
+                ValueError, 'Cargo and lockfile versions disagree'
+            ):
+                preview.app_version()
 
 
 if __name__ == '__main__':

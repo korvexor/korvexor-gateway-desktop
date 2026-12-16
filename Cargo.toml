@@ -7,7 +7,7 @@ edition = "2024"
 name = "gateway_desktop"
 
 [features]
-desktop = ["dep:directories", "dep:eframe", "dep:egui", "dep:image", "dep:open", "dep:single-instance"]
+desktop = ["dep:directories", "dep:eframe", "dep:egui", "dep:image", "dep:open", "dep:single-instance", "dep:wgpu"]
 live = ["desktop", "dep:flate2", "dep:keyring", "dep:minisign-verify", "dep:plist", "dep:reqwest", "dep:semver", "dep:tar", "dep:winreg"]
 
 [dependencies]
@@ -20,7 +20,7 @@ toml_edit = "0.23"
 url = "2.5"
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 directories = { version = "6", optional = true }
-eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "accesskit"], optional = true }
+eframe = { version = "0.31", default-features = false, features = ["wgpu", "default_fonts", "accesskit"], optional = true }
 egui = { version = "0.31", optional = true }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 open = { version = "5", optional = true }
@@ -34,6 +34,7 @@ tar = { version = "0.4", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3.6", features = ["windows-native"], optional = true }
+wgpu = { version = "24", default-features = false, features = ["dx12"], optional = true }
 winreg = { version = "0.56", optional = true }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]

@@ -5,9 +5,10 @@ use gateway_desktop::desktop::single_instance::InstanceGuard;
 use gateway_desktop::desktop::updater::InstallOutcome;
 use gateway_desktop::ui::{theme, view::GatewayApp};
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
-fn main() {
+fn main() -> ExitCode {
     #[cfg(all(
         feature = "live",
         any(windows, target_os = "macos"),
@@ -19,15 +20,19 @@ fn main() {
 
     let mut instance_guard = match InstanceGuard::acquire() {
         Ok(Some(guard)) => Some(guard),
-        Ok(None) => return,
-        Err(_) => return,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::FAILURE;
+        }
     };
 
     let (desktop, installed_executable) = match init_desktop() {
         Ok(pair) => pair,
         Err(error) => {
             eprintln!("{error}");
-            return;
+            drop(instance_guard.take());
+            return ExitCode::FAILURE;
         }
     };
 
@@ -44,7 +49,8 @@ fn main() {
 
     let options = eframe::NativeOptions {
         viewport,
-        renderer: eframe::Renderer::Glow,
+        renderer: eframe::Renderer::Wgpu,
+        wgpu_options: wgpu_configuration(),
         ..Default::default()
     };
 
@@ -52,7 +58,7 @@ fn main() {
     let install_outcome: Arc<Mutex<Option<InstallOutcome>>> = Arc::new(Mutex::new(None));
     let outcome_for_app = Arc::clone(&install_outcome);
 
-    if let Err(error) = eframe::run_native(
+    let run_result = eframe::run_native(
         "Korvexor Gateway",
         options,
         Box::new(move |cc| {
@@ -63,11 +69,14 @@ fn main() {
                 outcome_for_app,
             )))
         }),
-    ) {
-        eprintln!("Korvexor Gateway UI exited with error: {error}");
-    }
+    );
 
     drop(instance_guard.take());
+
+    if let Err(error) = run_result {
+        eprintln!("Korvexor Gateway UI exited with error: {error}");
+        return ExitCode::FAILURE;
+    }
 
     #[cfg(target_os = "macos")]
     if let Ok(mut slot) = install_outcome.lock()
@@ -77,6 +86,86 @@ fn main() {
     }
     #[cfg(not(target_os = "macos"))]
     let _ = install_outcome;
+
+    ExitCode::SUCCESS
+}
+
+fn adapter_sort_key(
+    device_type: eframe::wgpu::DeviceType,
+    backend: eframe::wgpu::Backend,
+    power_preference: eframe::wgpu::PowerPreference,
+) -> (u8, u8) {
+    use eframe::wgpu::{Backend, DeviceType, PowerPreference};
+
+    let device_rank = match (device_type, power_preference) {
+        (DeviceType::IntegratedGpu, PowerPreference::LowPower) => 0,
+        (DeviceType::DiscreteGpu, PowerPreference::LowPower) => 1,
+        (DeviceType::DiscreteGpu, _) => 0,
+        (DeviceType::IntegratedGpu, _) => 1,
+        (DeviceType::VirtualGpu, _) => 2,
+        (DeviceType::Cpu, _) => 3,
+        (DeviceType::Other, _) => 4,
+    };
+    let backend_rank = match backend {
+        Backend::Metal | Backend::Dx12 => 0,
+        Backend::Vulkan => 1,
+        Backend::Gl => 2,
+        _ => 3,
+    };
+    (device_rank, backend_rank)
+}
+
+fn wgpu_configuration() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::{egui_wgpu, wgpu};
+
+    let mut setup = egui_wgpu::WgpuSetupCreateNew::default();
+    setup.instance_descriptor.backends =
+        wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY);
+    let power_preference = setup.power_preference;
+    let preferred_adapter = std::env::var("WGPU_ADAPTER_NAME")
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty());
+
+    setup.native_adapter_selector = Some(Arc::new(move |adapters, surface| {
+        let mut candidates: Vec<&wgpu::Adapter> = adapters
+            .iter()
+            .filter(|adapter| {
+                surface.is_none_or(|s| {
+                    adapter.is_surface_supported(s)
+                        && !s.get_capabilities(adapter).formats.is_empty()
+                })
+            })
+            .collect();
+
+        candidates.sort_by_key(|adapter| {
+            let info = adapter.get_info();
+            adapter_sort_key(info.device_type, info.backend, power_preference)
+        });
+
+        if let Some(needle) = preferred_adapter.as_deref() {
+            return candidates
+                .into_iter()
+                .find(|adapter| adapter.get_info().name.to_ascii_lowercase().contains(needle))
+                .cloned()
+                .ok_or_else(|| {
+                    format!(
+                        "No surface-compatible wgpu adapter matched WGPU_ADAPTER_NAME={needle:?}"
+                    )
+                });
+        }
+
+        candidates
+            .into_iter()
+            .next()
+            .cloned()
+            .ok_or_else(|| "No surface-compatible wgpu adapter found".to_string())
+    }));
+
+    egui_wgpu::WgpuConfiguration {
+        wgpu_setup: egui_wgpu::WgpuSetup::CreateNew(setup),
+        ..Default::default()
+    }
 }
 
 fn init_desktop() -> Result<(Desktop, Option<PathBuf>), String> {
@@ -199,4 +288,60 @@ fn credential_mode() -> Option<i32> {
     Some(i32::from(
         gateway_desktop::desktop::emit_credential(client).is_err(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::adapter_sort_key;
+    use eframe::wgpu::{Backend, DeviceType, PowerPreference};
+
+    #[test]
+    fn prefers_hardware_and_native_backends_over_warp_and_gl() {
+        let discrete_dx12 = adapter_sort_key(
+            DeviceType::DiscreteGpu,
+            Backend::Dx12,
+            PowerPreference::HighPerformance,
+        );
+        let integrated_dx12 = adapter_sort_key(
+            DeviceType::IntegratedGpu,
+            Backend::Dx12,
+            PowerPreference::HighPerformance,
+        );
+        let discrete_vulkan = adapter_sort_key(
+            DeviceType::DiscreteGpu,
+            Backend::Vulkan,
+            PowerPreference::HighPerformance,
+        );
+        let warp_dx12 = adapter_sort_key(
+            DeviceType::Cpu,
+            Backend::Dx12,
+            PowerPreference::HighPerformance,
+        );
+        let unknown_gl = adapter_sort_key(
+            DeviceType::Other,
+            Backend::Gl,
+            PowerPreference::HighPerformance,
+        );
+
+        assert!(discrete_dx12 < discrete_vulkan);
+        assert!(discrete_vulkan < integrated_dx12);
+        assert!(integrated_dx12 < warp_dx12);
+        assert!(warp_dx12 < unknown_gl);
+    }
+
+    #[test]
+    fn low_power_preference_prioritizes_integrated_gpu() {
+        let integrated_metal = adapter_sort_key(
+            DeviceType::IntegratedGpu,
+            Backend::Metal,
+            PowerPreference::LowPower,
+        );
+        let discrete_metal = adapter_sort_key(
+            DeviceType::DiscreteGpu,
+            Backend::Metal,
+            PowerPreference::LowPower,
+        );
+
+        assert!(integrated_metal < discrete_metal);
+    }
 }

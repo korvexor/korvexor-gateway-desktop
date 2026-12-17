@@ -1,10 +1,9 @@
 use super::{
-    ACCOUNTS_ROOT, AccountSession, KeyCreateFetch, ParsedLogin, ParsedRegister, RefreshFetch,
-    ResendResponse, SummaryFetch, is_valid_token, parse_key_create_response, parse_login_response,
-    parse_refresh_response, parse_register_response, parse_resend_response, parse_summary_response,
-    parse_verify_confirm_response,
+    ACCOUNTS_ROOT, CONSOLE_API_ROOT, AccountSession, KeyCreateFetch, ParsedLogin, ParsedRegister,
+    RefreshFetch, ResendResponse, SummaryFetch, is_valid_token, parse_key_create_response,
+    parse_login_response, parse_refresh_response, parse_register_response, parse_resend_response,
+    parse_summary_response, parse_verify_confirm_response,
 };
-use crate::gateway::GATEWAY_ROOT;
 use serde_json::json;
 use std::io::Read;
 use std::sync::OnceLock;
@@ -144,8 +143,8 @@ pub fn fetch_desktop_summary(email: &str, access_token: &str) -> Result<SummaryF
     if !is_valid_token(access_token) {
         return Ok(SummaryFetch::Unauthorized);
     }
-    let url = format!("{GATEWAY_ROOT}/v1/desktop/summary");
-    let (status, body) = get_bearer("Korvexor Gateway", &url, access_token)?;
+    let url = format!("{CONSOLE_API_ROOT}/v1/desktop/summary");
+    let (status, body) = get_bearer("Korvexor 控制台服务", &url, access_token)?;
     parse_summary_response(email, status, &body)
 }
 
@@ -153,12 +152,12 @@ pub fn create_desktop_api_key(access_token: &str, label: &str) -> Result<KeyCrea
     if !is_valid_token(access_token) {
         return Ok(KeyCreateFetch::Unauthorized);
     }
-    let url = format!("{GATEWAY_ROOT}/v1/key-actions");
+    let url = format!("{CONSOLE_API_ROOT}/v1/key-actions");
     let payload = json!({
         "action": "CREATE",
         "label": label,
         "purpose": "BUSINESS",
     });
-    let (status, body) = send_json("Korvexor Gateway", &url, Some(access_token), &payload)?;
+    let (status, body) = send_json("Korvexor 控制台服务", &url, Some(access_token), &payload)?;
     parse_key_create_response(status, &body)
 }

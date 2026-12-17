@@ -11,6 +11,7 @@ use url::Url;
 ))]
 pub mod live;
 
+pub mod oidc;
 pub mod service;
 
 pub use service::{
@@ -27,6 +28,7 @@ pub use service::{KeyringSessionStore, LiveAccountBackend, LiveAccountService};
 
 pub const ACCOUNTS_ROOT: &str = "https://accounts.korvexor.cn";
 pub const CONSOLE_ROOT: &str = "https://console.korvexor.cn";
+pub const CONSOLE_API_ROOT: &str = "https://console-api.korvexor.cn";
 pub const WEBSITE_ROOT: &str = "https://www.korvexor.com";
 pub const UPGRADE_URL: &str = "https://console.korvexor.cn/plan";
 pub const BIND_PROVIDER_URL: &str = "https://console.korvexor.cn/models";

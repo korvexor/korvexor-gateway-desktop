@@ -28,8 +28,8 @@ pub use service::{KeyringSessionStore, LiveAccountBackend, LiveAccountService};
 pub const ACCOUNTS_ROOT: &str = "https://accounts.korvexor.cn";
 pub const CONSOLE_ROOT: &str = "https://console.korvexor.cn";
 pub const WEBSITE_ROOT: &str = "https://www.korvexor.com";
-pub const UPGRADE_URL: &str = "https://console.korvexor.cn/billing";
-pub const BIND_PROVIDER_URL: &str = "https://console.korvexor.cn/providers";
+pub const UPGRADE_URL: &str = "https://console.korvexor.cn/plan";
+pub const BIND_PROVIDER_URL: &str = "https://console.korvexor.cn/models";
 
 const DEFAULT_RETRY_AFTER_SECONDS: u64 = 60;
 const ALLOWED_EXTERNAL_HOSTS: &[&str] = &[

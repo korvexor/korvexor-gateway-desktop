@@ -7,19 +7,27 @@ use super::{
 use crate::gateway::GATEWAY_ROOT;
 use serde_json::json;
 use std::io::Read;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 const RESPONSE_LIMIT: u64 = 65_536;
 const TIMEOUT: Duration = Duration::from_secs(15);
 
-fn account_http() -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder()
-        .https_only(true)
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(TIMEOUT)
-        .build()
-        .map_err(|_| "无法初始化安全网络客户端".into())
+static SHARED_HTTP_CLIENT: OnceLock<Result<reqwest::blocking::Client, String>> = OnceLock::new();
+
+fn account_http() -> Result<&'static reqwest::blocking::Client, String> {
+    SHARED_HTTP_CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .https_only(true)
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(TIMEOUT)
+                .build()
+                .map_err(|_| "无法初始化安全网络客户端".into())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 fn map_transport_error(service: &str, error: &reqwest::Error) -> String {

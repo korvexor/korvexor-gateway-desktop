@@ -2,6 +2,7 @@ import hashlib
 import importlib.util
 import io
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -114,6 +115,103 @@ class PreviewReleaseTests(unittest.TestCase):
                 ValueError, 'Cargo and lockfile versions disagree'
             ):
                 preview.app_version()
+
+    def test_r2_config_validates_complete_or_disabled_and_rejects_partial(self):
+        with patch.dict('os.environ', {}, clear=True):
+            self.assertIsNone(preview.r2_config())
+        with patch.dict('os.environ', {'R2_ACCOUNT_ID': '3' * 32}, clear=True):
+            with self.assertRaisesRegex(ValueError, 'incomplete R2 configuration'):
+                preview.r2_config()
+        valid_env = {
+            'R2_ACCOUNT_ID': '33c665807cdf69ad55ed0014ae36939b',
+            'R2_ACCESS_KEY_ID': 'ak-test-123',
+            'R2_SECRET_ACCESS_KEY': 'sk-secret-456',
+        }
+        with patch.dict('os.environ', valid_env, clear=True):
+            cfg = preview.r2_config()
+            self.assertEqual(cfg['bucket'], 'korvexor-downloads')
+            self.assertEqual(cfg['public_host'], 'dl.korvexor.com')
+            self.assertEqual(cfg['endpoint_host'], '33c665807cdf69ad55ed0014ae36939b.r2.cloudflarestorage.com')
+        with patch.dict('os.environ', {**valid_env, 'R2_ACCOUNT_ID': 'not-hex'}, clear=True):
+            with self.assertRaisesRegex(ValueError, 'invalid R2_ACCOUNT_ID'):
+                preview.r2_config()
+        with patch.dict('os.environ', {**valid_env, 'R2_PUBLIC_HOST': 'https://dl.korvexor.com/path'}, clear=True):
+            with self.assertRaisesRegex(ValueError, 'invalid R2_PUBLIC_HOST'):
+                preview.r2_config()
+
+    def test_r2_signed_headers_produces_sigv4_without_leaking_secret(self):
+        cfg = {
+            'account_id': '33c665807cdf69ad55ed0014ae36939b',
+            'access_key_id': 'ak-test',
+            'secret_access_key': 'super-secret-key-value',
+            'bucket': 'korvexor-downloads',
+            'endpoint_host': '33c665807cdf69ad55ed0014ae36939b.r2.cloudflarestorage.com',
+            'public_host': 'dl.korvexor.com',
+        }
+        digest = hashlib.sha256(b'payload').hexdigest()
+        moment = datetime(2026, 12, 18, 3, 45, 0, tzinfo=timezone.utc)
+        headers = preview.r2_signed_headers(
+            'PUT',
+            '/korvexor-downloads/v1/desktop-updates/artifacts/0.2.0/file.msi',
+            digest,
+            cfg,
+            extra_headers={'Cache-Control': preview.R2_CACHE_CONTROL, 'Content-Type': 'application/octet-stream'},
+            now=moment,
+        )
+        self.assertEqual(headers['x-amz-date'], '20261218T034500Z')
+        self.assertEqual(headers['x-amz-content-sha256'], digest)
+        self.assertIn('AWS4-HMAC-SHA256 Credential=ak-test/20261218/auto/s3/aws4_request', headers['Authorization'])
+        self.assertIn('SignedHeaders=cache-control;content-type;host;x-amz-content-sha256;x-amz-date', headers['Authorization'])
+        self.assertNotIn('super-secret-key-value', headers['Authorization'])
+
+    def test_finalize_mirrors_verified_artifacts_to_r2_and_links_r2_public_host(self):
+        valid_env = {
+            'R2_ACCOUNT_ID': '33c665807cdf69ad55ed0014ae36939b',
+            'R2_ACCESS_KEY_ID': 'ak-test',
+            'R2_SECRET_ACCESS_KEY': 'sk-test',
+        }
+        payloads = {name: f'binary-{name}'.encode('utf-8') for name in self.artifacts}
+        digests = {name: hashlib.sha256(data).hexdigest() for name, data in payloads.items()}
+        receipt = {
+            'mode': 'manual_preview', 'version': self.version, 'sourceSha': self.sha, 'sha256': digests,
+        }
+        uploaded = []
+
+        def fake_request(method, path, *, host=preview.HOST, expected=200, headers=None, body=None, timeout=60):
+            if method == 'POST' and path.endswith('/publish'):
+                return io.BytesIO(json.dumps(receipt).encode('utf-8'))
+            if method == 'PUT' and host.endswith('.r2.cloudflarestorage.com'):
+                raw = body.read()
+                self.assertEqual(hashlib.sha256(raw).hexdigest(), headers['x-amz-content-sha256'])
+                self.assertEqual(headers['Cache-Control'], preview.R2_CACHE_CONTROL)
+                uploaded.append((path, raw, headers['Content-Type']))
+                return io.BytesIO(b'')
+            if method == 'GET' and path.startswith(f'{preview.PUBLIC}/{self.version}/'):
+                tail = path.rsplit('/', 1)[-1]
+                if tail.endswith('.sha256'):
+                    name = tail[:-7]
+                    return io.BytesIO(f'{digests[name]}  {name}\n'.encode('ascii'))
+                return io.BytesIO(payloads[tail])
+            raise AssertionError(f'unexpected request {method} {host}{path}')
+
+        with patch.dict('os.environ', valid_env, clear=True), \
+                patch.object(preview, 'auth_headers', return_value={}), \
+                patch.object(preview, 'tag_source', return_value=None), \
+                patch.object(preview, 'request', side_effect=fake_request), \
+                patch.object(preview, 'publish_github_release') as publish:
+            preview.finalize(self.version, self.sha)
+            self.assertEqual(len(uploaded), 6)
+            publish.assert_called_once_with(self.version, self.sha, download_host='dl.korvexor.com')
+            notes = preview.release_notes(self.version, download_host='dl.korvexor.com')
+            self.assertIn(f'https://dl.korvexor.com{preview.PUBLIC}/{self.version}/', notes)
+
+    def test_finalize_aborts_before_publish_when_r2_config_is_incomplete(self):
+        with patch.dict('os.environ', {'R2_ACCOUNT_ID': '33c665807cdf69ad55ed0014ae36939b'}, clear=True), \
+                patch.object(preview, 'tag_source', return_value=None), \
+                patch.object(preview, 'request') as req:
+            with self.assertRaisesRegex(ValueError, 'incomplete R2 configuration'):
+                preview.finalize(self.version, self.sha)
+            req.assert_not_called()
 
 
 if __name__ == '__main__':

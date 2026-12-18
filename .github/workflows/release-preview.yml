@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       probe_only:
-        description: Verify the two upload and publish identities without building or publishing
+        description: Verify Cloudflare R2 publish credentials without building or publishing
         default: true
         type: boolean
 
@@ -44,11 +44,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      id-token: write
-    strategy:
-      matrix:
-        environment: [desktop-preview-upload, desktop-preview-publish]
-    environment: ${{ matrix.environment }}
+    environment: desktop-preview-publish
     env:
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
@@ -56,14 +52,14 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Check release identity
+      - name: Check Cloudflare R2 publish credentials
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID || vars.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_BUCKET: ${{ vars.R2_BUCKET }}
           R2_PUBLIC_HOST: ${{ vars.R2_PUBLIC_HOST }}
-        run: python3 -B scripts/desktop-preview-release.py "$VERSION" probe
+        run: python3 -B scripts/desktop-preview-release.py "$VERSION" probe-r2
 
   windows:
     if: "!inputs.probe_only"
@@ -72,8 +68,6 @@ jobs:
     timeout-minutes: 35
     permissions:
       contents: read
-      id-token: write
-    environment: desktop-preview-upload
     env:
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
@@ -81,8 +75,6 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Check upload intake
-        run: python -B scripts/desktop-preview-release.py $env:VERSION probe
       - name: Test desktop
         run: |
           rustup update stable --no-self-update
@@ -138,8 +130,18 @@ jobs:
           "PREVIEW_MSI=$msi" >> $env:GITHUB_ENV
       - name: Test installation and removal in the ephemeral runner
         run: .\scripts\test-windows-msi.ps1 -Msi $env:PREVIEW_MSI -WixDirectory $env:PREVIEW_WIX -NativeWindowSmoke
-      - name: Transfer Windows installer directly to release intake
-        run: python -B scripts/desktop-preview-release.py $env:VERSION upload windows-x64 $env:PREVIEW_MSI
+      - name: Stage verified Windows installer and SHA-256
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'preview-stage-windows-x64'
+          python -B scripts/desktop-preview-release.py $env:VERSION stage windows-x64 $env:PREVIEW_MSI $stage
+          "PREVIEW_STAGE=$stage" >> $env:GITHUB_ENV
+      - name: Upload staged Windows installer artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: preview-windows-x64
+          path: ${{ env.PREVIEW_STAGE }}
+          retention-days: 1
+          if-no-files-found: error
 
   macos:
     if: "!inputs.probe_only"
@@ -148,8 +150,6 @@ jobs:
     timeout-minutes: 35
     permissions:
       contents: read
-      id-token: write
-    environment: desktop-preview-upload
     strategy:
       fail-fast: false
       matrix:
@@ -170,8 +170,6 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Check upload intake
-        run: python3 -B scripts/desktop-preview-release.py "$VERSION" probe
       - name: Test desktop
         shell: bash
         run: |
@@ -204,7 +202,16 @@ jobs:
           rc=0
           "$app/Contents/MacOS/$binary" --credential invalid || rc=$?
           test "$rc" -eq 2
-          python3 -B scripts/desktop-preview-release.py "$VERSION" upload "macos-$ARCH" "$image"
+          stage="$RUNNER_TEMP/preview-stage-macos-$ARCH"
+          python3 -B scripts/desktop-preview-release.py "$VERSION" stage "macos-$ARCH" "$image" "$stage"
+          echo "PREVIEW_STAGE=$stage" >> "$GITHUB_ENV"
+      - name: Upload staged macOS installer artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: preview-macos-${{ matrix.arch }}
+          path: ${{ env.PREVIEW_STAGE }}
+          retention-days: 1
+          if-no-files-found: error
 
   publish:
     if: "!inputs.probe_only"
@@ -213,7 +220,6 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
-      id-token: write
     environment: desktop-preview-publish
     env:
       VERSION: ${{ needs.plan.outputs.version }}
@@ -222,7 +228,13 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Verify complete public installers, mirror to Cloudflare R2, and publish the link-only preview
+      - name: Download staged preview installers
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: preview-*
+          path: ${{ runner.temp }}/preview-artifacts
+          merge-multiple: true
+      - name: Verify staged installers, upload to Cloudflare R2, verify dl.korvexor.com readback, and publish preview
         env:
           GH_TOKEN: ${{ github.token }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID || vars.R2_ACCOUNT_ID }}
@@ -230,4 +242,4 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_BUCKET: ${{ vars.R2_BUCKET }}
           R2_PUBLIC_HOST: ${{ vars.R2_PUBLIC_HOST }}
-        run: python3 -B scripts/desktop-preview-release.py "$VERSION" finalize
+        run: python3 -B scripts/desktop-preview-release.py "$VERSION" publish-r2 "$RUNNER_TEMP/preview-artifacts"

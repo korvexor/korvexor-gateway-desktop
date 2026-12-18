@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -114,12 +115,16 @@ def check_intake():
         print('Release intake accepted the workflow identity')
 
 
-def r2_config():
+def r2_config(*, required=False):
     account_id = os.environ.get('R2_ACCOUNT_ID', '').strip()
     access_key_id = os.environ.get('R2_ACCESS_KEY_ID', '').strip()
     secret_access_key = os.environ.get('R2_SECRET_ACCESS_KEY', '').strip()
     provided = [bool(account_id), bool(access_key_id), bool(secret_access_key)]
     if not any(provided):
+        if required:
+            raise PreviewError(
+                'missing R2 configuration: R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, and R2_SECRET_ACCESS_KEY must be set'
+            )
         return None
     if not all(provided):
         raise PreviewError(
@@ -338,6 +343,54 @@ def mirror_release_to_r2(config, version, digests, staging_dir):
         verify_public_file(version, filename, digest, host=config['public_host'])
 
 
+def stage_artifact(version, platform, source, output_dir):
+    filename = artifact_names(version)[platform]
+    if source.is_symlink() or source.suffix != f'.{PACKAGE_TYPES[platform]}' or not source.is_file():
+        raise PreviewError('installer type does not match the release platform')
+    with source.open('rb') as contents:
+        length = os.fstat(contents.fileno()).st_size
+        if not 0 < length <= MAX_BYTES:
+            raise PreviewError('installer size falls outside the release limit')
+        digest = hashlib.file_digest(contents, 'sha256').hexdigest()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    target = output_dir / filename
+    if source.resolve() != target.resolve():
+        shutil.copyfile(source, target)
+    (output_dir / f'{filename}.sha256').write_text(f'{digest}  {filename}\n', encoding='ascii')
+    print(f'Staged {filename} ({length} bytes, SHA-256 {digest})')
+    return digest
+
+
+def verify_staged_dir(version, staging_dir):
+    digests = {}
+    for filename in artifact_names(version).values():
+        artifact_path = staging_dir / filename
+        sidecar_path = staging_dir / f'{filename}.sha256'
+        if artifact_path.is_symlink() or not artifact_path.is_file():
+            raise PreviewError(f'missing staged installer {filename}')
+        if sidecar_path.is_symlink() or not sidecar_path.is_file():
+            raise PreviewError(f'missing staged SHA-256 sidecar for {filename}')
+        with artifact_path.open('rb') as contents:
+            length = os.fstat(contents.fileno()).st_size
+            if not 0 < length <= MAX_BYTES:
+                raise PreviewError(f'staged installer size falls outside the release limit for {filename}')
+            actual = hashlib.file_digest(contents, 'sha256').hexdigest()
+        sidecar = sidecar_path.read_text(encoding='ascii').split()
+        if sidecar != [actual, filename]:
+            raise PreviewError(f'staged SHA-256 sidecar differs for {filename}')
+        digests[filename] = actual
+    return digests
+
+
+def publish_r2(version, sha, staging_dir):
+    if (existing := tag_source(f'v{version}')) is not None and existing != sha:
+        raise PreviewError('GitHub tag already belongs to a different source commit')
+    r2 = r2_config(required=True)
+    digests = verify_staged_dir(version, staging_dir)
+    mirror_release_to_r2(r2, version, digests, staging_dir)
+    publish_github_release(version, sha, download_host=r2['public_host'])
+
+
 def finalize(version, sha):
     if (existing := tag_source(f'v{version}')) is not None and existing != sha:
         raise PreviewError('GitHub tag already belongs to a different source commit')
@@ -364,9 +417,16 @@ def main():
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('plan')
     commands.add_parser('probe')
+    commands.add_parser('probe-r2')
+    stage = commands.add_parser('stage')
+    stage.add_argument('platform', choices=PACKAGE_TYPES)
+    stage.add_argument('file', type=Path)
+    stage.add_argument('output_dir', type=Path)
     send = commands.add_parser('upload')
     send.add_argument('platform', choices=PACKAGE_TYPES)
     send.add_argument('file', type=Path)
+    pub_r2 = commands.add_parser('publish-r2')
+    pub_r2.add_argument('staging_dir', type=Path)
     commands.add_parser('finalize')
     args = parser.parse_args()
 
@@ -380,8 +440,14 @@ def main():
         r2 = r2_config()
         if r2 is not None:
             check_r2(r2)
+    elif args.command == 'probe-r2':
+        check_r2(r2_config(required=True))
+    elif args.command == 'stage':
+        stage_artifact(args.version, args.platform, args.file, args.output_dir)
     elif args.command == 'upload':
         upload(args.version, args.platform, args.file)
+    elif args.command == 'publish-r2':
+        publish_r2(args.version, sha, args.staging_dir)
     else:
         finalize(args.version, sha)
 

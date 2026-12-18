@@ -213,6 +213,66 @@ class PreviewReleaseTests(unittest.TestCase):
                 preview.finalize(self.version, self.sha)
             req.assert_not_called()
 
+    def test_stage_and_publish_r2_uploads_all_packages_and_verifies_public_readback(self):
+        valid_env = {
+            'R2_ACCOUNT_ID': '33c665807cdf69ad55ed0014ae36939b',
+            'R2_ACCESS_KEY_ID': 'ak-test',
+            'R2_SECRET_ACCESS_KEY': 'sk-test',
+        }
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            src = root / 'src'
+            staged = root / 'staged'
+            src.mkdir()
+            expected_bytes = {}
+            expected_digests = {}
+            for platform, filename in preview.artifact_names(self.version).items():
+                raw = f'staged-{filename}'.encode('utf-8')
+                source_file = src / f'raw-{platform}.{preview.PACKAGE_TYPES[platform]}'
+                source_file.write_bytes(raw)
+                digest = preview.stage_artifact(self.version, platform, source_file, staged)
+                expected_bytes[filename] = raw
+                expected_digests[filename] = digest
+
+            uploaded = []
+
+            def fake_request(method, path, *, host=preview.HOST, expected=200, headers=None, body=None, timeout=60):
+                if method == 'PUT' and host.endswith('.r2.cloudflarestorage.com'):
+                    raw = body.read()
+                    self.assertEqual(hashlib.sha256(raw).hexdigest(), headers['x-amz-content-sha256'])
+                    uploaded.append((path, raw, headers['Content-Type']))
+                    return io.BytesIO(b'')
+                if method == 'GET' and host == 'dl.korvexor.com':
+                    tail = path.rsplit('/', 1)[-1]
+                    if tail.endswith('.sha256'):
+                        name = tail[:-7]
+                        return io.BytesIO(f'{expected_digests[name]}  {name}\n'.encode('ascii'))
+                    return io.BytesIO(expected_bytes[tail])
+                raise AssertionError(f'unexpected request {method} {host}{path}')
+
+            with patch.dict('os.environ', valid_env, clear=True), \
+                    patch.object(preview, 'tag_source', return_value=None), \
+                    patch.object(preview, 'request', side_effect=fake_request), \
+                    patch.object(preview, 'publish_github_release') as publish:
+                preview.publish_r2(self.version, self.sha, staged)
+                self.assertEqual(len(uploaded), 6)
+                publish.assert_called_once_with(self.version, self.sha, download_host='dl.korvexor.com')
+
+            # Tampering with staged artifact fails closed before touching R2
+            first_name = next(iter(expected_bytes))
+            (staged / first_name).write_bytes(b'tampered')
+            with patch.dict('os.environ', valid_env, clear=True), \
+                    patch.object(preview, 'tag_source', return_value=None), \
+                    patch.object(preview, 'request') as req:
+                with self.assertRaisesRegex(ValueError, 'staged SHA-256 sidecar differs'):
+                    preview.publish_r2(self.version, self.sha, staged)
+                req.assert_not_called()
+
+    def test_r2_config_required_rejects_empty_env(self):
+        with patch.dict('os.environ', {}, clear=True):
+            with self.assertRaisesRegex(ValueError, 'missing R2 configuration'):
+                preview.r2_config(required=True)
+
 
 if __name__ == '__main__':
     unittest.main()

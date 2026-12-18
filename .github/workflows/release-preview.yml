@@ -57,6 +57,12 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - name: Check release identity
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID || vars.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          R2_PUBLIC_HOST: ${{ vars.R2_PUBLIC_HOST }}
         run: python3 -B scripts/desktop-preview-release.py "$VERSION" probe
 
   windows:
@@ -204,7 +210,7 @@ jobs:
     if: "!inputs.probe_only"
     needs: [plan, windows, macos]
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 15
     permissions:
       contents: write
       id-token: write
@@ -216,7 +222,12 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Verify complete public installers and publish the link-only preview
+      - name: Verify complete public installers, mirror to Cloudflare R2, and publish the link-only preview
         env:
           GH_TOKEN: ${{ github.token }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID || vars.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          R2_PUBLIC_HOST: ${{ vars.R2_PUBLIC_HOST }}
         run: python3 -B scripts/desktop-preview-release.py "$VERSION" finalize

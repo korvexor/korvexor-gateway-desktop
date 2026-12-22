@@ -1,7 +1,9 @@
 use crate::account::{
-    AccountSummary, AutoApplyOutcome, LoginResponse, RegisterResponse, ResendResponse,
-    validate_email, validate_password, validate_verify_code as account_validate_verify_code,
+    AccountSummary, AutoApplyOutcome, LoginResponse, RedeemOutcome, RegisterResponse,
+    ResendResponse, validate_cdk_code, validate_email, validate_password,
+    validate_verify_code as account_validate_verify_code,
 };
+use crate::configuration::cursor::{CursorSetupGuide, default_cursor_setup_guide};
 use crate::desktop::installer_jobs::InstallProgress;
 use crate::desktop::updater::{UpdateProgress, UpdateStatus};
 use crate::desktop::{Action, Client, ClientState, Status};
@@ -9,21 +11,22 @@ use std::fmt;
 
 pub const CONSOLE_URL: &str = crate::account::CONSOLE_ROOT;
 pub const UPGRADE_URL: &str = crate::account::UPGRADE_URL;
+pub const REDEEM_URL: &str = crate::account::REDEEM_URL;
 pub const BIND_PROVIDER_URL: &str = crate::account::BIND_PROVIDER_URL;
 pub const ACCOUNTS_URL: &str = crate::account::ACCOUNTS_ROOT;
 pub const WEBSITE_URL: &str = "https://www.korvexor.com/";
 
 pub fn client_index(client: Client) -> usize {
-    match client {
-        Client::Codex => 0,
-        Client::Claude => 1,
-    }
+    client.index()
 }
 
 pub fn client_display_name(client: Client) -> &'static str {
     match client {
         Client::Codex => "Codex",
         Client::Claude => "Claude Desktop",
+        Client::ClaudeCode => "Claude Code",
+        Client::Cursor => "Cursor",
+        Client::OpenCode => "OpenCode",
     }
 }
 
@@ -31,7 +34,22 @@ pub fn client_short_name(client: Client) -> &'static str {
     match client {
         Client::Codex => "Codex",
         Client::Claude => "Claude",
+        Client::ClaudeCode => "Claude Code",
+        Client::Cursor => "Cursor",
+        Client::OpenCode => "OpenCode",
     }
+}
+
+pub fn client_protocol_label(client: Client) -> &'static str {
+    match client {
+        Client::Codex => "Responses",
+        Client::Claude | Client::ClaudeCode => "Anthropic",
+        Client::Cursor | Client::OpenCode => "OpenAI v1",
+    }
+}
+
+pub fn client_config_mode_label(automatic: bool) -> &'static str {
+    if automatic { "自动托管" } else { "引导配置" }
 }
 
 pub fn format_number(value: u64) -> String {
@@ -114,12 +132,19 @@ pub fn validate_login_inputs(email: &str, password: &str) -> Result<(String, Str
 }
 
 pub fn initial_client_state(client: Client) -> ClientState {
+    let automatic = matches!(client, Client::Codex | Client::ClaudeCode | Client::OpenCode);
     ClientState {
         client,
         installed: false,
+        desktop_app_installed: matches!(client, Client::Codex | Client::Claude | Client::Cursor),
         configured: false,
-        automatic: matches!(client, Client::Codex),
+        automatic,
+        guided_setup: !automatic,
+        supports_restart: client.supports_restart(),
+        supports_relay_installer: client.supports_relay_installer(),
         profile_path: None,
+        config_path: None,
+        install_hint: client.install_hint(),
         error: None,
         version: None,
         configuration_state: "unconfigured",
@@ -127,6 +152,7 @@ pub fn initial_client_state(client: Client) -> ClientState {
         key_mask: None,
         key_validation: "unchecked".into(),
         key_verified_at: None,
+        last_latency_ms: None,
         model: None,
         authentication: "unchecked".into(),
         validation_message: None,
@@ -237,12 +263,23 @@ pub enum OnboardingTone {
     Warn,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorkspaceTab {
+    #[default]
+    Clients,
+    PlanCdk,
+    Diagnostics,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OnboardingIntent {
     OpenAccountRegister,
     OpenAccountLogin,
+    StartOidcLogin,
+    OpenPlanCdk,
     AutoApplyAll,
     OpenExternal(String),
+    OpenPurchase(String),
     RefreshAccount,
 }
 
@@ -275,6 +312,8 @@ pub struct ClientCardView {
     pub client: Client,
     pub display_name: &'static str,
     pub short_name: &'static str,
+    pub protocol_label: &'static str,
+    pub config_mode_label: &'static str,
     pub version: Option<String>,
     pub key_mask: Option<String>,
     pub model_badge: Option<&'static str>,
@@ -282,7 +321,16 @@ pub struct ClientCardView {
     pub badge_tone: BadgeTone,
     pub apply_label: &'static str,
     pub download_label: String,
+    pub installed: bool,
+    pub configured: bool,
+    pub is_guided_setup: bool,
+    pub supports_restart: bool,
+    pub supports_relay_installer: bool,
+    pub install_hint: Option<&'static str>,
+    pub config_path: Option<String>,
+    pub last_latency_ms: Option<u64>,
     pub can_apply: bool,
+    pub can_auto_apply: bool,
     pub can_test_inference: bool,
     pub can_restart: bool,
     pub can_restore: bool,
@@ -518,21 +566,70 @@ pub struct ClientStatusDialog {
     pub close_label: String,
 }
 
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct CdkRedeemState {
+    pub code_input: String,
+    pub busy: bool,
+    pub feedback_ok: Option<String>,
+    pub feedback_err: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct CursorSetupDialog {
+    pub guide: CursorSetupGuide,
+    pub key_mask: Option<String>,
+    pub raw_key: Option<String>,
+    pub copied_field: Option<&'static str>,
+    pub error: String,
+}
+
+impl fmt::Debug for CursorSetupDialog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CursorSetupDialog")
+            .field("guide", &self.guide)
+            .field("key_mask", &self.key_mask)
+            .field("raw_key", &self.raw_key.as_ref().map(|_| "[REDACTED]"))
+            .field("copied_field", &self.copied_field)
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiagnosticEntry {
+    pub client: Client,
+    pub ok: bool,
+    pub status_label: String,
+    pub latency_ms: Option<u64>,
+    pub model: Option<String>,
+    pub detail: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ActiveDialog {
     KeyEditor(KeyEditorDialog),
     Account(AccountDialog),
     ClientStatus(ClientStatusDialog),
+    CursorSetup(CursorSetupDialog),
 }
 
 pub struct AppModel {
     pub sandbox: bool,
     pub app_version: String,
     pub status_loaded: bool,
-    pub clients: [ClientState; 2],
+    pub active_tab: WorkspaceTab,
+    pub guest_welcome_dismissed: bool,
+    pub post_login_tab: Option<WorkspaceTab>,
+    pub show_claude_desktop: bool,
+    pub oidc_pending: bool,
+    pub oidc_error: Option<String>,
+    pub cdk_redeem: CdkRedeemState,
+    pub diagnostics: [Option<DiagnosticEntry>; Client::COUNT],
+    pub diagnostics_running: bool,
+    pub clients: [ClientState; Client::COUNT],
     pub account: AccountSummary,
-    pub installs: [Option<InstallProgress>; 2],
-    pub notes: [Option<ClientNote>; 2],
+    pub installs: [Option<InstallProgress>; Client::COUNT],
+    pub notes: [Option<ClientNote>; Client::COUNT],
     pub busy: bool,
     pub account_loading: bool,
     pub checking_update: bool,
@@ -555,13 +652,25 @@ impl Default for AppModel {
             sandbox: false,
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             status_loaded: false,
+            active_tab: WorkspaceTab::Clients,
+            guest_welcome_dismissed: false,
+            post_login_tab: None,
+            show_claude_desktop: false,
+            oidc_pending: false,
+            oidc_error: None,
+            cdk_redeem: CdkRedeemState::default(),
+            diagnostics: std::array::from_fn(|_| None),
+            diagnostics_running: false,
             clients: [
                 initial_client_state(Client::Codex),
                 initial_client_state(Client::Claude),
+                initial_client_state(Client::ClaudeCode),
+                initial_client_state(Client::Cursor),
+                initial_client_state(Client::OpenCode),
             ],
             account: AccountSummary::signed_out(),
-            installs: [None, None],
-            notes: [None, None],
+            installs: std::array::from_fn(|_| None),
+            notes: std::array::from_fn(|_| None),
             busy: false,
             account_loading: false,
             checking_update: false,
@@ -623,6 +732,143 @@ impl AppModel {
 
     pub fn console_url(&self) -> String {
         first_non_empty(&[&self.account.console_url], CONSOLE_URL)
+    }
+
+    pub fn redeem_url(&self) -> String {
+        first_non_empty(&[&self.account.redeem_url], REDEEM_URL)
+    }
+
+    pub fn cdk_purchase_url(&self) -> Option<&str> {
+        self.account
+            .cdk_purchase_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn any_client_configured(&self) -> bool {
+        self.clients.iter().any(|c| {
+            c.configured
+                || non_empty_opt(c.key_mask.as_deref()).is_some()
+                || non_empty_opt(c.profile_path.as_deref()).is_some()
+        })
+    }
+
+    /// Mode A First-Run / Guest Welcome Stage: shown only when signed out, nothing configured yet,
+    /// and the user has not dismissed into guest manual-key mode.
+    pub fn show_welcome_stage(&self) -> bool {
+        !self.account.signed_in && !self.any_client_configured() && !self.guest_welcome_dismissed
+    }
+
+    pub fn dismiss_welcome_as_guest(&mut self) {
+        self.guest_welcome_dismissed = true;
+        self.active_tab = WorkspaceTab::Clients;
+    }
+
+    pub fn should_show_claude_desktop_card(&self) -> bool {
+        let claude = self.client_state(Client::Claude);
+        self.show_claude_desktop
+            || claude.installed
+            || claude.configured
+            || claude.key_mask.is_some()
+            || claude.profile_path.is_some()
+    }
+
+    pub fn validate_cdk_input(&self) -> Result<String, String> {
+        validate_cdk_code(&self.cdk_redeem.code_input)
+    }
+
+    pub fn begin_oidc_login(&mut self) {
+        self.oidc_pending = true;
+        self.oidc_error = None;
+    }
+
+    pub fn cancel_oidc_login(&mut self) {
+        self.oidc_pending = false;
+    }
+
+    pub fn apply_oidc_login_success(&mut self, summary: AccountSummary) {
+        self.oidc_pending = false;
+        self.oidc_error = None;
+        self.apply_account_summary(summary);
+        if let Some(target_tab) = self.post_login_tab.take() {
+            self.active_tab = target_tab;
+        }
+        if matches!(self.active_dialog, Some(ActiveDialog::Account(_))) {
+            self.set_dialog(None);
+        }
+    }
+
+    pub fn apply_oidc_login_error(&mut self, error: impl Into<String>) {
+        self.oidc_pending = false;
+        self.oidc_error = Some(error.into());
+    }
+
+    pub fn begin_cdk_redeem(&mut self) {
+        self.cdk_redeem.busy = true;
+        self.cdk_redeem.feedback_ok = None;
+        self.cdk_redeem.feedback_err = None;
+    }
+
+    pub fn apply_cdk_redeem_success(&mut self, outcome: RedeemOutcome) {
+        self.cdk_redeem.busy = false;
+        self.cdk_redeem.code_input.clear();
+        self.cdk_redeem.feedback_err = None;
+        self.cdk_redeem.feedback_ok = Some(outcome.message);
+        self.apply_account_summary(outcome.summary);
+    }
+
+    pub fn apply_cdk_redeem_error(&mut self, error: impl Into<String>) {
+        self.cdk_redeem.busy = false;
+        self.cdk_redeem.feedback_ok = None;
+        self.cdk_redeem.feedback_err = Some(error.into());
+    }
+
+    pub fn begin_all_diagnostics(&mut self) {
+        self.diagnostics_running = true;
+        self.busy = true;
+        self.diagnostics = std::array::from_fn(|_| None);
+    }
+
+    pub fn record_diagnostic_result(&mut self, client: Client, result: Result<Action, String>) {
+        let entry = match result {
+            Ok(action) => DiagnosticEntry {
+                client,
+                ok: true,
+                status_label: "连接正常".into(),
+                latency_ms: action.latency_ms,
+                model: action.model,
+                detail: action.message,
+            },
+            Err(error) => DiagnosticEntry {
+                client,
+                ok: false,
+                status_label: "连接异常".into(),
+                latency_ms: None,
+                model: None,
+                detail: error,
+            },
+        };
+        self.diagnostics[client_index(client)] = Some(entry);
+    }
+
+    pub fn finish_all_diagnostics(&mut self, status: Option<Status>) {
+        self.diagnostics_running = false;
+        self.busy = false;
+        if let Some(status) = status {
+            self.apply_status(status);
+        }
+    }
+
+    pub fn open_cursor_setup_dialog(&mut self, raw_key: Option<String>) {
+        let mask = self.client_state(Client::Cursor).key_mask.clone();
+        self.set_dialog(Some(ActiveDialog::CursorSetup(CursorSetupDialog {
+            guide: default_cursor_setup_guide(),
+            key_mask: mask,
+            raw_key,
+            copied_field: None,
+            error: String::new(),
+        })));
     }
 
     pub fn profile_upgrade_url(&self) -> String {
@@ -868,16 +1114,27 @@ impl AppModel {
         let idx = client_index(client);
         let info = &self.clients[idx];
         if info.configuration_state == "import_pending" {
+            let detail = if matches!(client, Client::Cursor) {
+                "请在 Cursor Settings → Models 添加 korvexor/auto，并填入 Base URL（含 /v1）与 API Key，完成后点击确认。"
+            } else {
+                "在 Claude Desktop 的第三方推理设置中导入配置文件，然后重新打开应用。"
+            };
             return Some(ClientNote::info(
-                "导入配置",
-                "在 Claude Desktop 的第三方推理设置中导入配置文件，然后重新打开应用。",
+                if matches!(client, Client::Cursor) {
+                    "配置引导"
+                } else {
+                    "导入配置"
+                },
+                detail,
             ));
         }
         if info.configuration_state == "restore_confirmation" {
-            return Some(ClientNote::info(
-                "确认恢复",
-                "在 Claude Desktop 切回原配置并重新打开，然后确认恢复。",
-            ));
+            let detail = if matches!(client, Client::Cursor) {
+                "在 Cursor Settings → Models 关闭 Override OpenAI Base URL，然后确认恢复以清理已保存的 Key。"
+            } else {
+                "在 Claude Desktop 切回原配置并重新打开，然后确认恢复。"
+            };
+            return Some(ClientNote::info("确认恢复", detail));
         }
         if let Some(note) = &self.notes[idx] {
             return Some(note.clone());
@@ -924,9 +1181,15 @@ impl AppModel {
             (text, tone)
         };
 
-        let model_badge = (info.configured && info.model.as_deref() == Some("korvexor/auto"))
-            .then_some("Auto");
-        let apply_label = if has_key_mask {
+        let model_badge = (info.configured
+            && matches!(
+                info.model.as_deref(),
+                Some("korvexor/auto" | "korvexor/claude-auto")
+            ))
+        .then_some("Auto");
+        let apply_label = if matches!(client, Client::Cursor) {
+            if has_key_mask { "配置引导" } else { "配置 Cursor" }
+        } else if has_key_mask {
             "修改配置"
         } else {
             "配置网关"
@@ -942,11 +1205,14 @@ impl AppModel {
             && note
                 .as_ref()
                 .is_some_and(|n| !n.detail.trim().is_empty());
+        let can_configure_without_install = matches!(client, Client::ClaudeCode | Client::OpenCode);
 
         ClientCardView {
             client,
             display_name: client_display_name(client),
             short_name: client_short_name(client),
+            protocol_label: client_protocol_label(client),
+            config_mode_label: client_config_mode_label(info.automatic),
             version: info.version.clone(),
             key_mask: info.key_mask.clone(),
             model_badge,
@@ -954,11 +1220,23 @@ impl AppModel {
             badge_tone,
             apply_label,
             download_label,
-            can_apply: !self.busy && info.installed,
+            installed: info.installed,
+            configured: info.configured,
+            is_guided_setup: info.guided_setup,
+            supports_restart: info.supports_restart,
+            supports_relay_installer: info.supports_relay_installer,
+            install_hint: info.install_hint,
+            config_path: info.config_path.clone(),
+            last_latency_ms: info.last_latency_ms,
+            can_apply: !self.busy && (info.installed || can_configure_without_install),
+            can_auto_apply: !self.busy
+                && !self.account_loading
+                && self.account.signed_in
+                && (info.installed || can_configure_without_install),
             can_test_inference: !self.busy && has_key_mask,
-            can_restart: !self.busy && info.installed,
+            can_restart: !self.busy && info.installed && info.supports_restart,
             can_restore: !self.busy && (info.configured || has_profile || has_error || has_key_mask),
-            can_prepare_installer: !self.busy && !self.sandbox,
+            can_prepare_installer: !self.busy && !self.sandbox && info.supports_relay_installer,
             show_cancel_installer: active_cancel,
             can_cancel_installer: active_cancel,
             show_open_installer,
@@ -1110,7 +1388,10 @@ impl AppModel {
             }
             _ => {}
         }
-        if action.state == "import" {
+        if action.state == "cursor_setup" {
+            self.clients[idx].configuration_state = "import_pending";
+            self.open_cursor_setup_dialog(None);
+        } else if action.state == "import" {
             self.clients[idx].configuration_state = "import_pending";
             if action.profile_path.is_some() {
                 self.clients[idx].profile_path = action.profile_path;
@@ -1123,6 +1404,7 @@ impl AppModel {
             let should_close = match &self.active_dialog {
                 Some(ActiveDialog::KeyEditor(editor)) => editor.client == client,
                 Some(ActiveDialog::ClientStatus(dialog)) => dialog.client == Some(client),
+                Some(ActiveDialog::CursorSetup(_)) => client == Client::Cursor,
                 _ => false,
             };
             if should_close {
@@ -1156,6 +1438,10 @@ impl AppModel {
                 "restart_pending" => {
                     self.notes[idx] = Some(ClientNote::info("待重启", item.message));
                     self.clients[idx].restart_state = "pending";
+                }
+                "cursor_setup" => {
+                    self.notes[idx] = Some(ClientNote::info("配置引导", item.message));
+                    self.clients[idx].configuration_state = "import_pending";
                 }
                 "import" => {
                     self.notes[idx] = Some(ClientNote::info("导入配置", item.message));
@@ -1549,13 +1835,17 @@ impl AppModel {
         };
         let submit_label = if is_download {
             "开始下载"
-        } else if info.automatic {
+        } else if info.automatic && info.supports_restart {
             "保存并重启"
+        } else if info.automatic {
+            "保存配置"
+        } else if matches!(client, Client::Cursor) {
+            "保存并查看引导"
         } else {
             "生成配置"
         }
         .to_owned();
-        let hint = if !is_download && info.automatic && !self.sandbox {
+        let hint = if !is_download && info.automatic && info.supports_restart && !self.sandbox {
             "保存后会重启客户端，请先保存工作。".to_owned()
         } else {
             String::new()
@@ -1666,6 +1956,12 @@ impl AppModel {
                     }
                 }
                 ActiveDialog::ClientStatus(_) => {}
+                ActiveDialog::CursorSetup(dialog) => {
+                    if let Some(secret) = &mut dialog.raw_key {
+                        secret.clear();
+                    }
+                    dialog.raw_key = None;
+                }
             }
         }
         self.active_dialog = next;
@@ -2501,6 +2797,8 @@ mod tests {
                 state: "import",
                 message: "请导入配置文件".into(),
                 profile_path: Some("C:/Users/demo/Korvexor-Claude-3P.json".into()),
+                latency_ms: None,
+                model: None,
             },
         );
         let Some(ActiveDialog::ClientStatus(import_dialog)) = &model.active_dialog else {
@@ -2524,6 +2822,8 @@ mod tests {
                 state: "configured",
                 message: "已记录 Claude 导入和重启确认。".into(),
                 profile_path: None,
+                latency_ms: None,
+                model: None,
             },
         );
         assert_eq!(model.active_dialog, None);
@@ -2540,6 +2840,8 @@ mod tests {
                 state: "restore_confirmation",
                 message: "切回原配置并重启后确认恢复".into(),
                 profile_path: None,
+                latency_ms: None,
+                model: None,
             },
         );
         let Some(ActiveDialog::ClientStatus(restore_dialog)) = &model.active_dialog else {
@@ -2556,6 +2858,8 @@ mod tests {
                 state: "restored",
                 message: "已清理 Claude 导入文件和对应的 Gateway Key。".into(),
                 profile_path: None,
+                latency_ms: None,
+                model: None,
             },
         );
         assert_eq!(model.active_dialog, None);
@@ -2574,6 +2878,8 @@ mod tests {
                 state: "restart_pending",
                 message: "配置已写入，客户端仍在运行。".into(),
                 profile_path: None,
+                latency_ms: None,
+                model: None,
             },
         );
         assert_eq!(model.active_dialog, None);
@@ -2757,6 +3063,8 @@ mod tests {
                 state: "simulated",
                 message: "客户端配置已应用（隔离开发模式）".into(),
                 profile_path: None,
+                latency_ms: None,
+                model: None,
             },
         );
         assert_eq!(
@@ -2772,6 +3080,8 @@ mod tests {
                 state: "restarted",
                 message: "客户端配置已应用".into(),
                 profile_path: None,
+                latency_ms: None,
+                model: None,
             },
         );
         assert_eq!(
@@ -2788,6 +3098,8 @@ mod tests {
                 state: "simulated",
                 message: "客户端已重启（隔离开发模式）".into(),
                 profile_path: None,
+                latency_ms: None,
+                model: None,
             },
         );
         assert_eq!(
@@ -2803,6 +3115,8 @@ mod tests {
                 state: "simulated",
                 message: "测试连接正常。".into(),
                 profile_path: None,
+                latency_ms: Some(142),
+                model: Some("korvexor/auto".into()),
             },
         );
         assert_eq!(
@@ -2818,6 +3132,8 @@ mod tests {
                 state: "rejected",
                 message: "Key 无效".into(),
                 profile_path: None,
+                latency_ms: None,
+                model: None,
             },
         );
         assert_eq!(
@@ -2952,6 +3268,8 @@ mod tests {
                 state: "verified",
                 message: "ok".into(),
                 profile_path: None,
+                latency_ms: Some(210),
+                model: Some("korvexor/claude-auto".into()),
             },
         );
         assert!(matches!(
@@ -3018,5 +3336,111 @@ mod tests {
         model.apply_account_error("获取账号状态失败");
         assert_eq!(model.global_status, "获取账号状态失败");
         assert!(model.global_status_error);
+    }
+
+    #[test]
+    fn vnext_welcome_stage_tabs_cdk_oidc_cursor_and_diagnostics() {
+        let mut model = AppModel::new();
+        // Signed out & nothing configured -> show Mode A welcome stage
+        assert!(model.show_welcome_stage());
+        assert!(!model.should_show_claude_desktop_card());
+
+        // Dismissing welcome enters guest mode on Clients tab
+        model.dismiss_welcome_as_guest();
+        assert!(!model.show_welcome_stage());
+        assert_eq!(model.active_tab, WorkspaceTab::Clients);
+
+        // OIDC login with post_login_tab switches to PlanCdk upon success
+        model.post_login_tab = Some(WorkspaceTab::PlanCdk);
+        model.begin_oidc_login();
+        assert!(model.oidc_pending);
+        model.apply_oidc_login_success(make_trial_summary());
+        assert!(!model.oidc_pending);
+        assert!(model.account.signed_in);
+        assert_eq!(model.active_tab, WorkspaceTab::PlanCdk);
+        assert_eq!(model.post_login_tab, None);
+        assert!(!model.show_welcome_stage());
+
+        // CDK validation & redemption feedback lifecycle
+        model.cdk_redeem.code_input = " kvx－sandbox－pro ".into();
+        assert_eq!(
+            model.validate_cdk_input().unwrap(),
+            "KVX-SANDBOX-PRO"
+        );
+        model.begin_cdk_redeem();
+        assert!(model.cdk_redeem.busy);
+        model.apply_cdk_redeem_error("需要工作区管理员权限");
+        assert!(!model.cdk_redeem.busy);
+        assert_eq!(
+            model.cdk_redeem.feedback_err.as_deref(),
+            Some("需要工作区管理员权限")
+        );
+        let mut upgraded = make_trial_summary();
+        upgraded.tier = Some("pro".into());
+        upgraded.subscription_plan_name = Some("Pro 专业版".into());
+        model.apply_cdk_redeem_success(RedeemOutcome {
+            effect: "activated".into(),
+            duration_days: 30,
+            current_period_end: Some("2026-06-01T00:00:00Z".into()),
+            plan_display_name: Some("Pro 专业版".into()),
+            code_prefix: Some("KVX-SANDBOX".into()),
+            message: "兑换成功：已开通 Pro 专业版".into(),
+            summary: upgraded,
+        });
+        assert_eq!(model.cdk_redeem.code_input, "");
+        assert_eq!(model.cdk_redeem.feedback_err, None);
+        assert!(
+            model
+                .cdk_redeem
+                .feedback_ok
+                .as_deref()
+                .unwrap()
+                .contains("Pro 专业版")
+        );
+
+        // CursorSetupDialog redacts raw_key in Debug and zeros/drops on close
+        model.open_cursor_setup_dialog(Some("kvx_live_cursor_secret_999".into()));
+        if let Some(ActiveDialog::CursorSetup(dialog)) = &model.active_dialog {
+            let dbg = format!("{dialog:?}");
+            assert!(!dbg.contains("kvx_live_cursor_secret_999"));
+            assert!(dbg.contains("[REDACTED]"));
+            assert_eq!(dialog.guide.base_url, "https://api.korvexor.cn/v1");
+            assert_eq!(dialog.guide.recommended_model, "korvexor/auto");
+        } else {
+            panic!("expected CursorSetup dialog");
+        }
+        model.close_dialog();
+        assert_eq!(model.active_dialog, None);
+
+        // 5-client card views & diagnostics tracking
+        model.begin_all_diagnostics();
+        assert!(model.diagnostics_running);
+        model.record_diagnostic_result(
+            Client::OpenCode,
+            Ok(Action {
+                state: "verified",
+                message: "连接正常 · 95ms".into(),
+                profile_path: None,
+                latency_ms: Some(95),
+                model: Some("korvexor/auto".into()),
+            }),
+        );
+        model.record_diagnostic_result(Client::Cursor, Err("未配置".into()));
+        model.finish_all_diagnostics(None);
+        assert!(!model.diagnostics_running);
+        let oc_diag = model.diagnostics[client_index(Client::OpenCode)]
+            .as_ref()
+            .unwrap();
+        assert!(oc_diag.ok);
+        assert_eq!(oc_diag.latency_ms, Some(95));
+        let cur_diag = model.diagnostics[client_index(Client::Cursor)]
+            .as_ref()
+            .unwrap();
+        assert!(!cur_diag.ok);
+
+        // Claude Desktop card stays hidden until installed or toggled
+        assert!(!model.should_show_claude_desktop_card());
+        model.show_claude_desktop = true;
+        assert!(model.should_show_claude_desktop_card());
     }
 }

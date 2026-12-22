@@ -15,8 +15,8 @@ public static class GatewayDataActions
     private const string AppId = "com.korvexor.gateway-desktop";
     private const string OperationLock = "desktop-operation.lock";
     private const string PolicyPath = @"SOFTWARE\Policies\Claude";
-    private static readonly string[] Clients = { "codex", "claude" };
-    private static readonly string[] AccountCredentials = { "account-access", "account-refresh", "account-email" };
+    private static readonly string[] Clients = { "codex", "claude", "claude-code", "cursor", "opencode" };
+    private static readonly string[] AccountCredentials = { "account-access", "account-refresh", "account-email", "account-auth-origin" };
 
     [CustomAction]
     public static ActionResult CheckGatewayData(Session session)
@@ -51,12 +51,15 @@ public static class GatewayDataActions
                 throw new IOException("Windows Installer user differs from the cleanup user");
             string roaming = AppData(Environment.SpecialFolder.ApplicationData, identity.Token);
             string local = AppData(Environment.SpecialFolder.LocalApplicationData, identity.Token);
-            string codex = Path.Combine(KnownFolder(Environment.SpecialFolder.UserProfile, identity.Token), ".codex");
+            string userProfile = KnownFolder(Environment.SpecialFolder.UserProfile, identity.Token);
+            string codex = Path.Combine(userProfile, ".codex");
+            string claudeCode = Path.Combine(userProfile, ".claude");
+            string openCode = Path.Combine(userProfile, ".config", "opencode");
 
             // Deny concurrent lifecycle changes using the same Windows file lock as Desktop.
             using (FileStream operation = LockDesktopOperation(roaming))
             {
-                if (!CanRemoveFiles(roaming, local, codex) || HasClaudePolicy(userSid))
+                if (!CanRemoveFiles(roaming, local, codex, claudeCode, openCode) || HasClaudePolicy(userSid))
                 {
                     session.Log("Gateway Desktop retained local data because its safe removal could not be verified.");
                     return false;
@@ -141,11 +144,24 @@ public static class GatewayDataActions
 
     internal static bool CanRemoveFiles(string roaming, string local, string codex)
     {
+        return CanRemoveFiles(roaming, local, codex, null, null);
+    }
+
+    internal static bool CanRemoveFiles(string roaming, string local, string codex, string claudeCode, string openCode)
+    {
         if (IsDirectory(codex))
         {
             if (Attributes(Path.Combine(codex, ".korvexor-desktop.json")).HasValue) return false;
             string config = Path.Combine(codex, "config.toml");
             if (Attributes(config).HasValue && ReferencesGateway(File.ReadAllText(config))) return false;
+        }
+        if (!string.IsNullOrEmpty(claudeCode) && IsDirectory(claudeCode))
+        {
+            if (Attributes(Path.Combine(claudeCode, ".korvexor-claude-code.json")).HasValue) return false;
+        }
+        if (!string.IsNullOrEmpty(openCode) && IsDirectory(openCode))
+        {
+            if (Attributes(Path.Combine(openCode, ".korvexor-opencode.json")).HasValue) return false;
         }
         if (IsDirectory(roaming))
         {
@@ -157,7 +173,16 @@ public static class GatewayDataActions
                     if (IsDirectoryOrMissing(path)) return false;
                     continue;
                 }
-                if (name != "codex-lifecycle.json" && name != "claude-lifecycle.json") return false;
+                bool allowedLifecycle = false;
+                foreach (string client in Clients)
+                {
+                    if (name == client + "-lifecycle.json")
+                    {
+                        allowedLifecycle = true;
+                        break;
+                    }
+                }
+                if (!allowedLifecycle) return false;
                 if (IsDirectoryOrMissing(path) || !RestoredRecord(path)) return false;
             }
         }

@@ -1,21 +1,29 @@
 use super::{
-    ACCOUNTS_ROOT, AccountSession, AccountSummary, KeyCreateFetch, ParsedLogin, ParsedRegister,
-    RefreshFetch, RegisterResponse, ResendResponse, SummaryFetch, LoginResponse, validate_email,
-    validate_password, validate_verify_code,
+    ACCOUNTS_ROOT, AccountSession, AccountSummary, AuthOrigin, KeyCreateFetch, LoginResponse,
+    OidcTokenFetch, ParsedLogin, ParsedRegister, ParsedRedeem, RedeemFetch, RedeemOutcome,
+    RefreshFetch, RegisterResponse, ResendResponse, SubscriptionFetch, SubscriptionSnapshot,
+    SummaryFetch, format_redeem_message, validate_cdk_code, validate_email, validate_password,
+    validate_verify_code,
 };
 use crate::desktop::{Action, Client, Desktop, Status};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const SANDBOX_VERIFY_CODE: &str = "123456";
 const SANDBOX_RETRY_AFTER_SECONDS: u64 = 60;
 const SANDBOX_TRIAL_TOKENS: u64 = 100_000;
+pub const SANDBOX_CDK_PRO: &str = "KVX-SANDBOX-PRO";
+pub const SANDBOX_CDK_FORBIDDEN: &str = "KVX-FORBIDDEN";
+pub const SANDBOX_CDK_USED: &str = "KVX-USED";
 
 pub fn client_key_label(client: Client) -> &'static str {
     match client {
         Client::Codex => "Korvexor Desktop (Codex)",
         Client::Claude => "Korvexor Desktop (Claude)",
+        Client::ClaudeCode => "Korvexor Desktop (Claude Code)",
+        Client::Cursor => "Korvexor Desktop (Cursor)",
+        Client::OpenCode => "Korvexor Desktop (OpenCode)",
     }
 }
 
@@ -41,8 +49,33 @@ pub trait AccountBackend: Send + Sync {
     fn resend_code(&self, email: &str) -> Result<ResendResponse, String>;
     fn login(&self, email: &str, password: &str) -> Result<ParsedLogin, String>;
     fn refresh(&self, email: &str, refresh_token: &str) -> Result<RefreshFetch, String>;
-    fn fetch_desktop_summary(&self, email: &str, access_token: &str) -> Result<SummaryFetch, String>;
-    fn create_desktop_api_key(&self, access_token: &str, label: &str) -> Result<KeyCreateFetch, String>;
+    fn refresh_oidc(&self, _refresh_token: &str) -> Result<OidcTokenFetch, String> {
+        Ok(OidcTokenFetch::Unauthorized)
+    }
+    fn exchange_oidc_code(
+        &self,
+        _code: &str,
+        _redirect_uri: &str,
+        _code_verifier: &str,
+    ) -> Result<OidcTokenFetch, String> {
+        Err("当前环境未启用 OIDC 令牌交换".into())
+    }
+    fn fetch_oidc_userinfo_email(&self, _access_token: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn fetch_desktop_summary(&self, email: &str, access_token: &str)
+    -> Result<SummaryFetch, String>;
+    fn fetch_subscription(&self, _access_token: &str) -> Result<SubscriptionFetch, String> {
+        Ok(SubscriptionFetch::Unavailable)
+    }
+    fn redeem_cdk(&self, _access_token: &str, _code: &str) -> Result<RedeemFetch, String> {
+        Err("当前环境暂不支持 CDK 兑换".into())
+    }
+    fn create_desktop_api_key(
+        &self,
+        access_token: &str,
+        label: &str,
+    ) -> Result<KeyCreateFetch, String>;
 }
 
 pub trait SessionStore: Send + Sync {
@@ -93,6 +126,8 @@ struct SandboxBackendState {
     pending_email: Option<String>,
     has_gateway_api_key: bool,
     issued_keys: u64,
+    redeemed_pro: bool,
+    subscription_ends_at: Option<String>,
 }
 
 #[derive(Default)]
@@ -125,6 +160,7 @@ impl AccountBackend for SandboxAccountBackend {
             access_token: "sandbox-access-token".into(),
             refresh_token: "sandbox-refresh-token".into(),
             email: email.to_owned(),
+            auth_origin: AuthOrigin::Direct,
         })
     }
 
@@ -155,6 +191,7 @@ impl AccountBackend for SandboxAccountBackend {
             access_token: "sandbox-access-token".into(),
             refresh_token: "sandbox-refresh-token".into(),
             email: email.to_owned(),
+            auth_origin: AuthOrigin::Direct,
         }))
     }
 
@@ -166,7 +203,34 @@ impl AccountBackend for SandboxAccountBackend {
             access_token: "sandbox-access-token-refreshed".into(),
             refresh_token: "sandbox-refresh-token-refreshed".into(),
             email: email.to_owned(),
+            auth_origin: AuthOrigin::Direct,
         }))
+    }
+
+    fn refresh_oidc(&self, refresh_token: &str) -> Result<OidcTokenFetch, String> {
+        if refresh_token.trim().is_empty() {
+            return Ok(OidcTokenFetch::Unauthorized);
+        }
+        Ok(OidcTokenFetch::Tokens {
+            access_token: "sandbox-oidc-access-refreshed".into(),
+            refresh_token: "sandbox-oidc-refresh-refreshed".into(),
+        })
+    }
+
+    fn exchange_oidc_code(
+        &self,
+        _code: &str,
+        _redirect_uri: &str,
+        _code_verifier: &str,
+    ) -> Result<OidcTokenFetch, String> {
+        Ok(OidcTokenFetch::Tokens {
+            access_token: "sandbox-oidc-access-token".into(),
+            refresh_token: "sandbox-oidc-refresh-token".into(),
+        })
+    }
+
+    fn fetch_oidc_userinfo_email(&self, _access_token: &str) -> Result<Option<String>, String> {
+        Ok(Some("sandbox-sso@korvexor.cn".into()))
     }
 
     fn fetch_desktop_summary(
@@ -181,15 +245,20 @@ impl AccountBackend for SandboxAccountBackend {
             .0
             .lock()
             .map_err(|_| "沙盒账号状态不可用".to_string())?;
+        let (tier, mode) = if state.redeemed_pro {
+            ("pro", "byok")
+        } else {
+            ("trial", "trial")
+        };
         Ok(SummaryFetch::Ok(AccountSummary {
             signed_in: true,
             email: (!email.trim().is_empty()).then(|| email.trim().to_owned()),
             tenant_id: Some("sandbox-tenant".into()),
             tenant_name: Some("Korvexor 体验空间".into()),
-            tier: Some("trial".into()),
-            workspace_mode: "trial".into(),
+            tier: Some(tier.into()),
+            workspace_mode: mode.into(),
             call_ready: true,
-            has_byok_credential: false,
+            has_byok_credential: state.redeemed_pro,
             has_gateway_api_key: state.has_gateway_api_key,
             trial_enabled: true,
             trial_provisioned: true,
@@ -201,7 +270,65 @@ impl AccountBackend for SandboxAccountBackend {
             requests_30d: 0,
             saved_tokens_30d: 0,
             saved_pct_30d: 0.0,
+            subscription_plan_name: state.redeemed_pro.then(|| "Pro 专业版".into()),
+            subscription_ends_at: state.subscription_ends_at.clone(),
             ..AccountSummary::signed_out()
+        }))
+    }
+
+    fn fetch_subscription(&self, access_token: &str) -> Result<SubscriptionFetch, String> {
+        if access_token.trim().is_empty() {
+            return Ok(SubscriptionFetch::Unauthorized);
+        }
+        let state = self
+            .0
+            .lock()
+            .map_err(|_| "沙盒账号状态不可用".to_string())?;
+        if state.redeemed_pro {
+            Ok(SubscriptionFetch::Ok(SubscriptionSnapshot {
+                plan_display_name: Some("Pro 专业版".into()),
+                target_tier: Some("pro".into()),
+                ends_at: state.subscription_ends_at.clone(),
+            }))
+        } else {
+            Ok(SubscriptionFetch::Unavailable)
+        }
+    }
+
+    fn redeem_cdk(&self, access_token: &str, code: &str) -> Result<RedeemFetch, String> {
+        if access_token.trim().is_empty() {
+            return Ok(RedeemFetch::Unauthorized);
+        }
+        if code == SANDBOX_CDK_FORBIDDEN {
+            return Err(
+                "当前账号无权在该工作区兑换套餐（需要工作区管理员权限），请联系管理员或切换个人工作区"
+                    .into(),
+            );
+        }
+        if code == SANDBOX_CDK_USED {
+            return Err("该兑换码已被使用".into());
+        }
+        if code != SANDBOX_CDK_PRO {
+            return Err("兑换码无效或已过期（沙盒模式请使用 KVX-SANDBOX-PRO）".into());
+        }
+        let mut state = self
+            .0
+            .lock()
+            .map_err(|_| "沙盒账号状态不可用".to_string())?;
+        let effect = if state.redeemed_pro {
+            "EXTENDED"
+        } else {
+            "ACTIVATED"
+        };
+        state.redeemed_pro = true;
+        state.subscription_ends_at = Some("2027-01-22T00:00:00Z".into());
+        Ok(RedeemFetch::Redeemed(ParsedRedeem {
+            effect: effect.into(),
+            duration_days: 30,
+            current_period_end: state.subscription_ends_at.clone(),
+            plan_display_name: Some("Pro 专业版".into()),
+            code_prefix: Some("KVX-SANDBOX".into()),
+            target_tier: Some("pro".into()),
         }))
     }
 
@@ -222,8 +349,14 @@ impl AccountBackend for SandboxAccountBackend {
         let suffix = 123_455 + state.issued_keys;
         let prefix = if label.contains("Codex") {
             "kvx_sandbox_codex_key"
+        } else if label.contains("Claude Code") {
+            "kvx_sandbox_claudecode_key"
         } else if label.contains("Claude") {
             "kvx_sandbox_claude_key"
+        } else if label.contains("Cursor") {
+            "kvx_sandbox_cursor_key"
+        } else if label.contains("OpenCode") {
+            "kvx_sandbox_opencode_key"
         } else {
             "kvx_sandbox_desktop_key"
         };
@@ -265,12 +398,37 @@ impl AccountBackend for LiveAccountBackend {
         super::live::refresh(email, refresh_token)
     }
 
+    fn refresh_oidc(&self, refresh_token: &str) -> Result<OidcTokenFetch, String> {
+        super::live::refresh_oidc(refresh_token)
+    }
+
+    fn exchange_oidc_code(
+        &self,
+        code: &str,
+        redirect_uri: &str,
+        code_verifier: &str,
+    ) -> Result<OidcTokenFetch, String> {
+        super::live::exchange_oidc_code(code, redirect_uri, code_verifier)
+    }
+
+    fn fetch_oidc_userinfo_email(&self, access_token: &str) -> Result<Option<String>, String> {
+        super::live::fetch_oidc_userinfo_email(access_token)
+    }
+
     fn fetch_desktop_summary(
         &self,
         email: &str,
         access_token: &str,
     ) -> Result<SummaryFetch, String> {
         super::live::fetch_desktop_summary(email, access_token)
+    }
+
+    fn fetch_subscription(&self, access_token: &str) -> Result<SubscriptionFetch, String> {
+        super::live::fetch_subscription(access_token)
+    }
+
+    fn redeem_cdk(&self, access_token: &str, code: &str) -> Result<RedeemFetch, String> {
+        super::live::redeem_cdk(access_token, code)
     }
 
     fn create_desktop_api_key(
@@ -333,7 +491,10 @@ pub type LiveAccountService = AccountService<LiveAccountBackend, KeyringSessionS
 
 impl SandboxAccountService {
     pub fn sandbox() -> Self {
-        Self::new(SandboxAccountBackend::default(), MemorySessionStore::default())
+        Self::new(
+            SandboxAccountBackend::default(),
+            MemorySessionStore::default(),
+        )
     }
 }
 
@@ -387,7 +548,23 @@ impl<B: AccountBackend, S: SessionStore> AccountService<B, S> {
             }
             epoch
         };
-        let refreshed = self.backend.refresh(&stale.email, &stale.refresh_token)?;
+
+        let refreshed = match stale.auth_origin {
+            AuthOrigin::Direct => self.backend.refresh(&stale.email, &stale.refresh_token)?,
+            AuthOrigin::Oidc => match self.backend.refresh_oidc(&stale.refresh_token)? {
+                OidcTokenFetch::Tokens {
+                    access_token,
+                    refresh_token,
+                } => RefreshFetch::Refreshed(AccountSession {
+                    access_token,
+                    refresh_token,
+                    email: stale.email.clone(),
+                    auth_origin: AuthOrigin::Oidc,
+                }),
+                OidcTokenFetch::Unauthorized => RefreshFetch::Unauthorized,
+            },
+        };
+
         let _store = self
             .store_lock
             .lock()
@@ -407,21 +584,45 @@ impl<B: AccountBackend, S: SessionStore> AccountService<B, S> {
         }
     }
 
+    fn enrich_summary_with_subscription(
+        &self,
+        access_token: &str,
+        mut summary: AccountSummary,
+    ) -> AccountSummary {
+        if summary.degraded {
+            return summary;
+        }
+        if let Ok(SubscriptionFetch::Ok(sub)) = self.backend.fetch_subscription(access_token) {
+            if summary.subscription_plan_name.is_none() {
+                summary.subscription_plan_name = sub.plan_display_name;
+            }
+            if summary.subscription_ends_at.is_none() {
+                summary.subscription_ends_at = sub.ends_at;
+            }
+            if summary.tier.is_none() {
+                summary.tier = sub.target_tier;
+            }
+        }
+        summary
+    }
+
     fn summary_for_session(&self, session: &AccountSession) -> Result<AccountSummary, String> {
         match self
             .backend
             .fetch_desktop_summary(&session.email, &session.access_token)?
         {
-            SummaryFetch::Ok(summary) | SummaryFetch::NotFoundFallback(summary) => Ok(summary),
+            SummaryFetch::Ok(summary) | SummaryFetch::NotFoundFallback(summary) => {
+                Ok(self.enrich_summary_with_subscription(&session.access_token, summary))
+            }
             SummaryFetch::Unauthorized => match self.refresh_once(session)? {
                 RefreshOutcome::SignedOut => Ok(AccountSummary::signed_out()),
                 RefreshOutcome::Refreshed(new_session) => match self
                     .backend
                     .fetch_desktop_summary(&new_session.email, &new_session.access_token)?
                 {
-                    SummaryFetch::Ok(summary) | SummaryFetch::NotFoundFallback(summary) => {
-                        Ok(summary)
-                    }
+                    SummaryFetch::Ok(summary) | SummaryFetch::NotFoundFallback(summary) => Ok(
+                        self.enrich_summary_with_subscription(&new_session.access_token, summary),
+                    ),
                     SummaryFetch::Unauthorized => Err("登录状态已过期，请重新登录".into()),
                 },
             },
@@ -533,6 +734,115 @@ impl<B: AccountBackend, S: SessionStore> AccountService<B, S> {
                 summary: None,
             }),
         }
+    }
+
+    /// Completes an OIDC PKCE authorization code exchange, resolves the user email via
+    /// `GET /oauth/userinfo` (with `/v1/desktop/summary` fallback), and persists the session
+    /// with `AuthOrigin::Oidc`.
+    pub fn complete_oidc_exchange(
+        &self,
+        code: &str,
+        redirect_uri: &str,
+        code_verifier: &str,
+    ) -> Result<AccountSummary, String> {
+        let (access_token, refresh_token) =
+            match self
+                .backend
+                .exchange_oidc_code(code, redirect_uri, code_verifier)?
+            {
+                OidcTokenFetch::Tokens {
+                    access_token,
+                    refresh_token,
+                } => (access_token, refresh_token),
+                OidcTokenFetch::Unauthorized => {
+                    return Err("浏览器登录授权已失效，请重新登录".into());
+                }
+            };
+        let resolved_email = self
+            .backend
+            .fetch_oidc_userinfo_email(&access_token)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let mut session = AccountSession {
+            access_token,
+            refresh_token,
+            email: resolved_email,
+            auth_origin: AuthOrigin::Oidc,
+        };
+        let summary = self.fetch_summary_best_effort(&session);
+        if session.email.is_empty()
+            && let Some(summary_email) = summary.email.as_deref()
+        {
+            session.email = summary_email.to_owned();
+        }
+        self.save_new_session(&session)?;
+        Ok(summary)
+    }
+
+    pub fn login_with_oidc<F>(
+        &self,
+        cancel: &AtomicBool,
+        open_browser: F,
+    ) -> Result<AccountSummary, String>
+    where
+        F: FnOnce(&str) -> Result<(), String>,
+    {
+        let pkce = super::oidc::PkcePair::generate();
+        let listener = super::oidc::LoopbackAuthListener::bind()?;
+        let redirect_uri = listener.redirect_uri().to_owned();
+        let auth_url = super::oidc::build_authorize_url(&redirect_uri, &pkce)?;
+        open_browser(&auth_url)?;
+        let code = listener.wait_for_code_cancellable(
+            &pkce.state,
+            std::time::Duration::from_secs(180),
+            cancel,
+        )?;
+        self.complete_oidc_exchange(&code, &redirect_uri, &pkce.code_verifier)
+    }
+
+    pub fn redeem_cdk(&self, raw_code: &str) -> Result<RedeemOutcome, String> {
+        let code = validate_cdk_code(raw_code)?;
+        let Some(session) = self.store.read_session()? else {
+            return Err("请先登录 Korvexor 账号后再兑换 CDK".into());
+        };
+        let redeemed = match self.backend.redeem_cdk(&session.access_token, &code)? {
+            RedeemFetch::Redeemed(parsed) => parsed,
+            RedeemFetch::Unauthorized => match self.refresh_once(&session)? {
+                RefreshOutcome::SignedOut => return Err("登录状态已过期，请重新登录".into()),
+                RefreshOutcome::Refreshed(new_session) => {
+                    match self.backend.redeem_cdk(&new_session.access_token, &code)? {
+                        RedeemFetch::Redeemed(parsed) => parsed,
+                        RedeemFetch::Unauthorized => {
+                            return Err("登录状态已过期，请重新登录".into());
+                        }
+                    }
+                }
+            },
+        };
+        let mut summary = match self.store.read_session()? {
+            Some(current) => self.fetch_summary_best_effort(&current),
+            None => AccountSummary::signed_out(),
+        };
+        if let Some(plan) = &redeemed.plan_display_name {
+            summary.subscription_plan_name = Some(plan.clone());
+        }
+        if let Some(end) = &redeemed.current_period_end {
+            summary.subscription_ends_at = Some(end.clone());
+        }
+        if let Some(tier) = &redeemed.target_tier {
+            summary.tier = Some(tier.clone());
+        }
+        let message = format_redeem_message(&redeemed);
+        Ok(RedeemOutcome {
+            effect: redeemed.effect,
+            duration_days: redeemed.duration_days,
+            current_period_end: redeemed.current_period_end,
+            plan_display_name: redeemed.plan_display_name,
+            code_prefix: redeemed.code_prefix,
+            summary,
+            message,
+        })
     }
 
     pub fn logout(&self) -> Result<AccountSummary, String> {

@@ -1831,6 +1831,7 @@ dependencies = [
  "egui",
  "flate2",
  "fs2",
+ "getrandom 0.4.3",
  "image",
  "keyring",
  "minisign-verify",

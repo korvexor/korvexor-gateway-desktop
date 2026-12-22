@@ -7,6 +7,7 @@ pub(super) enum AccountSlot {
     Access,
     Refresh,
     Email,
+    AuthOrigin,
 }
 
 impl AccountSlot {
@@ -15,6 +16,7 @@ impl AccountSlot {
             Self::Access => "account-access",
             Self::Refresh => "account-refresh",
             Self::Email => "account-email",
+            Self::AuthOrigin => "account-auth-origin",
         }
     }
 }
@@ -25,6 +27,9 @@ fn entry(client: Client, slot: KeySlot) -> Result<keyring::Entry, String> {
         KeySlot::Backup => match client {
             Client::Codex => "codex-transaction-backup",
             Client::Claude => "claude-transaction-backup",
+            Client::ClaudeCode => "claude-code-transaction-backup",
+            Client::Cursor => "cursor-transaction-backup",
+            Client::OpenCode => "opencode-transaction-backup",
         },
     };
     keyring::Entry::new(SERVICE, account).map_err(|_| "无法访问系统凭据库".into())

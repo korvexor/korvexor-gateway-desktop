@@ -38,11 +38,11 @@ fn main() -> ExitCode {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Korvexor Gateway")
-        .with_inner_size([760.0, 560.0])
-        .with_min_inner_size([760.0, 560.0])
-        .with_resizable(false)
+        .with_inner_size([920.0, 640.0])
+        .with_min_inner_size([840.0, 580.0])
+        .with_resizable(true)
         .with_decorations(false)
-        .with_maximize_button(false);
+        .with_maximize_button(true);
     if let Some(icon) = theme::load_window_icon() {
         viewport = viewport.with_icon(icon);
     }

@@ -1,7 +1,10 @@
 use crate::configuration::{
-    apply_codex_with_catalog, atomic_write, checked_path, claude_profile, claude_profile_settings,
-    codex_configured_model, codex_credential_referenced, durable_remove, operation_lock, read,
-    restore_codex,
+    apply_claude_code, apply_codex_with_catalog, apply_opencode, atomic_write, checked_path,
+    claude_code_configured, claude_code_credential_referenced, claude_code_record_exists,
+    claude_profile, claude_profile_settings, codex_configured_model, codex_credential_referenced,
+    cursor, durable_remove, opencode_configured, opencode_credential_referenced,
+    opencode_record_exists, operation_lock, read, restore_claude_code, restore_codex,
+    restore_opencode,
 };
 use crate::gateway::{
     AUTO_MODEL, CLAUDE_AUTO_MODEL, GATEWAY_ROOT, KeyCheck, Protocol, evaluate_model_catalog,
@@ -47,13 +50,36 @@ const SANDBOX_CATALOG: &[u8] =
 pub enum Client {
     Codex,
     Claude,
+    #[serde(rename = "claude-code")]
+    ClaudeCode,
+    Cursor,
+    OpenCode,
 }
 
 impl Client {
+    pub const COUNT: usize = 5;
+    pub const ALL: [Client; Self::COUNT] = [
+        Self::Codex,
+        Self::Claude,
+        Self::ClaudeCode,
+        Self::Cursor,
+        Self::OpenCode,
+    ];
+    /// Primary 4 developer coding clients featured in the vNext 2×2 Client Hub.
+    pub const PRIMARY_CODING: [Client; 4] = [
+        Self::Codex,
+        Self::ClaudeCode,
+        Self::Cursor,
+        Self::OpenCode,
+    ];
+
     pub fn id(self) -> &'static str {
         match self {
             Self::Codex => "codex",
             Self::Claude => "claude",
+            Self::ClaudeCode => "claude-code",
+            Self::Cursor => "cursor",
+            Self::OpenCode => "opencode",
         }
     }
 
@@ -62,20 +88,49 @@ impl Client {
             Self::Codex if cfg!(windows) => "https://apps.microsoft.com/detail/9plm9xgg6vks",
             Self::Codex => "https://chatgpt.com/download/",
             Self::Claude => "https://claude.com/download",
+            Self::ClaudeCode => "https://claude.ai/code",
+            Self::Cursor => "https://cursor.com/downloads",
+            Self::OpenCode => "https://opencode.ai/download",
         }
     }
 
-    fn protocol(self) -> Protocol {
+    pub fn install_hint(self) -> Option<&'static str> {
+        match self {
+            Self::Codex => Some("npm i -g @openai/codex"),
+            Self::Claude => None,
+            Self::ClaudeCode => Some("npm i -g @anthropic-ai/claude-code"),
+            Self::Cursor => None,
+            Self::OpenCode => Some("npm i -g opencode-ai"),
+        }
+    }
+
+    pub fn protocol(self) -> Protocol {
         match self {
             Self::Codex => Protocol::Responses,
-            Self::Claude => Protocol::Messages,
+            Self::Claude | Self::ClaudeCode => Protocol::Messages,
+            Self::Cursor | Self::OpenCode => Protocol::ChatCompletions,
         }
     }
 
-    fn index(self) -> usize {
+    pub fn supports_restart(self) -> bool {
+        matches!(self, Self::Codex | Self::Claude)
+    }
+
+    pub fn supports_relay_installer(self) -> bool {
+        matches!(self, Self::Codex | Self::Claude)
+    }
+
+    pub fn is_guided_setup(self) -> bool {
+        matches!(self, Self::Cursor)
+    }
+
+    pub fn index(self) -> usize {
         match self {
             Self::Codex => 0,
             Self::Claude => 1,
+            Self::ClaudeCode => 2,
+            Self::Cursor => 3,
+            Self::OpenCode => 4,
         }
     }
 }
@@ -85,6 +140,8 @@ pub struct Action {
     pub state: &'static str,
     pub message: String,
     pub profile_path: Option<String>,
+    pub latency_ms: Option<u64>,
+    pub model: Option<String>,
 }
 
 impl Action {
@@ -93,6 +150,8 @@ impl Action {
             state,
             message: message.into(),
             profile_path: None,
+            latency_ms: None,
+            model: None,
         }
     }
 }
@@ -101,9 +160,15 @@ impl Action {
 pub struct ClientState {
     pub client: Client,
     pub installed: bool,
+    pub desktop_app_installed: bool,
     pub configured: bool,
     pub automatic: bool,
+    pub guided_setup: bool,
+    pub supports_restart: bool,
+    pub supports_relay_installer: bool,
     pub profile_path: Option<String>,
+    pub config_path: Option<String>,
+    pub install_hint: Option<&'static str>,
     pub error: Option<String>,
     pub version: Option<String>,
     pub configuration_state: &'static str,
@@ -111,6 +176,7 @@ pub struct ClientState {
     pub key_mask: Option<String>,
     pub key_validation: String,
     pub key_verified_at: Option<u64>,
+    pub last_latency_ms: Option<u64>,
     pub model: Option<String>,
     pub authentication: String,
     pub validation_message: Option<String>,
@@ -180,16 +246,18 @@ struct Record {
     restart: Restart,
     manual_import_confirmed: bool,
     verification: Option<Verification>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_latency_ms: Option<u64>,
 }
 
 #[derive(Default)]
 struct SandboxVault {
-    active: [Option<String>; 2],
-    backup: [Option<String>; 2],
+    active: [Option<String>; Client::COUNT],
+    backup: [Option<String>; Client::COUNT],
 }
 
 impl SandboxVault {
-    fn keys(&mut self, slot: KeySlot) -> &mut [Option<String>; 2] {
+    fn keys(&mut self, slot: KeySlot) -> &mut [Option<String>; Client::COUNT] {
         match slot {
             KeySlot::Active => &mut self.active,
             KeySlot::Backup => &mut self.backup,
@@ -256,7 +324,7 @@ impl Desktop {
 
     pub fn ensure_update_safe(&self) -> Result<(), String> {
         let _lock = operation_lock(self.data(), TRANSACTION_LOCK)?;
-        for client in [Client::Codex, Client::Claude] {
+        for client in Client::ALL {
             let record = self.read_record(client)?;
             if record.phase != Phase::Idle {
                 return Err("有尚未完成的客户端配置或恢复事务，请先处理后再升级桌面工具".into());
@@ -265,7 +333,11 @@ impl Desktop {
         Ok(())
     }
 
-    pub fn installed_version(&self, _client: Client) -> Result<String, String> {
+    pub fn installed_version(&self, client: Client) -> Result<String, String> {
+        self.detect_client(client).map(|(version, _)| version)
+    }
+
+    fn detect_client(&self, _client: Client) -> Result<(String, bool), String> {
         match &self.location {
             Location::Sandbox { .. } => Err("隔离环境不读取已安装版本".into()),
             #[cfg(all(
@@ -273,22 +345,76 @@ impl Desktop {
                 any(windows, target_os = "macos"),
                 not(debug_assertions)
             ))]
-            Location::Live { home, .. } => platform::installed_version(home, _client),
+            Location::Live { home, .. } => {
+                let detected = platform::detect(home, _client)?;
+                Ok((detected.version, detected.desktop_app_installed))
+            }
         }
+    }
+
+    pub fn active_key_for_guided_setup(&self, client: Client) -> Result<Option<String>, String> {
+        if !client.is_guided_setup() {
+            return Err("仅引导配置客户端允许读取复制用 Key".into());
+        }
+        let _lock = operation_lock(self.data(), TRANSACTION_LOCK)?;
+        self.recover(client)?;
+        self.read_key(client, KeySlot::Active)
+    }
+
+    pub fn config_dir_for_client(&self, client: Client) -> Result<PathBuf, String> {
+        match client {
+            Client::Codex => self.codex_directory(false),
+            Client::Claude => Ok(self.data().to_path_buf()),
+            Client::ClaudeCode => self.claude_code_directory(false),
+            Client::Cursor => self.cursor_user_directory(),
+            Client::OpenCode => self.opencode_config_directory(false),
+        }
+    }
+
+    pub fn launch_client(&self, _client: Client) -> Result<(), String> {
+        if self.is_sandbox() {
+            return Ok(());
+        }
+        #[cfg(all(
+            feature = "live",
+            any(windows, target_os = "macos"),
+            not(debug_assertions)
+        ))]
+        if let Location::Live { home, .. } = &self.location {
+            return platform::launch_client(home, _client);
+        }
+        Err("仅安装版支持启动外部客户端".into())
     }
 
     pub fn status(&self) -> Status {
         let lock = operation_lock(self.data(), TRANSACTION_LOCK);
-        let clients = [Client::Codex, Client::Claude]
+        let clients = Client::ALL
             .into_iter()
             .map(|client| {
-                let version = self.installed_version(client).ok();
+                let detected = self.detect_client(client).ok();
+                let version = detected.as_ref().map(|(v, _)| v.clone());
+                let desktop_app_installed = if self.is_sandbox() {
+                    matches!(client, Client::Codex | Client::Claude | Client::Cursor)
+                } else {
+                    detected.as_ref().is_some_and(|(_, desktop)| *desktop)
+                };
+                let supports_restart = client.supports_restart() && desktop_app_installed;
+                let config_path = self
+                    .display_config_path(client)
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned());
                 let mut state = ClientState {
                     client,
                     installed: self.is_sandbox() || version.is_some(),
+                    desktop_app_installed,
                     configured: false,
                     automatic: self.automatic(client),
+                    guided_setup: !self.automatic(client),
+                    supports_restart,
+                    supports_relay_installer: client.supports_relay_installer(),
                     profile_path: None,
+                    config_path,
+                    install_hint: client.install_hint(),
                     error: None,
                     version,
                     configuration_state: "unconfigured",
@@ -296,6 +422,7 @@ impl Desktop {
                     key_mask: None,
                     key_validation: "unchecked".into(),
                     key_verified_at: None,
+                    last_latency_ms: None,
                     model: None,
                     authentication: "unchecked".into(),
                     validation_message: None,
@@ -342,11 +469,17 @@ impl Desktop {
         self.require_installed(client)?;
         let tracked = self.configuration_record_exists(client)?;
         let (existing, configured) = match client {
-            // For explicit Codex changes, the configuration merge validates the current file.
-            Client::Codex => (self.configured_model(client).unwrap_or(None), tracked),
+            // For explicit file-based merges, the configuration merge validates the current file.
+            Client::Codex | Client::ClaudeCode | Client::OpenCode => {
+                (self.configured_model(client).unwrap_or(None), tracked)
+            }
             Client::Claude => (
                 self.configured_model(client)?,
                 self.configuration_written(client)?,
+            ),
+            Client::Cursor => (
+                self.configured_model(client)?,
+                record.manual_import_confirmed && self.read_key(client, KeySlot::Active)?.is_some(),
             ),
         };
         let check = self.probe(client, key, Some(AUTO_MODEL));
@@ -356,17 +489,30 @@ impl Desktop {
         let codex_catalog = matches!(client, Client::Codex) && self.supports_codex_catalog(key);
         let requested_model = check.model.clone().ok_or("Gateway 未提供自动选型")?;
 
+        let needs_gui_restart = self.needs_gui_restart(client);
         if configured && existing.as_deref() != Some(requested_model.as_str()) {
             // If the key transaction is interrupted, the client may still need to reload the new model.
-            record.restart = Restart::Pending;
+            if needs_gui_restart {
+                record.restart = Restart::Pending;
+            }
             if !self.automatic(client) {
                 record.manual_import_confirmed = false;
             }
         }
         let mut committed = record.clone();
         committed.verification = Some(verification(check));
-        if self.automatic(client) || record.manual_import_confirmed {
-            committed.restart = Restart::Pending;
+        if self.automatic(client) {
+            committed.restart = if needs_gui_restart {
+                Restart::Pending
+            } else {
+                Restart::NotRequired
+            };
+        } else if record.manual_import_confirmed {
+            committed.restart = if matches!(client, Client::Claude) {
+                Restart::Pending
+            } else {
+                Restart::NotRequired
+            };
         } else {
             committed.manual_import_confirmed = false;
             committed.restart = Restart::NotRequired;
@@ -374,10 +520,32 @@ impl Desktop {
         let already_imported = committed.manual_import_confirmed;
         let revert_configuration = !configured && !tracked;
         self.change_key(client, record, committed, key, revert_configuration, || {
-            self.apply_configuration(client, &requested_model, codex_catalog)
+            self.apply_configuration(client, key, &requested_model, codex_catalog)
         })?;
         if self.automatic(client) {
-            self.restart_locked(client, "客户端配置已应用")
+            if needs_gui_restart {
+                self.restart_locked(client, "客户端配置已应用")
+            } else {
+                let hint = match client {
+                    Client::ClaudeCode => "Claude Code 配置已写入 ~/.claude/settings.json，新开终端运行 claude 即可使用。",
+                    Client::OpenCode => "OpenCode 配置已写入 opencode.json 与 auth.json，新开 opencode 会话即可使用。",
+                    Client::Codex => "Codex CLI 配置已写入 ~/.codex/config.toml，新开终端运行 codex 即可使用。",
+                    _ => "客户端配置已应用。",
+                };
+                Ok(Action::new("configured", hint))
+            }
+        } else if matches!(client, Client::Cursor) {
+            if already_imported {
+                Ok(Action::new(
+                    "cursor_setup",
+                    "Cursor API Key 已更新，请在 Cursor Settings → Models 中同步粘贴新 Key。",
+                ))
+            } else {
+                Ok(Action::new(
+                    "cursor_setup",
+                    "请按引导在 Cursor Settings → Models 添加 korvexor/auto 并填入 Base URL 与 API Key。",
+                ))
+            }
         } else if already_imported {
             Ok(Action::new(
                 "key_updated",
@@ -425,6 +593,9 @@ impl Desktop {
             Some(model) => self.test_connection(client, &key, model),
             None => Err(check.message.clone()),
         };
+        if let Ok(action) = &result {
+            record.last_latency_ms = action.latency_ms;
+        }
         if let Err(message) = &result
             && check.state == "verified"
         {
@@ -436,9 +607,12 @@ impl Desktop {
         result
     }
 
-    fn test_connection(&self, _client: Client, _key: &str, _model: &str) -> Result<Action, String> {
+    fn test_connection(&self, _client: Client, _key: &str, model: &str) -> Result<Action, String> {
         if self.is_sandbox() {
-            return Ok(Action::new("simulated", "测试连接正常。"));
+            let mut action = Action::new("simulated", "测试连接正常。");
+            action.latency_ms = Some(42);
+            action.model = Some(model.to_owned());
+            return Ok(action);
         }
         #[cfg(all(
             feature = "live",
@@ -446,8 +620,14 @@ impl Desktop {
             not(debug_assertions)
         ))]
         {
-            crate::gateway::test_inference(_client.protocol(), _key, _model)?;
-            Ok(Action::new("inference_verified", "连接正常。"))
+            let report = crate::gateway::test_inference(_client.protocol(), _key, model)?;
+            let mut action = Action::new(
+                "inference_verified",
+                format!("连接正常（{} · {}ms）。", report.model, report.latency_ms),
+            );
+            action.latency_ms = Some(report.latency_ms);
+            action.model = Some(report.model);
+            Ok(action)
         }
         #[cfg(not(all(
             feature = "live",
@@ -472,12 +652,20 @@ impl Desktop {
         }
         let mut committed = record.clone();
         committed.verification = Some(verification(check));
-        let restart_needed = record.manual_import_confirmed
-            || (self.automatic(client) && self.configuration_written(client)?);
+        let restart_needed = (matches!(client, Client::Claude) && record.manual_import_confirmed)
+            || (self.needs_gui_restart(client) && self.configuration_written(client)?);
         if restart_needed {
             committed.restart = Restart::Pending;
         }
-        self.change_key(client, record, committed, key, false, || Ok(()))?;
+        self.change_key(client, record, committed, key, false, || {
+            match client {
+                Client::ClaudeCode | Client::OpenCode => {
+                    let target_model = existing.as_deref().unwrap_or(AUTO_MODEL);
+                    self.apply_configuration(client, key, target_model, false)
+                }
+                _ => Ok(()),
+            }
+        })?;
         Ok(Action::new(
             "key_updated",
             if restart_needed {
@@ -532,26 +720,34 @@ impl Desktop {
         let _lock = operation_lock(self.data(), TRANSACTION_LOCK)?;
         let mut record = self.recover(client)?;
         if !self.automatic(client) {
-            if record.phase == Phase::ManualRestore
-                || self.profile_source()?.is_some()
+            let has_state = record.phase == Phase::ManualRestore
                 || self.read_key(client, KeySlot::Active)?.is_some()
-            {
+                || (matches!(client, Client::Claude) && self.profile_source()?.is_some());
+            if has_state {
                 record.phase = Phase::ManualRestore;
                 self.write_record(client, &record)?;
-                return Ok(Action::new(
-                    "restore_confirmation",
-                    "请在 Claude Desktop 的第三方推理配置中切回此前使用的配置或 Claude 登录，应用更改并重启。确认后会清理本工具生成的文件及保存在系统中的 Gateway Key。",
-                ));
+                let prompt = if matches!(client, Client::Cursor) {
+                    "请在 Cursor Settings → Models 中关闭 Override OpenAI Base URL 与 OpenAI API Key。确认后会清理保存在系统中的 Cursor Gateway Key。"
+                } else {
+                    "请在 Claude Desktop 的第三方推理配置中切回此前使用的配置或 Claude 登录，应用更改并重启。确认后会清理本工具生成的文件及保存在系统中的 Gateway Key。"
+                };
+                return Ok(Action::new("restore_confirmation", prompt));
             }
-            return Ok(Action::new("restored", "Claude Desktop 恢复已完成。"));
+            let done_msg = if matches!(client, Client::Cursor) {
+                "Cursor 恢复已完成。"
+            } else {
+                "Claude Desktop 恢复已完成。"
+            };
+            return Ok(Action::new("restored", done_msg));
         }
         if record.phase != Phase::RestoreRestart {
-            let needs_restart = record.restart == Restart::Pending
+            let has_work = record.restart == Restart::Pending
                 || self.configuration_written(client).unwrap_or(true)
                 || self.read_key(client, KeySlot::Active)?.is_some();
-            if !needs_restart && !self.configuration_record_exists(client)? {
+            if !has_work && !self.configuration_record_exists(client)? {
                 return Ok(Action::new("restored", "客户端原配置已恢复。"));
             }
+            let needs_restart = has_work && self.needs_gui_restart(client);
             record.phase = Phase::RestoreConfiguration;
             record.restart = if needs_restart {
                 Restart::Pending
@@ -570,7 +766,10 @@ impl Desktop {
     pub fn confirm_manual_import(&mut self, client: Client) -> Result<Action, String> {
         let _lock = operation_lock(self.data(), TRANSACTION_LOCK)?;
         let mut record = self.idle_record(client)?;
-        if self.automatic(client) || !self.configuration_written(client)? {
+        if self.automatic(client) {
+            return Err("该客户端使用自动配置，无需手动确认".into());
+        }
+        if matches!(client, Client::Claude) && !self.configuration_written(client)? {
             return Err("没有可确认的 Claude 手动导入".into());
         }
         if self.read_key(client, KeySlot::Active)?.is_none() {
@@ -579,7 +778,12 @@ impl Desktop {
         record.manual_import_confirmed = true;
         record.restart = Restart::Completed;
         self.write_record(client, &record)?;
-        Ok(Action::new("configured", "已记录 Claude 导入和重启确认。"))
+        let msg = if matches!(client, Client::Cursor) {
+            "已记录 Cursor 配置完成，可随时点击「连接测试」验证。"
+        } else {
+            "已记录 Claude 导入和重启确认。"
+        };
+        Ok(Action::new("configured", msg))
     }
 
     pub fn confirm_manual_restore(&mut self, client: Client) -> Result<Action, String> {
@@ -591,17 +795,19 @@ impl Desktop {
                 Phase::ManualRestore | Phase::ManualRestoreConfirmed
             )
         {
-            return Err("没有等待确认的 Claude 手动恢复".into());
+            return Err("没有等待确认的手动恢复".into());
         }
         if record.phase == Phase::ManualRestore {
             record.phase = Phase::ManualRestoreConfirmed;
             self.write_record(client, &record)?;
         }
         self.recover(client)?;
-        Ok(Action::new(
-            "restored",
-            "已清理 Claude 导入文件和对应的 Gateway Key。",
-        ))
+        let msg = if matches!(client, Client::Cursor) {
+            "已清理保存在系统中的 Cursor Gateway Key。"
+        } else {
+            "已清理 Claude 导入文件和对应的 Gateway Key。"
+        };
+        Ok(Action::new("restored", msg))
     }
 
     fn idle_record(&self, client: Client) -> Result<Record, String> {
@@ -716,7 +922,9 @@ impl Desktop {
             }
             Phase::RestoreCredential | Phase::ManualRestoreConfirmed => {
                 if record.phase == Phase::ManualRestoreConfirmed {
-                    self.remove_profile()?;
+                    if matches!(client, Client::Claude) {
+                        self.remove_profile()?;
+                    }
                 } else if self.credential_referenced(client)? {
                     return Err("客户端配置仍引用 Gateway 凭据，暂时保留已保存的 Key".into());
                 }
@@ -725,6 +933,7 @@ impl Desktop {
                 record.phase = Phase::Idle;
                 record.manual_import_confirmed = false;
                 record.verification = None;
+                record.last_latency_ms = None;
                 self.write_record(client, &record)?;
             }
             _ => {}
@@ -752,10 +961,25 @@ impl Desktop {
             Phase::Idle | Phase::CleaningBackup => "unconfigured",
             _ => "configuration_pending",
         };
+        state.last_latency_ms = record.last_latency_ms;
         let configuration = self.read_configuration_status(client, state, record);
         let read_key = self.read_key(client, KeySlot::Active);
         if let Ok(Some(key)) = &read_key {
             state.key_mask = Some(mask_key(key));
+        }
+        if matches!(client, Client::Cursor)
+            && matches!(record.phase, Phase::Idle | Phase::CleaningBackup)
+            && state.key_mask.is_some()
+        {
+            if record.manual_import_confirmed {
+                state.configuration_state = "configured";
+                state.configured = true;
+                if state.model.is_none() {
+                    state.model = Some(AUTO_MODEL.to_owned());
+                }
+            } else {
+                state.configuration_state = "import_pending";
+            }
         }
         if let Some(verification) = record.verification.as_ref().filter(|_| {
             state.key_mask.is_some() && !matches!(record.phase, Phase::Publishing { .. })
@@ -783,8 +1007,11 @@ impl Desktop {
         state: &mut ClientState,
         record: &Record,
     ) -> Result<(), String> {
-        if !state.automatic && self.profile_source()?.is_some() {
+        if matches!(client, Client::Claude) && !state.automatic && self.profile_source()?.is_some() {
             state.profile_path = Some(self.profile_path()?.to_string_lossy().into_owned());
+        }
+        if matches!(client, Client::Cursor) {
+            return Ok(());
         }
         if record.phase == Phase::Idle || record.phase == Phase::CleaningBackup {
             match self.configuration_written(client) {
@@ -878,11 +1105,30 @@ impl Desktop {
     }
 
     fn automatic(&self, client: Client) -> bool {
-        matches!(client, Client::Codex) || (cfg!(windows) && !self.is_sandbox())
+        match client {
+            Client::Codex | Client::ClaudeCode | Client::OpenCode => true,
+            Client::Claude => cfg!(windows) && !self.is_sandbox(),
+            Client::Cursor => false,
+        }
+    }
+
+    fn needs_gui_restart(&self, client: Client) -> bool {
+        if !client.supports_restart() {
+            return false;
+        }
+        if self.is_sandbox() {
+            return matches!(client, Client::Codex);
+        }
+        self.detect_client(client)
+            .is_ok_and(|(_, desktop)| desktop)
     }
 
     fn require_installed(&self, client: Client) -> Result<(), String> {
         if self.is_sandbox() {
+            return Ok(());
+        }
+        // Allow pre-configuring OpenCode & Claude Code even if CLI isn't on Desktop's inherited PATH.
+        if matches!(client, Client::OpenCode | Client::ClaudeCode) {
             return Ok(());
         }
         self.installed_version(client).map(|_| ())
@@ -929,52 +1175,195 @@ impl Desktop {
         Ok(dir)
     }
 
+    fn claude_code_directory(&self, create: bool) -> Result<PathBuf, String> {
+        let dir = match &self.location {
+            Location::Sandbox { directory, .. } => directory.path().join("claude-code"),
+            #[cfg(all(
+                feature = "live",
+                any(windows, target_os = "macos"),
+                not(debug_assertions)
+            ))]
+            Location::Live { home, .. } => home.join(".claude"),
+        };
+        if create {
+            fs::create_dir_all(&dir).map_err(|_| "无法创建 Claude Code 配置目录")?;
+        }
+        Ok(dir)
+    }
+
+    fn opencode_config_directory(&self, create: bool) -> Result<PathBuf, String> {
+        let dir = match &self.location {
+            Location::Sandbox { directory, .. } => directory.path().join("opencode-config"),
+            #[cfg(all(
+                feature = "live",
+                any(windows, target_os = "macos"),
+                not(debug_assertions)
+            ))]
+            Location::Live { home, .. } => {
+                let base = std::env::var_os("XDG_CONFIG_HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .unwrap_or_else(|| home.join(".config"));
+                base.join("opencode")
+            }
+        };
+        if create {
+            fs::create_dir_all(&dir).map_err(|_| "无法创建 OpenCode 配置目录")?;
+        }
+        Ok(dir)
+    }
+
+    fn opencode_data_directory(&self, create: bool) -> Result<PathBuf, String> {
+        let dir = match &self.location {
+            Location::Sandbox { directory, .. } => directory.path().join("opencode-data"),
+            #[cfg(all(
+                feature = "live",
+                any(windows, target_os = "macos"),
+                not(debug_assertions)
+            ))]
+            Location::Live { home, .. } => {
+                let base = std::env::var_os("XDG_DATA_HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .unwrap_or_else(|| home.join(".local").join("share"));
+                base.join("opencode")
+            }
+        };
+        if create {
+            fs::create_dir_all(&dir).map_err(|_| "无法创建 OpenCode 数据目录")?;
+        }
+        Ok(dir)
+    }
+
+    fn cursor_user_directory(&self) -> Result<PathBuf, String> {
+        match &self.location {
+            Location::Sandbox { directory, .. } => Ok(directory.path().join("cursor-user")),
+            #[cfg(all(
+                feature = "live",
+                any(windows, target_os = "macos"),
+                not(debug_assertions)
+            ))]
+            Location::Live { home, .. } => Ok(cursor::cursor_user_dir(home)),
+        }
+    }
+
+    fn display_config_path(&self, client: Client) -> Result<PathBuf, String> {
+        match client {
+            Client::Codex => Ok(self.codex_directory(false)?.join("config.toml")),
+            Client::Claude => {
+                #[cfg(all(feature = "live", windows, not(debug_assertions)))]
+                if !self.is_sandbox() {
+                    return Ok(PathBuf::from(r"HKCU\SOFTWARE\Policies\Claude"));
+                }
+                self.profile_path()
+            }
+            Client::ClaudeCode => Ok(self.claude_code_directory(false)?.join("settings.json")),
+            Client::Cursor => Ok(cursor::cursor_state_db_path(&self.cursor_user_directory()?)),
+            Client::OpenCode => Ok(self.opencode_config_directory(false)?.join("opencode.json")),
+        }
+    }
+
     fn configured_model(&self, client: Client) -> Result<Option<String>, String> {
-        if matches!(client, Client::Codex) {
-            let dir = self.codex_directory(false)?;
-            return if dir.try_exists().map_err(|_| "无法读取 Codex 配置目录")? {
-                codex_configured_model(&dir)
-            } else {
-                Ok(None)
-            };
+        match client {
+            Client::Codex => {
+                let dir = self.codex_directory(false)?;
+                if dir.try_exists().map_err(|_| "无法读取 Codex 配置目录")? {
+                    codex_configured_model(&dir)
+                } else {
+                    Ok(None)
+                }
+            }
+            Client::Claude => {
+                #[cfg(all(feature = "live", windows, not(debug_assertions)))]
+                if !self.is_sandbox() {
+                    return Ok(windows_policy::is_auto_configured(self.data())?
+                        .then(|| CLAUDE_AUTO_MODEL.to_owned()));
+                }
+                Ok((self.profile_uses_auto()? == Some(true)).then(|| CLAUDE_AUTO_MODEL.to_owned()))
+            }
+            Client::ClaudeCode => {
+                let dir = self.claude_code_directory(false)?;
+                if dir.try_exists().map_err(|_| "无法读取 Claude Code 配置目录")? {
+                    Ok(claude_code_configured(&dir)?.then(|| CLAUDE_AUTO_MODEL.to_owned()))
+                } else {
+                    Ok(None)
+                }
+            }
+            Client::OpenCode => {
+                let cfg = self.opencode_config_directory(false)?;
+                let data = self.opencode_data_directory(false)?;
+                if cfg.try_exists().map_err(|_| "无法读取 OpenCode 配置目录")?
+                    && data.try_exists().map_err(|_| "无法读取 OpenCode 数据目录")?
+                {
+                    Ok(opencode_configured(&cfg, &data)?.then(|| AUTO_MODEL.to_owned()))
+                } else {
+                    Ok(None)
+                }
+            }
+            Client::Cursor => {
+                let record = self.read_record(Client::Cursor)?;
+                let has_key = self.read_key(Client::Cursor, KeySlot::Active)?.is_some();
+                Ok((record.manual_import_confirmed && has_key).then(|| AUTO_MODEL.to_owned()))
+            }
         }
-        #[cfg(all(feature = "live", windows, not(debug_assertions)))]
-        if !self.is_sandbox() {
-            return Ok(windows_policy::is_auto_configured(self.data())?
-                .then(|| CLAUDE_AUTO_MODEL.to_owned()));
-        }
-        Ok((self.profile_uses_auto()? == Some(true)).then(|| CLAUDE_AUTO_MODEL.to_owned()))
     }
 
     fn configuration_written(&self, client: Client) -> Result<bool, String> {
-        if matches!(client, Client::Codex) {
-            return self.configured_model(client).map(|model| model.is_some());
+        match client {
+            Client::Codex | Client::ClaudeCode | Client::OpenCode => {
+                self.configured_model(client).map(|model| model.is_some())
+            }
+            Client::Claude => {
+                #[cfg(all(feature = "live", windows, not(debug_assertions)))]
+                if !self.is_sandbox() {
+                    return windows_policy::is_configured(self.data());
+                }
+                self.profile_matches()
+            }
+            Client::Cursor => Ok(self.read_key(Client::Cursor, KeySlot::Active)?.is_some()),
         }
-        #[cfg(all(feature = "live", windows, not(debug_assertions)))]
-        if !self.is_sandbox() {
-            return windows_policy::is_configured(self.data());
-        }
-        self.profile_matches()
     }
 
     fn configuration_record_exists(&self, client: Client) -> Result<bool, String> {
-        if matches!(client, Client::Codex) {
-            let dir = self.codex_directory(false)?;
-            if dir.try_exists().map_err(|_| "无法读取 Codex 配置目录")? {
-                return crate::configuration::codex_record_exists(&dir);
+        match client {
+            Client::Codex => {
+                let dir = self.codex_directory(false)?;
+                if dir.try_exists().map_err(|_| "无法读取 Codex 配置目录")? {
+                    return crate::configuration::codex_record_exists(&dir);
+                }
+                Ok(false)
             }
-            return Ok(false);
+            Client::Claude => {
+                #[cfg(all(feature = "live", windows, not(debug_assertions)))]
+                if !self.is_sandbox() {
+                    return windows_policy::record_exists(self.data());
+                }
+                Ok(false)
+            }
+            Client::ClaudeCode => {
+                let dir = self.claude_code_directory(false)?;
+                if dir.try_exists().map_err(|_| "无法读取 Claude Code 配置目录")? {
+                    return claude_code_record_exists(&dir);
+                }
+                Ok(false)
+            }
+            Client::OpenCode => {
+                let dir = self.opencode_config_directory(false)?;
+                if dir.try_exists().map_err(|_| "无法读取 OpenCode 配置目录")? {
+                    return opencode_record_exists(&dir);
+                }
+                Ok(false)
+            }
+            Client::Cursor => Ok(false),
         }
-        #[cfg(all(feature = "live", windows, not(debug_assertions)))]
-        if !self.is_sandbox() {
-            return windows_policy::record_exists(self.data());
-        }
-        Ok(false)
     }
 
     fn apply_configuration(
         &self,
         client: Client,
+        key: &str,
         model: &str,
         codex_catalog: bool,
     ) -> Result<(), String> {
@@ -996,6 +1385,21 @@ impl Desktop {
                     let profile = claude_profile(GATEWAY_ROOT, &self.helper);
                     atomic_write(&self.profile_path()?, profile.as_bytes())?;
                 }
+            }
+            Client::ClaudeCode => {
+                apply_claude_code(&self.claude_code_directory(true)?, GATEWAY_ROOT, key)?;
+            }
+            Client::OpenCode => {
+                apply_opencode(
+                    &self.opencode_config_directory(true)?,
+                    &self.opencode_data_directory(true)?,
+                    GATEWAY_ROOT,
+                    key,
+                )?;
+            }
+            Client::Cursor => {
+                // Cursor uses safe guided setup (no live state.vscdb write); key is vaulted in keyring.
+                return Ok(());
             }
         }
         self.verify_configuration_written(client)
@@ -1034,6 +1438,25 @@ impl Desktop {
                 }
                 self.remove_profile()
             }
+            Client::ClaudeCode => {
+                let dir = self.claude_code_directory(false)?;
+                if dir.try_exists().map_err(|_| "无法读取 Claude Code 配置目录")? {
+                    restore_claude_code(&dir)?;
+                }
+                Ok(())
+            }
+            Client::OpenCode => {
+                let cfg = self.opencode_config_directory(false)?;
+                let data = self.opencode_data_directory(false)?;
+                if cfg.try_exists().map_err(|_| "无法读取 OpenCode 配置目录")? {
+                    if !data.try_exists().map_err(|_| "无法读取 OpenCode 数据目录")? {
+                        fs::create_dir_all(&data).map_err(|_| "无法访问 OpenCode 数据目录")?;
+                    }
+                    restore_opencode(&cfg, &data)?;
+                }
+                Ok(())
+            }
+            Client::Cursor => Ok(()),
         }
     }
 
@@ -1053,6 +1476,24 @@ impl Desktop {
                 }
                 self.profile_matches()
             }
+            Client::ClaudeCode => {
+                let dir = self.claude_code_directory(false)?;
+                if dir.try_exists().map_err(|_| "无法读取 Claude Code 配置目录")? {
+                    return claude_code_credential_referenced(&dir);
+                }
+                Ok(false)
+            }
+            Client::OpenCode => {
+                let cfg = self.opencode_config_directory(false)?;
+                let data = self.opencode_data_directory(false)?;
+                if cfg.try_exists().map_err(|_| "无法读取 OpenCode 配置目录")?
+                    && data.try_exists().map_err(|_| "无法读取 OpenCode 数据目录")?
+                {
+                    return opencode_credential_referenced(&cfg, &data);
+                }
+                Ok(false)
+            }
+            Client::Cursor => Ok(false),
         }
     }
 
@@ -1220,6 +1661,7 @@ fn assemble_account_session(
     access: Option<String>,
     refresh: Option<String>,
     email: Option<String>,
+    origin: Option<String>,
 ) -> Option<crate::account::AccountSession> {
     let access_token = access
         .map(|value| value.trim().to_owned())
@@ -1233,10 +1675,15 @@ fn assemble_account_session(
     let email = email
         .map(|value| value.trim().to_owned())
         .unwrap_or_default();
+    let auth_origin = origin
+        .as_deref()
+        .map(crate::account::AuthOrigin::from_storage)
+        .unwrap_or(crate::account::AuthOrigin::Direct);
     Some(crate::account::AccountSession {
         access_token: access_token.unwrap_or_default(),
         refresh_token: refresh_token.unwrap_or_default(),
         email,
+        auth_origin,
     })
 }
 
@@ -1248,7 +1695,7 @@ fn assemble_account_session(
         not(debug_assertions)
     )
 ))]
-fn clear_all_slots<T, F>(slots: [T; 3], mut clear: F) -> Result<(), String>
+fn clear_all_slots<T, F, const N: usize>(slots: [T; N], mut clear: F) -> Result<(), String>
 where
     F: FnMut(T) -> Result<(), String>,
 {
@@ -1275,7 +1722,7 @@ where
     )
 ))]
 fn write_account_session_atomic<T: Copy, R, W>(
-    slots: [T; 3],
+    slots: [T; 4],
     session: &crate::account::AccountSession,
     mut read: R,
     mut write: W,
@@ -1290,15 +1737,18 @@ where
         return Err("无法保存不完整的账号凭据".into());
     }
     let email = session.email.trim();
-    let targets: [(T, Option<&str>); 3] = [
+    let origin = session.auth_origin.as_storage();
+    let targets: [(T, Option<&str>); 4] = [
         (slots[0], Some(refresh)),
         (slots[1], (!email.is_empty()).then_some(email)),
-        (slots[2], Some(access)),
+        (slots[2], Some(origin)),
+        (slots[3], Some(access)),
     ];
-    let prior: [Option<String>; 3] = [
+    let prior: [Option<String>; 4] = [
         read(slots[0]).ok().flatten(),
         read(slots[1]).ok().flatten(),
         read(slots[2]).ok().flatten(),
+        read(slots[3]).ok().flatten(),
     ];
     for (index, &(slot, value)) in targets.iter().enumerate() {
         if let Err(error) = write(slot, value) {
@@ -1327,7 +1777,8 @@ pub fn read_account_session() -> Result<Option<crate::account::AccountSession>, 
         return Ok(None);
     }
     let email = credentials::read_account_slot(credentials::AccountSlot::Email)?;
-    Ok(assemble_account_session(access, refresh, email))
+    let origin = credentials::read_account_slot(credentials::AccountSlot::AuthOrigin)?;
+    Ok(assemble_account_session(access, refresh, email, origin))
 }
 
 #[cfg(all(
@@ -1340,6 +1791,7 @@ pub fn save_account_session(session: &crate::account::AccountSession) -> Result<
         [
             credentials::AccountSlot::Refresh,
             credentials::AccountSlot::Email,
+            credentials::AccountSlot::AuthOrigin,
             credentials::AccountSlot::Access,
         ],
         session,
@@ -1359,6 +1811,7 @@ pub fn clear_account_session() -> Result<(), String> {
             credentials::AccountSlot::Access,
             credentials::AccountSlot::Refresh,
             credentials::AccountSlot::Email,
+            credentials::AccountSlot::AuthOrigin,
         ],
         |slot| credentials::set_account_slot(slot, None),
     )
@@ -1664,12 +2117,15 @@ mod tests {
 
     #[test]
     fn account_session_assembly_handles_absent_partial_and_complete_slots() {
-        assert_eq!(assemble_account_session(None, None, None), None);
+        use crate::account::AuthOrigin;
+
+        assert_eq!(assemble_account_session(None, None, None, None), None);
         assert_eq!(
             assemble_account_session(
                 Some("   ".into()),
                 Some("".into()),
                 Some("alice@example.com".into()),
+                None,
             ),
             None
         );
@@ -1678,26 +2134,33 @@ mod tests {
             None,
             Some(" ref_tok ".into()),
             Some(" alice@example.com ".into()),
+            None,
         )
         .unwrap();
         assert_eq!(refresh_only.access_token, "");
         assert_eq!(refresh_only.refresh_token, "ref_tok");
         assert_eq!(refresh_only.email, "alice@example.com");
+        assert_eq!(refresh_only.auth_origin, AuthOrigin::Direct);
 
-        let access_only = assemble_account_session(Some("acc_tok".into()), None, None).unwrap();
+        let access_only =
+            assemble_account_session(Some("acc_tok".into()), None, None, Some("oidc".into()))
+                .unwrap();
         assert_eq!(access_only.access_token, "acc_tok");
         assert_eq!(access_only.refresh_token, "");
         assert_eq!(access_only.email, "");
+        assert_eq!(access_only.auth_origin, AuthOrigin::Oidc);
 
         let complete = assemble_account_session(
             Some("acc_1".into()),
             Some("ref_1".into()),
             Some("bob@example.com".into()),
+            Some("direct".into()),
         )
         .unwrap();
         assert_eq!(complete.access_token, "acc_1");
         assert_eq!(complete.refresh_token, "ref_1");
         assert_eq!(complete.email, "bob@example.com");
+        assert_eq!(complete.auth_origin, AuthOrigin::Direct);
     }
 
     #[test]
@@ -1729,6 +2192,7 @@ mod tests {
 
     #[test]
     fn write_account_session_atomic_writes_in_order_and_rejects_incomplete_sessions() {
+        use crate::account::AuthOrigin;
         use std::collections::HashMap;
 
         let store: RefCell<HashMap<&str, String>> = RefCell::default();
@@ -1738,10 +2202,11 @@ mod tests {
             access_token: "  ".into(),
             refresh_token: "ref_1".into(),
             email: "alice@example.com".into(),
+            auth_origin: AuthOrigin::Direct,
         };
         assert!(
             write_account_session_atomic(
-                ["refresh", "email", "access"],
+                ["refresh", "email", "origin", "access"],
                 &incomplete,
                 |slot| Ok(store.borrow().get(slot).cloned()),
                 |slot, value| {
@@ -1766,9 +2231,10 @@ mod tests {
             access_token: " acc_1 ".into(),
             refresh_token: " ref_1 ".into(),
             email: " alice@example.com ".into(),
+            auth_origin: AuthOrigin::Oidc,
         };
         write_account_session_atomic(
-            ["refresh", "email", "access"],
+            ["refresh", "email", "origin", "access"],
             &valid,
             |slot| Ok(store.borrow().get(slot).cloned()),
             |slot, value| {
@@ -1785,29 +2251,32 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(write_order, vec!["refresh", "email", "access"]);
+        assert_eq!(write_order, vec!["refresh", "email", "origin", "access"]);
         let snapshot = store.borrow();
         assert_eq!(snapshot.get("refresh").map(String::as_str), Some("ref_1"));
         assert_eq!(
             snapshot.get("email").map(String::as_str),
             Some("alice@example.com")
         );
+        assert_eq!(snapshot.get("origin").map(String::as_str), Some("oidc"));
         assert_eq!(snapshot.get("access").map(String::as_str), Some("acc_1"));
     }
 
     #[test]
     fn write_account_session_atomic_rolls_back_fresh_save_on_partial_failure() {
+        use crate::account::AuthOrigin;
         use std::collections::HashMap;
 
-        for fail_on in ["email", "access"] {
+        for fail_on in ["email", "origin", "access"] {
             let store: RefCell<HashMap<&str, String>> = RefCell::default();
             let session = crate::account::AccountSession {
                 access_token: "acc_new".into(),
                 refresh_token: "ref_new".into(),
                 email: "alice@example.com".into(),
+                auth_origin: AuthOrigin::Oidc,
             };
             let result = write_account_session_atomic(
-                ["refresh", "email", "access"],
+                ["refresh", "email", "origin", "access"],
                 &session,
                 |slot| Ok(store.borrow().get(slot).cloned()),
                 |slot, value| {
@@ -1836,32 +2305,33 @@ mod tests {
 
     #[test]
     fn write_account_session_atomic_restores_prior_values_on_overwrite_failure() {
+        use crate::account::AuthOrigin;
         use std::collections::HashMap;
 
-        for fail_on in ["email", "access"] {
+        for fail_on in ["email", "origin", "access"] {
             let store = RefCell::new(HashMap::from([
                 ("refresh", "ref_old".to_owned()),
                 ("email", "old@example.com".to_owned()),
+                ("origin", "direct".to_owned()),
                 ("access", "acc_old".to_owned()),
             ]));
             let next_session = crate::account::AccountSession {
                 access_token: "acc_new".into(),
                 refresh_token: "ref_new".into(),
                 email: "new@example.com".into(),
+                auth_origin: AuthOrigin::Oidc,
             };
             let result = write_account_session_atomic(
-                ["refresh", "email", "access"],
+                ["refresh", "email", "origin", "access"],
                 &next_session,
                 |slot| Ok(store.borrow().get(slot).cloned()),
                 |slot, value| {
-                    if slot == fail_on
-                        && value
-                            == Some(if fail_on == "email" {
-                                "new@example.com"
-                            } else {
-                                "acc_new"
-                            })
-                    {
+                    let trigger = match fail_on {
+                        "email" => "new@example.com",
+                        "origin" => "oidc",
+                        _ => "acc_new",
+                    };
+                    if slot == fail_on && value == Some(trigger) {
                         return Err(format!("boom on {slot}"));
                     }
                     match value {
@@ -1882,7 +2352,62 @@ mod tests {
                 snapshot.get("email").map(String::as_str),
                 Some("old@example.com")
             );
+            assert_eq!(snapshot.get("origin").map(String::as_str), Some("direct"));
             assert_eq!(snapshot.get("access").map(String::as_str), Some("acc_old"));
         }
+    }
+
+    #[test]
+    fn sandbox_claude_code_opencode_and_cursor_full_lifecycle() {
+        let mut desktop = Desktop::sandbox().unwrap();
+
+        // Claude Code CLI (automatic, no GUI restart)
+        let cc = desktop.apply(Client::ClaudeCode, "kvx_live_cc_1234").unwrap();
+        assert_eq!(cc.state, "configured");
+        let status = desktop.status();
+        let cc_state = &status.clients[Client::ClaudeCode.index()];
+        assert!(cc_state.configured);
+        assert_eq!(cc_state.model.as_deref(), Some(CLAUDE_AUTO_MODEL));
+        assert!(!cc_state.supports_restart);
+        desktop.restore(Client::ClaudeCode).unwrap();
+        assert!(!desktop.status().clients[Client::ClaudeCode.index()].configured);
+
+        // OpenCode (automatic, secret-free opencode.json + auth.json)
+        let oc = desktop.apply(Client::OpenCode, "kvx_live_oc_5678").unwrap();
+        assert_eq!(oc.state, "configured");
+        let oc_state = &desktop.status().clients[Client::OpenCode.index()];
+        assert!(oc_state.configured);
+        assert_eq!(oc_state.model.as_deref(), Some(AUTO_MODEL));
+        desktop.restore(Client::OpenCode).unwrap();
+        assert!(!desktop.status().clients[Client::OpenCode.index()].configured);
+
+        // Cursor (safe guided setup + manual confirm + manual restore)
+        let cur = desktop.apply(Client::Cursor, "kvx_live_cur_9999").unwrap();
+        assert_eq!(cur.state, "cursor_setup");
+        assert_eq!(
+            desktop.status().clients[Client::Cursor.index()].configuration_state,
+            "import_pending"
+        );
+        assert_eq!(
+            desktop
+                .active_key_for_guided_setup(Client::Cursor)
+                .unwrap()
+                .as_deref(),
+            Some("kvx_live_cur_9999")
+        );
+        desktop.confirm_manual_import(Client::Cursor).unwrap();
+        assert!(desktop.status().clients[Client::Cursor.index()].configured);
+        let test = desktop.test_inference(Client::Cursor).unwrap();
+        assert_eq!(test.latency_ms, Some(42));
+        let restore = desktop.restore(Client::Cursor).unwrap();
+        assert_eq!(restore.state, "restore_confirmation");
+        desktop.confirm_manual_restore(Client::Cursor).unwrap();
+        assert!(!desktop.status().clients[Client::Cursor.index()].configured);
+        assert!(
+            desktop
+                .active_key_for_guided_setup(Client::Cursor)
+                .unwrap()
+                .is_none()
+        );
     }
 }

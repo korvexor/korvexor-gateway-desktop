@@ -1,4 +1,4 @@
-//! RFC 8252 Native Desktop OIDC + PKCE (S256) Loopback Callback primitives (Phase B).
+//! RFC 8252 Native Desktop OIDC + PKCE (S256) Loopback Callback primitives.
 //!
 //! Connects `korvexor-gateway-desktop` to `korvexor-accounts` (`client_id=desktop`)
 //! via an ephemeral `127.0.0.1:<port>/callback` loopback listener, enabling unified SSO,
@@ -6,9 +6,10 @@
 
 use super::ACCOUNTS_ROOT;
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::TcpListener;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 pub const OIDC_CLIENT_ID: &str = "desktop";
 pub const OIDC_SCOPE: &str = "openid profile offline_access";
@@ -21,19 +22,15 @@ pub struct PkcePair {
 }
 
 impl PkcePair {
+    /// Generates a cryptographically strong PKCE verifier (256-bit OS CSPRNG) and state (128-bit).
     pub fn generate() -> Self {
-        let now_nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let pid = std::process::id();
-        let verifier_seed = format!("kvx-pkce-v1-{now_nanos}-{pid}");
-        let state_seed = format!("kvx-state-v1-{now_nanos}-{pid}");
-        let verifier_bytes = Sha256::digest(verifier_seed.as_bytes());
-        let state_bytes = Sha256::digest(state_seed.as_bytes());
+        let mut verifier_bytes = [0u8; 32];
+        let mut state_bytes = [0u8; 16];
+        getrandom::fill(&mut verifier_bytes).expect("OS CSPRNG unavailable for PKCE verifier");
+        getrandom::fill(&mut state_bytes).expect("OS CSPRNG unavailable for OIDC state");
         let code_verifier = base64url_no_pad(&verifier_bytes);
         let code_challenge = compute_s256_challenge(&code_verifier);
-        let state = base64url_no_pad(&state_bytes[..16]);
+        let state = base64url_no_pad(&state_bytes);
         Self {
             code_verifier,
             code_challenge,
@@ -86,6 +83,13 @@ pub struct LoopbackAuthListener {
     redirect_uri: String,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CallbackOutcome {
+    Code(String),
+    Ignore,
+    Rejected(String),
+}
+
 impl LoopbackAuthListener {
     pub fn bind() -> Result<Self, String> {
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -104,35 +108,95 @@ impl LoopbackAuthListener {
         &self.redirect_uri
     }
 
-    /// Accept one HTTP callback request, verify `state`, and return the authorization `code`.
     pub fn wait_for_code(&self, expected_state: &str, timeout: Duration) -> Result<String, String> {
-        let (mut stream, _) = self
-            .listener
-            .accept()
-            .map_err(|e| format!("loopback accept failed: {e}"))?;
-        let _ = stream.set_read_timeout(Some(timeout));
-        let mut buf = [0u8; 4096];
-        let n = stream
-            .read(&mut buf)
-            .map_err(|e| format!("loopback read failed: {e}"))?;
-        let req_str = String::from_utf8_lossy(&buf[..n]);
-        let result = parse_callback_request(&req_str, expected_state);
-        let body = if result.is_ok() {
-            "<html><body><h3>Korvexor 登录已完成，可关闭此标签页并返回桌面端。</h3></body></html>"
-        } else {
-            "<html><body><h3>Korvexor 登录校验失败，请返回桌面端重试。</h3></body></html>"
-        };
-        let status = if result.is_ok() {
-            "200 OK"
-        } else {
-            "400 Bad Request"
-        };
-        let response = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        let _ = stream.write_all(response.as_bytes());
-        result
+        let cancel = AtomicBool::new(false);
+        self.wait_for_code_cancellable(expected_state, timeout, &cancel)
+    }
+
+    /// Loops accepting loopback connections until a valid `/callback` arrives, timeout expires,
+    /// or `cancel` is triggered. Safely ignores empty browser preconnects and non-`/callback`
+    /// requests (such as `/favicon.ico`, returning 404 without aborting login).
+    pub fn wait_for_code_cancellable(
+        &self,
+        expected_state: &str,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<String, String> {
+        self.listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("loopback nonblocking setup failed: {e}"))?;
+        let deadline = Instant::now() + timeout;
+
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err("已取消浏览器登录".into());
+            }
+            if Instant::now() >= deadline {
+                return Err("等待浏览器登录回调超时，请重试".into());
+            }
+            match self.listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                    let mut buf = [0u8; 4096];
+                    let n = match stream.read(&mut buf) {
+                        Ok(0) => continue,
+                        Ok(n) => n,
+                        Err(_) => continue,
+                    };
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    match classify_callback_request(&req_str, expected_state) {
+                        CallbackOutcome::Ignore => {
+                            let body = "Not Found";
+                            let resp = format!(
+                                "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            continue;
+                        }
+                        CallbackOutcome::Code(code) => {
+                            let body = "<html><head><meta charset=\"utf-8\"></head><body style=\"font-family:sans-serif;padding:32px\"><h3>Korvexor 登录已完成</h3><p>可关闭此标签页并返回桌面端。</p></body></html>";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            return Ok(code);
+                        }
+                        CallbackOutcome::Rejected(err) => {
+                            let body = "<html><head><meta charset=\"utf-8\"></head><body style=\"font-family:sans-serif;padding:32px\"><h3>Korvexor 登录校验失败</h3><p>请返回桌面端重试。</p></body></html>";
+                            let resp = format!(
+                                "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            return Err(err);
+                        }
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(err) => return Err(format!("loopback accept failed: {err}")),
+            }
+        }
+    }
+}
+
+fn classify_callback_request(raw_http: &str, expected_state: &str) -> CallbackOutcome {
+    let Some(first_line) = raw_http.lines().next() else {
+        return CallbackOutcome::Ignore;
+    };
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    if method != "GET" || !target.starts_with("/callback") {
+        return CallbackOutcome::Ignore;
+    }
+    match parse_callback_request(raw_http, expected_state) {
+        Ok(code) => CallbackOutcome::Code(code),
+        Err(err) => CallbackOutcome::Rejected(err),
     }
 }
 
@@ -151,16 +215,21 @@ pub fn parse_callback_request(raw_http: &str, expected_state: &str) -> Result<St
         .map_err(|e| format!("invalid callback query: {e}"))?;
     let mut code = None;
     let mut state = None;
+    let mut error = None;
     for (k, v) in parsed.query_pairs() {
         match k.as_ref() {
             "code" => code = Some(v.into_owned()),
             "state" => state = Some(v.into_owned()),
+            "error" => error = Some(v.into_owned()),
             _ => {}
         }
     }
     let actual_state = state.ok_or_else(|| "missing OIDC state parameter".to_string())?;
     if actual_state != expected_state {
         return Err("OIDC state mismatch".to_string());
+    }
+    if let Some(oauth_error) = error.filter(|e| !e.trim().is_empty()) {
+        return Err(format!("浏览器登录未完成（{oauth_error}）"));
     }
     code.filter(|c| !c.trim().is_empty())
         .ok_or_else(|| "missing OIDC authorization code".to_string())
@@ -169,13 +238,18 @@ pub fn parse_callback_request(raw_http: &str, expected_state: &str) -> Result<St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpStream;
 
     #[test]
     fn builds_pkce_s256_authorize_url_and_parses_loopback_callback() {
-        let pkce = PkcePair::generate();
+        let pkce_a = PkcePair::generate();
+        let pkce_b = PkcePair::generate();
+        assert_ne!(pkce_a.code_verifier, pkce_b.code_verifier);
+        assert_ne!(pkce_a.state, pkce_b.state);
+        assert!(pkce_a.code_verifier.len() >= 43);
         assert_eq!(
-            pkce.code_challenge,
-            compute_s256_challenge(&pkce.code_verifier)
+            pkce_a.code_challenge,
+            compute_s256_challenge(&pkce_a.code_verifier)
         );
 
         let listener = LoopbackAuthListener::bind().unwrap();
@@ -183,19 +257,65 @@ mod tests {
         assert!(redirect.starts_with("http://127.0.0.1:"));
         assert!(redirect.ends_with("/callback"));
 
-        let auth_url = build_authorize_url(&redirect, &pkce).unwrap();
+        let auth_url = build_authorize_url(&redirect, &pkce_a).unwrap();
         assert!(auth_url.contains("client_id=desktop"));
         assert!(auth_url.contains("code_challenge_method=S256"));
-        assert!(auth_url.contains(&format!("state={}", pkce.state)));
+        assert!(auth_url.contains(&format!("state={}", pkce_a.state)));
 
         let raw = format!(
             "GET /callback?code=auth_code_123&state={} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-            pkce.state
+            pkce_a.state
         );
         assert_eq!(
-            parse_callback_request(&raw, &pkce.state).unwrap(),
+            parse_callback_request(&raw, &pkce_a.state).unwrap(),
             "auth_code_123"
         );
         assert!(parse_callback_request(&raw, "wrong_state").is_err());
+    }
+
+    #[test]
+    fn loopback_ignores_favicon_and_preconnect_before_accepting_callback() {
+        let listener = LoopbackAuthListener::bind().unwrap();
+        let addr = listener.listener.local_addr().unwrap();
+        let state = "state_xyz_123";
+
+        let sender = std::thread::spawn(move || {
+            // 1. Empty preconnect
+            let _preconnect = TcpStream::connect(addr).unwrap();
+            drop(_preconnect);
+
+            // 2. Browser /favicon.ico probe
+            let mut fav = TcpStream::connect(addr).unwrap();
+            fav.write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                .unwrap();
+            let mut resp = [0u8; 256];
+            let n = fav.read(&mut resp).unwrap();
+            assert!(String::from_utf8_lossy(&resp[..n]).starts_with("HTTP/1.1 404"));
+
+            // 3. Real OIDC callback
+            let mut cb = TcpStream::connect(addr).unwrap();
+            let req = format!(
+                "GET /callback?code=good_code_999&state={state} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            );
+            cb.write_all(req.as_bytes()).unwrap();
+            let n = cb.read(&mut resp).unwrap();
+            assert!(String::from_utf8_lossy(&resp[..n]).starts_with("HTTP/1.1 200"));
+        });
+
+        let code = listener
+            .wait_for_code(state, Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(code, "good_code_999");
+        sender.join().unwrap();
+    }
+
+    #[test]
+    fn loopback_respects_cancel_flag() {
+        let listener = LoopbackAuthListener::bind().unwrap();
+        let cancel = AtomicBool::new(true);
+        let err = listener
+            .wait_for_code_cancellable("any", Duration::from_secs(5), &cancel)
+            .unwrap_err();
+        assert!(err.contains("取消"));
     }
 }

@@ -1,7 +1,8 @@
 use gateway_desktop::account::{
-    ACCOUNTS_ROOT, AccountBackend, AccountService, AccountSession, AccountSummary,
-    KeyCreateFetch, MemorySessionStore, ParsedLogin, ParsedRegister, RefreshFetch, ResendResponse,
-    SandboxAccountService, SessionStore, SummaryFetch, validate_external_url,
+    ACCOUNTS_ROOT, AccountBackend, AccountService, AccountSession, AccountSummary, AuthOrigin,
+    KeyCreateFetch, MemorySessionStore, OidcTokenFetch, ParsedLogin, ParsedRedeem, ParsedRegister,
+    RedeemFetch, RefreshFetch, ResendResponse, SandboxAccountService, SessionStore, SummaryFetch,
+    validate_external_url,
 };
 use gateway_desktop::desktop::{Client, Desktop};
 use std::collections::VecDeque;
@@ -11,6 +12,10 @@ use std::sync::{Arc, Mutex};
 struct MockState {
     summary_responses: VecDeque<Result<SummaryFetch, String>>,
     refresh_responses: VecDeque<Result<RefreshFetch, String>>,
+    oidc_refresh_responses: VecDeque<Result<OidcTokenFetch, String>>,
+    oidc_exchange_responses: VecDeque<Result<OidcTokenFetch, String>>,
+    userinfo_emails: VecDeque<Result<Option<String>, String>>,
+    redeem_responses: VecDeque<Result<RedeemFetch, String>>,
     key_create_responses: VecDeque<Result<KeyCreateFetch, String>>,
     register_responses: VecDeque<Result<ParsedRegister, String>>,
     login_responses: VecDeque<Result<ParsedLogin, String>>,
@@ -18,6 +23,8 @@ struct MockState {
     resend_responses: VecDeque<Result<ResendResponse, String>>,
     summary_tokens: Vec<String>,
     refresh_tokens: Vec<String>,
+    oidc_refresh_tokens: Vec<String>,
+    redeem_calls: Vec<(String, String)>,
     key_create_calls: Vec<(String, String)>,
 }
 
@@ -66,6 +73,45 @@ impl AccountBackend for MockBackend {
             .refresh_responses
             .pop_front()
             .expect("unexpected refresh call")
+    }
+
+    fn refresh_oidc(&self, refresh_token: &str) -> Result<OidcTokenFetch, String> {
+        let mut state = self.state();
+        state.oidc_refresh_tokens.push(refresh_token.to_owned());
+        state
+            .oidc_refresh_responses
+            .pop_front()
+            .expect("unexpected refresh_oidc call")
+    }
+
+    fn exchange_oidc_code(
+        &self,
+        _code: &str,
+        _redirect_uri: &str,
+        _code_verifier: &str,
+    ) -> Result<OidcTokenFetch, String> {
+        self.state()
+            .oidc_exchange_responses
+            .pop_front()
+            .expect("unexpected exchange_oidc_code call")
+    }
+
+    fn fetch_oidc_userinfo_email(&self, _access_token: &str) -> Result<Option<String>, String> {
+        self.state()
+            .userinfo_emails
+            .pop_front()
+            .expect("unexpected fetch_oidc_userinfo_email call")
+    }
+
+    fn redeem_cdk(&self, access_token: &str, code: &str) -> Result<RedeemFetch, String> {
+        let mut state = self.state();
+        state
+            .redeem_calls
+            .push((access_token.to_owned(), code.to_owned()));
+        state
+            .redeem_responses
+            .pop_front()
+            .expect("unexpected redeem_cdk call")
     }
 
     fn fetch_desktop_summary(
@@ -213,13 +259,20 @@ fn sandbox_one_click_auto_apply_targets_installed_unconfigured_clients_and_login
     assert!(signed_in.summary.as_ref().is_some_and(|s| s.signed_in));
 
     let outcome = account.auto_apply(&mut desktop, None).unwrap();
-    assert_eq!(outcome.applied.len(), 2);
+    assert_eq!(outcome.applied.len(), Client::COUNT);
     assert_eq!(outcome.applied[0].client, Client::Codex);
     assert_eq!(outcome.applied[0].state, "simulated");
     assert_eq!(outcome.applied[1].client, Client::Claude);
     assert_eq!(outcome.applied[1].state, "import");
+    assert_eq!(outcome.applied[2].client, Client::ClaudeCode);
+    assert_eq!(outcome.applied[2].state, "configured");
+    assert_eq!(outcome.applied[3].client, Client::Cursor);
+    assert_eq!(outcome.applied[3].state, "cursor_setup");
+    assert_eq!(outcome.applied[4].client, Client::OpenCode);
+    assert_eq!(outcome.applied[4].state, "configured");
 
     desktop.confirm_manual_import(Client::Claude).unwrap();
+    desktop.confirm_manual_import(Client::Cursor).unwrap();
 
     let nothing_left = account.auto_apply(&mut desktop, None).unwrap_err();
     assert_eq!(nothing_left, "当前没有需要自动配置的已安装客户端");
@@ -233,6 +286,7 @@ fn summary_and_key_create_refresh_once_on_401_and_persist_rotated_tokens() {
         access_token: "acc_1".into(),
         refresh_token: "ref_1".into(),
         email: "alice@example.com".into(),
+        auth_origin: AuthOrigin::Direct,
     });
 
     {
@@ -243,6 +297,7 @@ fn summary_and_key_create_refresh_once_on_401_and_persist_rotated_tokens() {
                 access_token: "acc_2".into(),
                 refresh_token: "ref_2".into(),
                 email: "alice@example.com".into(),
+                auth_origin: AuthOrigin::Direct,
             },
         )));
         s.summary_responses
@@ -259,6 +314,7 @@ fn summary_and_key_create_refresh_once_on_401_and_persist_rotated_tokens() {
             access_token: "acc_2".into(),
             refresh_token: "ref_2".into(),
             email: "alice@example.com".into(),
+            auth_origin: AuthOrigin::Direct,
         })
     );
     {
@@ -276,6 +332,7 @@ fn summary_and_key_create_refresh_once_on_401_and_persist_rotated_tokens() {
                 access_token: "acc_3".into(),
                 refresh_token: "ref_3".into(),
                 email: "alice@example.com".into(),
+                auth_origin: AuthOrigin::Direct,
             },
         )));
         s.key_create_responses
@@ -301,6 +358,7 @@ fn summary_and_key_create_refresh_once_on_401_and_persist_rotated_tokens() {
             access_token: "acc_3".into(),
             refresh_token: "ref_3".into(),
             email: "alice@example.com".into(),
+            auth_origin: AuthOrigin::Direct,
         })
     );
     {
@@ -336,6 +394,7 @@ fn refresh_unauthorized_clears_account_session_only_and_preserves_client_keys() 
         access_token: "acc_expired".into(),
         refresh_token: "ref_revoked".into(),
         email: "alice@example.com".into(),
+        auth_origin: AuthOrigin::Direct,
     });
     {
         let mut s = backend.state();
@@ -367,6 +426,7 @@ fn refresh_transient_5xx_preserves_account_session() {
         access_token: "acc_expired".into(),
         refresh_token: "ref_still_valid".into(),
         email: "alice@example.com".into(),
+        auth_origin: AuthOrigin::Direct,
     };
     let store = MemorySessionStore::with_session(initial_session.clone());
     {
@@ -389,6 +449,7 @@ fn summary_404_returns_degraded_basic_fallback_without_blocking() {
         access_token: "acc_ok".into(),
         refresh_token: "ref_ok".into(),
         email: "basic@example.com".into(),
+        auth_origin: AuthOrigin::Direct,
     });
     backend.state().summary_responses.push_back(Ok(
         SummaryFetch::NotFoundFallback(AccountSummary::basic_fallback("basic@example.com")),
@@ -426,6 +487,7 @@ fn relay_download_auto_issues_and_caches_key_when_signed_in_and_local_key_missin
             access_token: "acc_stale".into(),
             refresh_token: "ref_valid".into(),
             email: "alice@example.com".into(),
+            auth_origin: AuthOrigin::Direct,
         })
         .unwrap();
     {
@@ -437,6 +499,7 @@ fn relay_download_auto_issues_and_caches_key_when_signed_in_and_local_key_missin
                 access_token: "acc_fresh".into(),
                 refresh_token: "ref_fresh".into(),
                 email: "alice@example.com".into(),
+                auth_origin: AuthOrigin::Direct,
             },
         )));
         s.key_create_responses
@@ -492,6 +555,7 @@ fn auto_apply_none_preserves_partial_success_when_one_client_fails() {
         access_token: "acc_ok".into(),
         refresh_token: "ref_ok".into(),
         email: "partial@example.com".into(),
+        auth_origin: AuthOrigin::Direct,
     });
 
     {
@@ -500,6 +564,12 @@ fn auto_apply_none_preserves_partial_success_when_one_client_fails() {
             .push_back(Ok(KeyCreateFetch::Created("kvx_codex_partial_1111".into())));
         s.key_create_responses
             .push_back(Err("Claude 配额暂不可用".into()));
+        s.key_create_responses
+            .push_back(Ok(KeyCreateFetch::Created("kvx_cc_partial_2222".into())));
+        s.key_create_responses
+            .push_back(Ok(KeyCreateFetch::Created("kvx_cur_partial_3333".into())));
+        s.key_create_responses
+            .push_back(Ok(KeyCreateFetch::Created("kvx_oc_partial_4444".into())));
         s.summary_responses.push_back(Ok(SummaryFetch::Ok(
             trial_summary("partial@example.com", true),
         )));
@@ -507,7 +577,7 @@ fn auto_apply_none_preserves_partial_success_when_one_client_fails() {
 
     let service = AccountService::new(backend.clone(), store);
     let outcome = service.auto_apply(&mut desktop, None).unwrap();
-    assert_eq!(outcome.applied.len(), 2);
+    assert_eq!(outcome.applied.len(), Client::COUNT);
     assert_eq!(outcome.applied[0].client, Client::Codex);
     assert_eq!(outcome.applied[0].state, "simulated");
     assert_eq!(outcome.applied[1].client, Client::Claude);
@@ -521,6 +591,8 @@ fn auto_apply_none_preserves_partial_success_when_one_client_fails() {
     let status = desktop.status();
     assert!(status.clients[0].configured);
     assert!(!status.clients[1].configured);
+    assert!(status.clients[Client::ClaudeCode.index()].configured);
+    assert!(status.clients[Client::OpenCode.index()].configured);
 
     backend
         .state()
@@ -538,6 +610,12 @@ fn auto_apply_none_preserves_partial_success_when_one_client_fails() {
             .push_back(Err("Codex 签发失败".into()));
         s.key_create_responses
             .push_back(Err("Claude 签发失败".into()));
+        s.key_create_responses
+            .push_back(Err("ClaudeCode 签发失败".into()));
+        s.key_create_responses
+            .push_back(Err("Cursor 签发失败".into()));
+        s.key_create_responses
+            .push_back(Err("OpenCode 签发失败".into()));
     }
     let all_failed = service.auto_apply(&mut fresh_desktop, None).unwrap_err();
     assert!(all_failed.contains("Codex 签发失败"));
@@ -585,6 +663,7 @@ fn double_401_stops_after_single_refresh_retry_without_looping() {
         access_token: "acc_1".into(),
         refresh_token: "ref_1".into(),
         email: "loop@example.com".into(),
+        auth_origin: AuthOrigin::Direct,
     });
     {
         let mut s = backend.state();
@@ -594,6 +673,7 @@ fn double_401_stops_after_single_refresh_retry_without_looping() {
                 access_token: "acc_2".into(),
                 refresh_token: "ref_2".into(),
                 email: "loop@example.com".into(),
+                auth_origin: AuthOrigin::Direct,
             },
         )));
         s.summary_responses.push_back(Ok(SummaryFetch::Unauthorized));
@@ -617,6 +697,7 @@ fn double_401_stops_after_single_refresh_retry_without_looping() {
                 access_token: "acc_3".into(),
                 refresh_token: "ref_3".into(),
                 email: "loop@example.com".into(),
+                auth_origin: AuthOrigin::Direct,
             },
         )));
         s.key_create_responses
@@ -673,6 +754,7 @@ fn refresh_once_after_logout_does_not_call_refresh_or_resurrect_session() {
                 access_token: "acc_resurrected".into(),
                 refresh_token: "ref_resurrected".into(),
                 email: "ghost@example.com".into(),
+                auth_origin: AuthOrigin::Direct,
             }))
         }
         fn fetch_desktop_summary(&self, _: &str, _: &str) -> Result<SummaryFetch, String> {
@@ -688,6 +770,7 @@ fn refresh_once_after_logout_does_not_call_refresh_or_resurrect_session() {
         access_token: "acc_old".into(),
         refresh_token: "ref_old".into(),
         email: "ghost@example.com".into(),
+        auth_origin: AuthOrigin::Direct,
     });
     let refresh_calls = Arc::new(AtomicUsize::new(0));
     let service_a = AccountService::new(
@@ -729,6 +812,7 @@ fn refresh_once_after_logout_does_not_call_refresh_or_resurrect_session() {
                 access_token: "acc_resurrected".into(),
                 refresh_token: "ref_resurrected".into(),
                 email: "ghost@example.com".into(),
+                auth_origin: AuthOrigin::Direct,
             }))
         }
         fn fetch_desktop_summary(&self, _: &str, _: &str) -> Result<SummaryFetch, String> {
@@ -745,6 +829,7 @@ fn refresh_once_after_logout_does_not_call_refresh_or_resurrect_session() {
         access_token: "acc_inflight".into(),
         refresh_token: "ref_inflight".into(),
         email: "ghost@example.com".into(),
+        auth_origin: AuthOrigin::Direct,
     });
     let service_b = Arc::new(AccountService::new(
         BarrierRefreshBackend {
@@ -766,4 +851,75 @@ fn refresh_once_after_logout_does_not_call_refresh_or_resurrect_session() {
     assert!(!summary_b.signed_in);
     assert_eq!(summary_b.workspace_mode, "signed_out");
     assert_eq!(store_b.read_session().unwrap(), None);
+}
+
+#[test]
+fn oidc_session_resolves_email_via_userinfo_and_refreshes_via_oauth_token_not_v1_auth() {
+    let backend = MockBackend::default();
+    let store = MemorySessionStore::default();
+    {
+        let mut s = backend.state();
+        s.oidc_exchange_responses.push_back(Ok(OidcTokenFetch::Tokens {
+            access_token: "oidc_acc_1".into(),
+            refresh_token: "oidc_ref_1".into(),
+        }));
+        s.userinfo_emails
+            .push_back(Ok(Some("oidc-user@korvexor.cn".into())));
+        s.summary_responses.push_back(Ok(SummaryFetch::Ok(
+            trial_summary("oidc-user@korvexor.cn", false),
+        )));
+    }
+
+    let service = AccountService::new(backend.clone(), store.clone());
+    let summary = service
+        .complete_oidc_exchange("code_1", "http://127.0.0.1:4321/callback", "verifier_1")
+        .unwrap();
+    assert!(summary.signed_in);
+    assert_eq!(summary.email.as_deref(), Some("oidc-user@korvexor.cn"));
+
+    let saved = store.read_session().unwrap().unwrap();
+    assert_eq!(saved.auth_origin, AuthOrigin::Oidc);
+    assert_eq!(saved.email, "oidc-user@korvexor.cn");
+
+    // On 401 during CDK redeem, OIDC session MUST refresh via `refresh_oidc`, never `refresh`.
+    {
+        let mut s = backend.state();
+        s.redeem_responses.push_back(Ok(RedeemFetch::Unauthorized));
+        s.oidc_refresh_responses
+            .push_back(Ok(OidcTokenFetch::Tokens {
+                access_token: "oidc_acc_2".into(),
+                refresh_token: "oidc_ref_2".into(),
+            }));
+        s.redeem_responses
+            .push_back(Ok(RedeemFetch::Redeemed(ParsedRedeem {
+                effect: "ACTIVATED".into(),
+                duration_days: 30,
+                current_period_end: Some("2027-02-01T00:00:00Z".into()),
+                plan_display_name: Some("Pro 专业版".into()),
+                code_prefix: Some("KVX-TEST".into()),
+                target_tier: Some("pro".into()),
+            })));
+        s.summary_responses.push_back(Ok(SummaryFetch::Ok(
+            trial_summary("oidc-user@korvexor.cn", false),
+        )));
+    }
+
+    let redeemed = service.redeem_cdk(" ｋｖｘ－ｔｅｓｔ－０００１ ").unwrap();
+    assert_eq!(redeemed.effect, "ACTIVATED");
+    assert_eq!(redeemed.duration_days, 30);
+    assert_eq!(redeemed.summary.tier.as_deref(), Some("pro"));
+    assert_eq!(
+        store.read_session().unwrap().unwrap().auth_origin,
+        AuthOrigin::Oidc
+    );
+    let s = backend.state();
+    assert!(s.refresh_tokens.is_empty(), "OIDC must not call /v1/auth/refresh");
+    assert_eq!(s.oidc_refresh_tokens, vec!["oidc_ref_1"]);
+    assert_eq!(
+        s.redeem_calls,
+        vec![
+            ("oidc_acc_1".to_owned(), "KVX-TEST-0001".to_owned()),
+            ("oidc_acc_2".to_owned(), "KVX-TEST-0001".to_owned()),
+        ]
+    );
 }

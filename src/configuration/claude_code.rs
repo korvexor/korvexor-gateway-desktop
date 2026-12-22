@@ -60,7 +60,7 @@ fn read_journal(path: &Path) -> Result<Option<Journal>, String> {
 
 fn write_journal(path: &Path, journal: &Journal) -> Result<(), String> {
     let bytes = serde_json::to_vec(journal).map_err(|_| "无法记录 Claude Code 配置事务")?;
-    atomic_write(path, &bytes)
+    atomic_write_secret(path, &bytes)
 }
 
 fn env_str<'a>(root: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, String> {

@@ -58,7 +58,7 @@ fn read_journal(path: &Path) -> Result<Option<Journal>, String> {
 
 fn write_journal(path: &Path, journal: &Journal) -> Result<(), String> {
     let bytes = serde_json::to_vec(journal).map_err(|_| "无法记录 OpenCode 配置事务")?;
-    atomic_write(path, &bytes)
+    atomic_write_secret(path, &bytes)
 }
 
 fn korvexor_provider_object(base_url: &str) -> Value {

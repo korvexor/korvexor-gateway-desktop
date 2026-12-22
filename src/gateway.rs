@@ -161,6 +161,40 @@ pub fn evaluate_inference(protocol: Protocol, status: u16, body: &[u8]) -> Resul
     Ok(())
 }
 
+pub fn build_inference_probe_request(
+    protocol: Protocol,
+    model: &str,
+) -> (&'static str, serde_json::Value) {
+    match protocol {
+        Protocol::Responses => (
+            "/v1/responses",
+            serde_json::json!({
+                "model": model,
+                "input": "Reply with OK.",
+                "max_output_tokens": 64,
+                "store": false,
+            }),
+        ),
+        Protocol::Messages => (
+            "/v1/messages",
+            serde_json::json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "Reply with OK."}],
+                "max_tokens": 128,
+            }),
+        ),
+        Protocol::ChatCompletions => (
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "Reply with OK."}],
+                "max_tokens": 128,
+                "stream": false,
+            }),
+        ),
+    }
+}
+
 #[cfg(all(
     feature = "live",
     any(windows, target_os = "macos"),
@@ -176,34 +210,7 @@ pub(crate) fn test_inference(
 
     validate_key(key)?;
     let http = gateway_http(Duration::from_secs(30)).map_err(|_| "无法初始化 Gateway 连接")?;
-    let (path, body) = match protocol {
-        Protocol::Responses => (
-            "/v1/responses",
-            serde_json::json!({
-                "model": model,
-                "input": "Reply with OK.",
-                "max_output_tokens": 64,
-                "store": false,
-            }),
-        ),
-        Protocol::Messages => (
-            "/v1/messages",
-            serde_json::json!({
-                "model": model,
-                "messages": [{"role": "user", "content": "Reply with OK."}],
-                "max_tokens": 64,
-            }),
-        ),
-        Protocol::ChatCompletions => (
-            "/v1/chat/completions",
-            serde_json::json!({
-                "model": model,
-                "messages": [{"role": "user", "content": "Reply with OK."}],
-                "max_tokens": 64,
-                "stream": false,
-            }),
-        ),
-    };
+    let (path, body) = build_inference_probe_request(protocol, model);
     let mut request = http
         .post(format!("{GATEWAY_ROOT}{path}"))
         .bearer_auth(key)

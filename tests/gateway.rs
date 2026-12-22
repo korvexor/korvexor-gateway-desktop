@@ -110,3 +110,24 @@ fn an_inference_check_requires_a_protocol_specific_model_reply() {
     assert!(evaluate_inference(Protocol::Responses, 200, br#"{"data":[]}"#).is_err());
     assert!(evaluate_inference(Protocol::Messages, 401, b"NO_SECRET").is_err());
 }
+
+#[test]
+fn inference_probe_requests_allocate_reasoning_headroom_for_messages_and_chat() {
+    use gateway_desktop::gateway::build_inference_probe_request;
+
+    let (resp_path, resp_body) =
+        build_inference_probe_request(Protocol::Responses, "korvexor/auto");
+    assert_eq!(resp_path, "/v1/responses");
+    assert_eq!(resp_body["max_output_tokens"], 64);
+
+    let (msg_path, msg_body) =
+        build_inference_probe_request(Protocol::Messages, "korvexor/claude-auto");
+    assert_eq!(msg_path, "/v1/messages");
+    assert_eq!(msg_body["max_tokens"], 128);
+
+    let (chat_path, chat_body) =
+        build_inference_probe_request(Protocol::ChatCompletions, "korvexor/auto");
+    assert_eq!(chat_path, "/v1/chat/completions");
+    assert_eq!(chat_body["max_tokens"], 128);
+    assert_eq!(chat_body["stream"], false);
+}

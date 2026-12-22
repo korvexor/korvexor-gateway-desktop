@@ -28,23 +28,40 @@ impl Palette {
     pub const ACCENT_SOFT: Color32 = Color32::from_rgb(0xec, 0xfe, 0xff);
     pub const ACCENT_SOFT_HOVER: Color32 = Color32::from_rgb(0xcf, 0xfa, 0xfe);
     pub const ACCENT_BORDER: Color32 = Color32::from_rgb(0xa5, 0xf3, 0xfc);
+    pub const ACCENT_BORDER_STRONG: Color32 = Color32::from_rgb(0x67, 0xe8, 0xf9);
     pub const ACCENT_INK: Color32 = Color32::from_rgb(0x15, 0x5e, 0x75);
 
     pub const OK_BG: Color32 = Color32::from_rgb(0xec, 0xfd, 0xf5);
     pub const OK_INK: Color32 = Color32::from_rgb(0x04, 0x78, 0x57);
+    pub const OK_DOT: Color32 = Color32::from_rgb(0x10, 0xb9, 0x81);
     pub const OK_BORDER: Color32 = Color32::from_rgb(0xa7, 0xf3, 0xd0);
 
     pub const WARN_BG: Color32 = Color32::from_rgb(0xff, 0xfb, 0xeb);
     pub const WARN_INK: Color32 = Color32::from_rgb(0xb4, 0x53, 0x09);
     pub const WARN_SUB: Color32 = Color32::from_rgb(0x92, 0x40, 0x0e);
+    pub const WARN_DOT: Color32 = Color32::from_rgb(0xf5, 0x9e, 0x0b);
     pub const WARN_BORDER: Color32 = Color32::from_rgb(0xfd, 0xe6, 0x8a);
 
     pub const ERR_BG: Color32 = Color32::from_rgb(0xfe, 0xf2, 0xf2);
     pub const ERR_INK: Color32 = Color32::from_rgb(0xb9, 0x1c, 0x1c);
     pub const ERR_BORDER: Color32 = Color32::from_rgb(0xfe, 0xca, 0xca);
 
+    pub const CODE_BG: Color32 = Color32::from_rgb(0xf1, 0xf5, 0xf9);
+    pub const CODE_BORDER: Color32 = Color32::from_rgb(0xcb, 0xd5, 0xe1);
+    pub const HERO_TINT: Color32 = Color32::from_rgb(0xf0, 0xfd, 0xfa);
+
     pub const CLOSE_HOVER: Color32 = Color32::from_rgb(0xdc, 0x26, 0x26);
-    pub const SCRIM: Color32 = Color32::from_rgba_premultiplied(6, 10, 18, 107);
+    pub const SCRIM: Color32 = Color32::from_rgba_premultiplied(6, 10, 18, 112);
+}
+
+pub struct Metrics;
+
+impl Metrics {
+    pub const CARD_RADIUS: u8 = 10;
+    pub const BUTTON_RADIUS: u8 = 7;
+    pub const PILL_RADIUS: u8 = 12;
+    pub const HEADER_HEIGHT: f32 = 54.0;
+    pub const STATUS_BAR_HEIGHT: f32 = 28.0;
 }
 
 pub fn configure_visuals(ctx: &egui::Context) {

@@ -31,6 +31,7 @@ pub const CONSOLE_ROOT: &str = "https://console.korvexor.cn";
 pub const CONSOLE_API_ROOT: &str = "https://console-api.korvexor.cn";
 pub const WEBSITE_ROOT: &str = "https://www.korvexor.com";
 pub const UPGRADE_URL: &str = "https://console.korvexor.cn/plan";
+pub const REDEEM_URL: &str = "https://console.korvexor.cn/redeem";
 pub const BIND_PROVIDER_URL: &str = "https://console.korvexor.cn/models";
 
 const DEFAULT_RETRY_AFTER_SECONDS: u64 = 60;
@@ -40,17 +41,43 @@ const ALLOWED_EXTERNAL_HOSTS: &[&str] = &[
     "accounts.korvexor.cn",
 ];
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthOrigin {
+    #[default]
+    Direct,
+    Oidc,
+}
+
+impl AuthOrigin {
+    pub fn as_storage(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Oidc => "oidc",
+        }
+    }
+
+    pub fn from_storage(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "oidc" => Self::Oidc,
+            _ => Self::Direct,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct AccountSession {
     pub access_token: String,
     pub refresh_token: String,
     pub email: String,
+    pub auth_origin: AuthOrigin,
 }
 
 impl fmt::Debug for AccountSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AccountSession")
             .field("email", &self.email)
+            .field("auth_origin", &self.auth_origin)
             .field("access_token", &"[REDACTED]")
             .field("refresh_token", &"[REDACTED]")
             .finish()
@@ -80,8 +107,20 @@ pub struct AccountSummary {
     pub saved_pct_30d: f64,
     pub console_url: String,
     pub upgrade_url: String,
+    #[serde(default = "default_redeem_url")]
+    pub redeem_url: String,
+    #[serde(default)]
+    pub cdk_purchase_url: Option<String>,
+    #[serde(default)]
+    pub subscription_plan_name: Option<String>,
+    #[serde(default)]
+    pub subscription_ends_at: Option<String>,
     pub bind_provider_url: String,
     pub degraded: bool,
+}
+
+fn default_redeem_url() -> String {
+    REDEEM_URL.into()
 }
 
 impl AccountSummary {
@@ -108,6 +147,10 @@ impl AccountSummary {
             saved_pct_30d: 0.0,
             console_url: CONSOLE_ROOT.into(),
             upgrade_url: UPGRADE_URL.into(),
+            redeem_url: REDEEM_URL.into(),
+            cdk_purchase_url: resolve_cdk_purchase_url(None),
+            subscription_plan_name: None,
+            subscription_ends_at: None,
             bind_provider_url: BIND_PROVIDER_URL.into(),
             degraded: false,
         }
@@ -121,6 +164,65 @@ impl AccountSummary {
             workspace_mode: "basic".into(),
             degraded: true,
             ..Self::signed_out()
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedRedeem {
+    pub effect: String,
+    pub duration_days: i32,
+    pub current_period_end: Option<String>,
+    pub plan_display_name: Option<String>,
+    pub code_prefix: Option<String>,
+    pub target_tier: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RedeemOutcome {
+    pub effect: String,
+    pub duration_days: i32,
+    pub current_period_end: Option<String>,
+    pub plan_display_name: Option<String>,
+    pub code_prefix: Option<String>,
+    pub summary: AccountSummary,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RedeemFetch {
+    Redeemed(ParsedRedeem),
+    Unauthorized,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubscriptionSnapshot {
+    pub plan_display_name: Option<String>,
+    pub target_tier: Option<String>,
+    pub ends_at: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SubscriptionFetch {
+    Ok(SubscriptionSnapshot),
+    Unauthorized,
+    Unavailable,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum OidcTokenFetch {
+    Tokens {
+        access_token: String,
+        refresh_token: String,
+    },
+    Unauthorized,
+}
+
+impl fmt::Debug for OidcTokenFetch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tokens { .. } => write!(f, "Tokens([REDACTED])"),
+            Self::Unauthorized => write!(f, "Unauthorized"),
         }
     }
 }
@@ -261,6 +363,35 @@ pub fn validate_verify_code(raw: &str) -> Result<String, String> {
     Ok(code.to_owned())
 }
 
+/// Normalizes a pasted CDK code matching the Console `redeem-code-card.tsx` rules:
+/// full-width ASCII -> half-width, ideographic space -> space, unicode dashes -> `-`, trimmed & uppercased.
+pub fn normalize_cdk_code(raw: &str) -> String {
+    let converted: String = raw
+        .chars()
+        .map(|ch| match ch {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch),
+            '\u{3000}' => ' ',
+            '\u{2010}'..='\u{2015}' | '\u{2212}' | '\u{FE58}' | '\u{FE63}' => '-',
+            other => other,
+        })
+        .collect();
+    converted.trim().to_ascii_uppercase()
+}
+
+pub fn validate_cdk_code(raw: &str) -> Result<String, String> {
+    let code = normalize_cdk_code(raw);
+    if code.is_empty() {
+        return Err("请输入 CDK 兑换码".into());
+    }
+    if code.len() > 128 {
+        return Err("兑换码长度不能超过 128 位".into());
+    }
+    if !code.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("兑换码格式无效，请检查是否包含空格或特殊字符".into());
+    }
+    Ok(code)
+}
+
 pub fn validate_external_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
@@ -281,6 +412,54 @@ pub fn validate_external_url(raw: &str) -> Result<String, String> {
         return Err("仅允许打开受信任的 Korvexor 域链接".into());
     }
     Ok(parsed.into())
+}
+
+/// Validates a runtime-configurable CDK purchase URL (supports future external store domains
+/// while keeping `validate_external_url` strictly locked to first-party Korvexor hosts).
+pub fn validate_purchase_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("购买链接格式无效".into());
+    }
+    let parsed = Url::parse(trimmed).map_err(|_| "购买链接格式无效".to_string())?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+    {
+        return Err("购买链接仅支持标准 HTTPS 地址".into());
+    }
+    match parsed.host() {
+        Some(url::Host::Domain(domain)) => {
+            let lower = domain.to_ascii_lowercase();
+            if lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || !lower.contains('.')
+            {
+                return Err("购买链接必须是公网 HTTPS 域名".into());
+            }
+            Ok(parsed.into())
+        }
+        _ => Err("购买链接必须是公网 HTTPS 域名".into()),
+    }
+}
+
+pub fn resolve_cdk_purchase_url(server_link: Option<&str>) -> Option<String> {
+    if let Some(url) = server_link.and_then(|raw| validate_purchase_url(raw).ok()) {
+        return Some(url);
+    }
+    if let Ok(env_val) = std::env::var("KORVEXOR_CDK_PURCHASE_URL")
+        && let Ok(url) = validate_purchase_url(&env_val)
+    {
+        return Some(url);
+    }
+    option_env!("KORVEXOR_CDK_PURCHASE_URL")
+        .and_then(|raw| validate_purchase_url(raw).ok())
 }
 
 #[derive(Default)]
@@ -547,6 +726,7 @@ fn extract_auth_session(fallback_email: &str, payload: &Value) -> Option<Account
         access_token: access_token.to_owned(),
         refresh_token: refresh_token.to_owned(),
         email: resolve_auth_email(fallback_email, payload),
+        auth_origin: AuthOrigin::Direct,
     })
 }
 
@@ -895,6 +1075,15 @@ pub fn parse_summary_response(
             links.and_then(|l| non_empty_str(l, &["upgradeUrl", "upgrade_url"])),
             UPGRADE_URL,
         ),
+        redeem_url: sanitize_link(
+            links.and_then(|l| non_empty_str(l, &["redeemUrl", "redeem_url"])),
+            REDEEM_URL,
+        ),
+        cdk_purchase_url: resolve_cdk_purchase_url(
+            links.and_then(|l| non_empty_str(l, &["cdkPurchaseUrl", "cdk_purchase_url"])),
+        ),
+        subscription_plan_name: None,
+        subscription_ends_at: None,
         bind_provider_url: sanitize_link(
             links.and_then(|l| non_empty_str(l, &["bindProviderUrl", "bind_provider_url"])),
             BIND_PROVIDER_URL,
@@ -903,6 +1092,176 @@ pub fn parse_summary_response(
     };
 
     Ok(SummaryFetch::Ok(summary))
+}
+
+pub fn parse_redeem_response(status: u16, body: &[u8]) -> Result<RedeemFetch, String> {
+    if status == 401 {
+        return Ok(RedeemFetch::Unauthorized);
+    }
+    let root = serde_json::from_slice::<Value>(body).ok();
+    let meta = extract_error_meta(root.as_ref());
+
+    if status == 403 {
+        return Err(
+            "当前账号无权在该工作区兑换套餐（需要工作区管理员权限），请联系管理员或切换个人工作区"
+                .into(),
+        );
+    }
+    if status == 429 {
+        return Err(meta
+            .message
+            .unwrap_or_else(|| "兑换请求过于频繁，请稍后再试".into()));
+    }
+    if matches!(status, 200 | 201) {
+        let Some(root) = root else {
+            return Err("CDK 兑换响应格式无效".into());
+        };
+        let data = unwrap_data(&root);
+        let redeem = data.get("redeem").filter(|v| v.is_object()).unwrap_or(data);
+        let subscription = data.get("subscription").filter(|v| v.is_object());
+        let effect = non_empty_str(redeem, &["effect"])
+            .unwrap_or("ACTIVATED")
+            .to_owned();
+        let duration_days = u64_field(redeem, &["durationDays", "duration_days"])
+            .unwrap_or(0)
+            .min(i32::MAX as u64) as i32;
+        let current_period_end = non_empty_str(
+            redeem,
+            &["currentPeriodEnd", "current_period_end"],
+        )
+        .or_else(|| {
+            subscription
+                .and_then(|s| s.get("active"))
+                .and_then(|a| non_empty_str(a, &["endsAt", "ends_at"]))
+        })
+        .map(str::to_owned);
+        let plan_display_name =
+            non_empty_str(redeem, &["planDisplayName", "plan_display_name"]).map(str::to_owned);
+        let code_prefix =
+            non_empty_str(redeem, &["codePrefix", "code_prefix"]).map(str::to_owned);
+        let target_tier = subscription
+            .and_then(|s| s.get("entitlements"))
+            .and_then(|e| non_empty_str(e, &["targetTier", "target_tier"]))
+            .map(str::to_owned);
+        return Ok(RedeemFetch::Redeemed(ParsedRedeem {
+            effect,
+            duration_days,
+            current_period_end,
+            plan_display_name,
+            code_prefix,
+            target_tier,
+        }));
+    }
+
+    Err(meta
+        .message
+        .unwrap_or_else(|| format!("CDK 兑换失败（HTTP {status}）")))
+}
+
+pub fn parse_subscription_response(status: u16, body: &[u8]) -> Result<SubscriptionFetch, String> {
+    if status == 401 {
+        return Ok(SubscriptionFetch::Unauthorized);
+    }
+    if matches!(status, 403 | 404) {
+        return Ok(SubscriptionFetch::Unavailable);
+    }
+    if status != 200 {
+        return Ok(SubscriptionFetch::Unavailable);
+    }
+    let Ok(root) = serde_json::from_slice::<Value>(body) else {
+        return Ok(SubscriptionFetch::Unavailable);
+    };
+    let data = unwrap_data(&root);
+    let active = data.get("active").filter(|v| v.is_object());
+    let entitlements = data.get("entitlements").filter(|v| v.is_object());
+    let target_tier = entitlements
+        .and_then(|e| non_empty_str(e, &["targetTier", "target_tier"]))
+        .map(str::to_owned);
+    let plan_display_name = active
+        .and_then(|a| non_empty_str(a, &["displayName", "display_name", "skuCode", "sku_code"]))
+        .map(str::to_owned);
+    let ends_at = active
+        .and_then(|a| non_empty_str(a, &["endsAt", "ends_at"]))
+        .map(str::to_owned);
+    Ok(SubscriptionFetch::Ok(SubscriptionSnapshot {
+        plan_display_name,
+        target_tier,
+        ends_at,
+    }))
+}
+
+pub fn parse_oidc_token_response(status: u16, body: &[u8]) -> Result<OidcTokenFetch, String> {
+    if matches!(status, 401 | 403) {
+        return Ok(OidcTokenFetch::Unauthorized);
+    }
+    let root = serde_json::from_slice::<Value>(body).ok();
+    let meta = extract_error_meta(root.as_ref());
+    if status == 400
+        && meta
+            .code
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("invalid_grant"))
+    {
+        return Ok(OidcTokenFetch::Unauthorized);
+    }
+    if status == 429 {
+        return Err(meta
+            .message
+            .unwrap_or_else(|| "浏览器登录交换令牌过于频繁，请稍后再试".into()));
+    }
+    if matches!(status, 200 | 201) {
+        let Some(root) = root else {
+            return Err("OIDC 令牌响应格式无效".into());
+        };
+        let payload = unwrap_data(&root);
+        let access_token = non_empty_str(payload, &["access_token", "accessToken"])
+            .filter(|t| is_valid_token(t))
+            .ok_or_else(|| "OIDC 响应缺少有效 access_token".to_string())?;
+        let refresh_token = non_empty_str(payload, &["refresh_token", "refreshToken"])
+            .filter(|t| is_valid_token(t))
+            .ok_or_else(|| "OIDC 响应缺少有效 refresh_token".to_string())?;
+        return Ok(OidcTokenFetch::Tokens {
+            access_token: access_token.to_owned(),
+            refresh_token: refresh_token.to_owned(),
+        });
+    }
+    Err(meta
+        .message
+        .unwrap_or_else(|| format!("浏览器登录交换令牌失败（HTTP {status}）")))
+}
+
+pub fn parse_userinfo_email(status: u16, body: &[u8]) -> Result<Option<String>, String> {
+    if status != 200 {
+        return Ok(None);
+    }
+    let Ok(root) = serde_json::from_slice::<Value>(body) else {
+        return Ok(None);
+    };
+    let payload = unwrap_data(&root);
+    Ok(non_empty_str(payload, &["email"]).map(str::to_owned))
+}
+
+pub fn format_redeem_message(redeem: &ParsedRedeem) -> String {
+    let plan = redeem
+        .plan_display_name
+        .as_deref()
+        .or(redeem.target_tier.as_deref())
+        .unwrap_or("已升级套餐");
+    let verb = match redeem.effect.trim().to_ascii_uppercase().as_str() {
+        "EXTENDED" => "已续期",
+        "UPGRADED" | "UPGRADE" => "已升级",
+        _ => "已激活",
+    };
+    let mut parts = vec![format!("CDK {verb}：{plan}")];
+    if redeem.duration_days > 0 {
+        parts.push(format!("有效期 +{} 天", redeem.duration_days));
+    }
+    if let Some(end) = redeem.current_period_end.as_deref()
+        && !end.trim().is_empty()
+    {
+        parts.push(format!("到期时间 {}", end.trim()));
+    }
+    parts.join(" · ")
 }
 
 pub fn parse_key_create_response(status: u16, body: &[u8]) -> Result<KeyCreateFetch, String> {
@@ -1048,6 +1407,7 @@ mod tests {
                 access_token: "acc_flat_1".into(),
                 refresh_token: "ref_flat_1".into(),
                 email: "alice@example.com".into(),
+                auth_origin: AuthOrigin::Direct,
             })
         );
 
@@ -1192,6 +1552,7 @@ mod tests {
                 access_token: "acc_v1".into(),
                 refresh_token: "ref_v1".into(),
                 email: "verified@example.com".into(),
+                auth_origin: AuthOrigin::Direct,
             }
         );
 
@@ -1202,6 +1563,7 @@ mod tests {
                 access_token: "acc_v2".into(),
                 refresh_token: "ref_v2".into(),
                 email: "fallback@example.com".into(),
+                auth_origin: AuthOrigin::Direct,
             }
         );
 
@@ -1245,6 +1607,7 @@ mod tests {
                 access_token: "acc_new".into(),
                 refresh_token: "ref_new".into(),
                 email: "alice@example.com".into(),
+                auth_origin: AuthOrigin::Direct,
             })
         );
         let refreshed_debug = format!("{refreshed:?}");
@@ -1260,6 +1623,7 @@ mod tests {
                 access_token: "acc_env".into(),
                 refresh_token: "ref_env".into(),
                 email: "alice@example.com".into(),
+                auth_origin: AuthOrigin::Direct,
             })
         );
 
@@ -1303,6 +1667,7 @@ mod tests {
                 access_token: "acc_login".into(),
                 refresh_token: "ref_login".into(),
                 email: "alice@example.com".into(),
+                auth_origin: AuthOrigin::Direct,
             })
         );
 
@@ -1641,11 +2006,100 @@ mod tests {
             access_token: "super_secret_access_token".into(),
             refresh_token: "super_secret_refresh_token".into(),
             email: "alice@example.com".into(),
+            auth_origin: AuthOrigin::Direct,
         };
         let session_debug = format!("{session:?}");
         assert!(session_debug.contains("alice@example.com"));
         assert!(!session_debug.contains("super_secret_access_token"));
         assert!(!session_debug.contains("super_secret_refresh_token"));
         assert!(session_debug.contains("[REDACTED]"));
+    }
+
+    // Group 8: CDK normalization, redemption, purchase URLs & OIDC tokens
+    #[test]
+    fn normalizes_and_validates_cdk_codes_and_purchase_urls() {
+        assert_eq!(
+            normalize_cdk_code("　ｋｖｘ—１２３４－ａｂｃｄ　"),
+            "KVX-1234-ABCD"
+        );
+        assert_eq!(
+            validate_cdk_code(" kvx–abcd–efgh ").unwrap(),
+            "KVX-ABCD-EFGH"
+        );
+        assert!(validate_cdk_code("   ").is_err());
+        assert!(validate_cdk_code("KVX 1234").is_err());
+
+        assert_eq!(
+            validate_purchase_url("https://shop.partner.example.com/cdk?ref=desktop").unwrap(),
+            "https://shop.partner.example.com/cdk?ref=desktop"
+        );
+        for bad in [
+            "",
+            "http://shop.partner.example.com/cdk",
+            "https://localhost/cdk",
+            "https://127.0.0.1/cdk",
+            "https://shop.partner.example.com:8443/cdk",
+            "https://user:pass@shop.partner.example.com/cdk",
+            "https://intranet/cdk",
+        ] {
+            assert!(
+                validate_purchase_url(bad).is_err(),
+                "expected purchase URL to be rejected: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_enveloped_cdk_redeem_403_subscription_and_oidc_tokens() {
+        let enveloped = r#"{
+            "code": 0,
+            "message": "ok",
+            "data": {
+                "subscription": {
+                    "active": { "endsAt": "2027-02-01T00:00:00Z" },
+                    "entitlements": { "targetTier": "pro" }
+                },
+                "redeem": {
+                    "effect": "UPGRADED",
+                    "durationDays": 30,
+                    "currentPeriodEnd": "2027-02-01T00:00:00Z",
+                    "planDisplayName": "Pro 专业版",
+                    "codePrefix": "KVX-PRO"
+                }
+            }
+        }"#
+        .as_bytes();
+        let RedeemFetch::Redeemed(parsed) = parse_redeem_response(200, enveloped).unwrap() else {
+            panic!("expected Redeemed");
+        };
+        assert_eq!(parsed.effect, "UPGRADED");
+        assert_eq!(parsed.duration_days, 30);
+        assert_eq!(parsed.plan_display_name.as_deref(), Some("Pro 专业版"));
+        assert_eq!(parsed.target_tier.as_deref(), Some("pro"));
+        assert!(format_redeem_message(&parsed).contains("已升级"));
+
+        assert_eq!(
+            parse_redeem_response(401, b"").unwrap(),
+            RedeemFetch::Unauthorized
+        );
+        let forbidden = parse_redeem_response(403, br#"{"message":"Permission denied"}"#).unwrap_err();
+        assert!(forbidden.contains("管理员"));
+
+        let oidc_body = br#"{"access_token":"oidc_acc","refresh_token":"oidc_ref","token_type":"Bearer","expires_in":3600}"#;
+        assert_eq!(
+            parse_oidc_token_response(200, oidc_body).unwrap(),
+            OidcTokenFetch::Tokens {
+                access_token: "oidc_acc".into(),
+                refresh_token: "oidc_ref".into(),
+            }
+        );
+        assert_eq!(
+            parse_oidc_token_response(400, br#"{"error":"invalid_grant"}"#).unwrap(),
+            OidcTokenFetch::Unauthorized
+        );
+        assert_eq!(
+            parse_userinfo_email(200, br#"{"sub":"u1","email":"sso@korvexor.cn"}"#).unwrap(),
+            Some("sso@korvexor.cn".into())
+        );
     }
 }

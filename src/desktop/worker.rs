@@ -1,10 +1,13 @@
 use crate::account::{
-    AccountSummary, AutoApplyOutcome, LoginResponse, RegisterResponse, ResendResponse,
+    AccountSummary, AutoApplyOutcome, LoginResponse, RedeemOutcome, RegisterResponse,
+    ResendResponse,
 };
 use crate::desktop::account_service::AccountRuntime;
 use crate::desktop::installer_jobs::{InstallProgress, InstallerJobs};
 use crate::desktop::paths;
-use crate::desktop::updater::{InstallOutcome, UpdateCancel, UpdateProgress, UpdateRuntime, UpdateStatus};
+use crate::desktop::updater::{
+    InstallOutcome, UpdateCancel, UpdateProgress, UpdateRuntime, UpdateStatus,
+};
 use crate::desktop::{Action, Client, Desktop, Status};
 use crate::ui::model::{ClientOperation, WEBSITE_URL};
 use std::path::PathBuf;
@@ -65,9 +68,22 @@ pub enum WorkerCommand {
         email: String,
         password: String,
     },
+    StartOidcLogin,
+    CancelOidcLogin,
+    RedeemCdk {
+        code: String,
+    },
     Logout,
     AutoApply {
         client: Option<Client>,
+    },
+    RunAllDiagnostics,
+    LoadCursorSetupKey,
+    OpenConfigDir {
+        client: Client,
+    },
+    LaunchClient {
+        client: Client,
     },
     HydrateInstallers,
     PrepareInstaller {
@@ -88,6 +104,9 @@ pub enum WorkerCommand {
     },
     CancelUpdate,
     OpenAccountLink {
+        url: String,
+    },
+    OpenPurchaseLink {
         url: String,
     },
     OpenDownload {
@@ -122,12 +141,29 @@ pub enum AppEvent {
         result: Result<Box<LoginResponse>, String>,
         status: Option<Status>,
     },
+    OidcLoggedIn {
+        result: Result<Box<AccountSummary>, String>,
+        status: Option<Status>,
+    },
+    CdkRedeemed {
+        result: Result<Box<RedeemOutcome>, String>,
+    },
     LoggedOut(Result<Box<AccountSummary>, String>),
     AutoApplied {
         client: Option<Client>,
         result: Result<Box<AutoApplyOutcome>, String>,
         status: Option<Status>,
         summary: Option<Box<AccountSummary>>,
+    },
+    DiagnosticClientFinished {
+        client: Client,
+        result: Result<Action, String>,
+    },
+    DiagnosticsAllFinished {
+        status: Option<Status>,
+    },
+    CursorSetupKeyLoaded {
+        result: Result<Option<String>, String>,
     },
     InstallerHydrated {
         client: Client,
@@ -170,6 +206,7 @@ pub struct Worker {
     installers: InstallerJobs,
     updater: UpdateRuntime,
     update_cancel: UpdateCancel,
+    oidc_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     activity: AppActivity,
     installed_executable: Option<PathBuf>,
     tx: mpsc::Sender<AppEvent>,
@@ -189,6 +226,7 @@ impl Worker {
             installers: InstallerJobs::new(),
             updater: UpdateRuntime::new(),
             update_cancel: UpdateCancel::new(),
+            oidc_cancel: Arc::new(Mutex::new(None)),
             activity: AppActivity::new(),
             installed_executable,
             tx,
@@ -374,6 +412,57 @@ impl Worker {
                 });
             }
 
+            WorkerCommand::StartOidcLogin => {
+                let cancel_flag = Arc::new(AtomicBool::new(false));
+                if let Ok(mut slot) = self.oidc_cancel.lock()
+                    && let Some(prev) = slot.replace(Arc::clone(&cancel_flag))
+                {
+                    prev.store(true, Ordering::Release);
+                }
+                let desktop = Arc::clone(&self.desktop);
+                let account = self.account.clone();
+                let oidc_cancel_slot = Arc::clone(&self.oidc_cancel);
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let result = account
+                        .login_with_oidc(&desktop, &cancel_flag)
+                        .map(Box::new);
+                    if let Ok(mut slot) = oidc_cancel_slot.lock()
+                        && slot
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, &cancel_flag))
+                    {
+                        *slot = None;
+                    }
+                    let status = if result.is_ok() {
+                        desktop.lock().ok().map(|d| d.status())
+                    } else {
+                        None
+                    };
+                    Self::emit(&tx, &ctx, AppEvent::OidcLoggedIn { result, status });
+                });
+            }
+
+            WorkerCommand::CancelOidcLogin => {
+                if let Ok(mut slot) = self.oidc_cancel.lock()
+                    && let Some(flag) = slot.take()
+                {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+
+            WorkerCommand::RedeemCdk { code } => {
+                let desktop = Arc::clone(&self.desktop);
+                let account = self.account.clone();
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let result = account.redeem_cdk(&desktop, &code).map(Box::new);
+                    Self::emit(&tx, &ctx, AppEvent::CdkRedeemed { result });
+                });
+            }
+
             WorkerCommand::Logout => {
                 let desktop = Arc::clone(&self.desktop);
                 let account = self.account.clone();
@@ -424,6 +513,113 @@ impl Worker {
                 });
             }
 
+            WorkerCommand::RunAllDiagnostics => {
+                let guard = match self.activity.begin() {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        Self::emit(
+                            &self.tx,
+                            &self.ctx,
+                            AppEvent::DiagnosticsAllFinished { status: None },
+                        );
+                        return;
+                    }
+                };
+                let desktop = Arc::clone(&self.desktop);
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let targets: Vec<Client> = desktop
+                        .lock()
+                        .ok()
+                        .map(|d| {
+                            d.status()
+                                .clients
+                                .into_iter()
+                                .filter(|c| c.key_mask.is_some())
+                                .map(|c| c.client)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for client in targets {
+                        let result = match desktop.lock() {
+                            Ok(mut service) => service.test_inference(client),
+                            Err(_) => Err("桌面服务不可用".into()),
+                        };
+                        Self::emit(
+                            &tx,
+                            &ctx,
+                            AppEvent::DiagnosticClientFinished { client, result },
+                        );
+                    }
+                    let status = desktop.lock().ok().map(|d| d.status());
+                    drop(guard);
+                    Self::emit(&tx, &ctx, AppEvent::DiagnosticsAllFinished { status });
+                });
+            }
+
+            WorkerCommand::LoadCursorSetupKey => {
+                let desktop = Arc::clone(&self.desktop);
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let result = desktop
+                        .lock()
+                        .map_err(|_| "桌面服务不可用".to_string())
+                        .and_then(|d| d.active_key_for_guided_setup(Client::Cursor));
+                    Self::emit(&tx, &ctx, AppEvent::CursorSetupKeyLoaded { result });
+                });
+            }
+
+            WorkerCommand::OpenConfigDir { client } => {
+                let desktop = Arc::clone(&self.desktop);
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let result = desktop
+                        .lock()
+                        .map_err(|_| "桌面服务不可用".to_string())
+                        .and_then(|d| d.config_dir_for_client(client))
+                        .and_then(|dir| {
+                            let target = if dir.exists() {
+                                dir
+                            } else {
+                                dir.parent().unwrap_or(&dir).to_path_buf()
+                            };
+                            open::that_detached(&target)
+                                .map_err(|_| "无法打开配置目录".to_string())
+                        });
+                    Self::emit(
+                        &tx,
+                        &ctx,
+                        AppEvent::ExternalLinkOpened {
+                            client: Some(client),
+                            result,
+                        },
+                    );
+                });
+            }
+
+            WorkerCommand::LaunchClient { client } => {
+                let desktop = Arc::clone(&self.desktop);
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let result = desktop
+                        .lock()
+                        .map_err(|_| "桌面服务不可用".to_string())
+                        .and_then(|d| d.launch_client(client));
+                    Self::emit(
+                        &tx,
+                        &ctx,
+                        AppEvent::ExternalLinkOpened {
+                            client: Some(client),
+                            result,
+                        },
+                    );
+                });
+            }
+
             WorkerCommand::HydrateInstallers => {
                 let desktop = Arc::clone(&self.desktop);
                 let installers = self.installers.clone();
@@ -435,7 +631,10 @@ impl Worker {
                         return;
                     }
                     let downloads = paths::download_dir().ok();
-                    for client in [Client::Codex, Client::Claude] {
+                    for client in Client::ALL
+                        .into_iter()
+                        .filter(|c| c.supports_relay_installer())
+                    {
                         if let Ok(progress) = installers.progress(downloads.as_deref(), client) {
                             Self::emit(
                                 &tx,
@@ -618,6 +817,22 @@ impl Worker {
                 let ctx = self.ctx.clone();
                 std::thread::spawn(move || {
                     let result = AccountRuntime::open_account_link(&url);
+                    Self::emit(
+                        &tx,
+                        &ctx,
+                        AppEvent::ExternalLinkOpened {
+                            client: None,
+                            result,
+                        },
+                    );
+                });
+            }
+
+            WorkerCommand::OpenPurchaseLink { url } => {
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let result = AccountRuntime::open_purchase_link(&url);
                     Self::emit(
                         &tx,
                         &ctx,

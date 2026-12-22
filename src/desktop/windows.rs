@@ -1,6 +1,7 @@
 use super::Client;
 use crate::process_output::bounded_output;
 use std::ffi::OsStr;
+use std::fs;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
@@ -17,6 +18,11 @@ const MIN_CLAUDE_VERSION: PackageVersion = (4, 16336, 0, 0);
 const MISSING_CLIENT_ERROR: &str = "未找到支持的官方 MSIX 客户端";
 
 type PackageVersion = (u16, u16, u16, u16);
+
+pub(super) struct Detection {
+    pub(super) version: String,
+    pub(super) desktop_app_installed: bool,
+}
 
 #[repr(C)]
 struct PackageId {
@@ -58,6 +64,7 @@ fn known_families(client: Client) -> &'static [&'static str] {
             "OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0",
         ],
         Client::Claude => &["Claude_pzs8sxrjxfjjc"],
+        Client::ClaudeCode | Client::Cursor | Client::OpenCode => &[],
     }
 }
 
@@ -191,6 +198,163 @@ fn select_version(client: Client, family_versions: &[Vec<PackageVersion>]) -> Re
     Ok(format!("{major}.{minor}.{build}.{revision}"))
 }
 
+fn detect_msix_version(client: Client) -> Result<String, String> {
+    let family_versions: Vec<Vec<PackageVersion>> = known_families(client)
+        .iter()
+        .map(|family| {
+            package_full_names(family)
+                .into_iter()
+                .filter(|name| package_has_install_path(name))
+                .filter_map(|name| package_version(&name))
+                .collect()
+        })
+        .collect();
+    select_version(client, &family_versions)
+}
+
+fn env_dir(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+fn find_on_path(names: &[&str]) -> Option<PathBuf> {
+    let path_env = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_env) {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn extract_semver(raw: &str) -> Option<String> {
+    for token in raw.split(|c: char| c.is_whitespace() || c == '(' || c == ')' || c == ',') {
+        let cleaned = token.trim_start_matches('v').trim();
+        let mut parts = cleaned.split('.');
+        if let (Some(maj), Some(min)) = (parts.next(), parts.next())
+            && !maj.is_empty()
+            && maj.chars().all(|c| c.is_ascii_digit())
+            && !min.is_empty()
+            && min.chars().all(|c| c.is_ascii_digit())
+        {
+            return Some(cleaned.to_owned());
+        }
+    }
+    None
+}
+
+fn run_cli_version(executable: &Path) -> Option<String> {
+    let ext = executable
+        .extension()
+        .and_then(OsStr::to_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut cmd = if ext == "cmd" || ext == "bat" {
+        let mut c = Command::new("cmd.exe");
+        c.args(["/C"]).arg(executable).arg("--version");
+        c
+    } else if ext == "ps1" {
+        let mut c = Command::new("powershell.exe");
+        c.args(["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(executable)
+            .arg("--version");
+        c
+    } else {
+        let mut c = Command::new(executable);
+        c.arg("--version");
+        c
+    };
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let output = bounded_output(&mut cmd, Duration::from_secs(4))
+        .ok()
+        .filter(|out| out.status.success())?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    extract_semver(&stdout).or_else(|| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        extract_semver(&stderr)
+    })
+}
+
+fn read_package_json_version(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    json.get("version")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+}
+
+fn find_bundled_codex_cli(local_app_data: &Path) -> Option<PathBuf> {
+    let bin_root = local_app_data.join("OpenAI").join("Codex").join("bin");
+    let entries = fs::read_dir(&bin_root).ok()?;
+    for entry in entries.flatten() {
+        let candidate = entry.path().join("codex.exe");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn find_cursor_exe(home: &Path) -> Option<PathBuf> {
+    let local = env_dir("LOCALAPPDATA").unwrap_or_else(|| home.join("AppData").join("Local"));
+    let program_files = env_dir("ProgramFiles").unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    let candidates = [
+        local.join("Programs").join("cursor").join("Cursor.exe"),
+        program_files.join("Cursor").join("Cursor.exe"),
+    ];
+    for candidate in candidates {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    find_on_path(&["cursor.exe", "cursor.cmd"])
+}
+
+fn find_opencode_desktop_exe(home: &Path) -> Option<PathBuf> {
+    let local = env_dir("LOCALAPPDATA").unwrap_or_else(|| home.join("AppData").join("Local"));
+    let candidates = [
+        local
+            .join("Programs")
+            .join("@opencode-aidesktop")
+            .join("OpenCode.exe"),
+        local.join("Programs").join("OpenCode").join("OpenCode.exe"),
+    ];
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+fn find_opencode_cli(home: &Path) -> Option<PathBuf> {
+    if let Some(found) = find_on_path(&["opencode.exe", "opencode.cmd", "opencode.ps1"]) {
+        return Some(found);
+    }
+    let roaming = env_dir("APPDATA").unwrap_or_else(|| home.join("AppData").join("Roaming"));
+    let candidates = [
+        home.join(".opencode").join("bin").join("opencode.exe"),
+        home.join(".bun").join("bin").join("opencode.exe"),
+        home.join("scoop").join("shims").join("opencode.exe"),
+        roaming.join("npm").join("opencode.cmd"),
+    ];
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+fn find_claude_code_cli(home: &Path) -> Option<PathBuf> {
+    if let Some(found) = find_on_path(&["claude.exe", "claude.cmd"]) {
+        return Some(found);
+    }
+    let roaming = env_dir("APPDATA").unwrap_or_else(|| home.join("AppData").join("Roaming"));
+    let candidates = [
+        home.join(".local").join("bin").join("claude.exe"),
+        roaming.join("npm").join("claude.cmd"),
+    ];
+    candidates.into_iter().find(|path| path.is_file())
+}
+
 fn run_restart(client: Client) -> Result<(), String> {
     let windows = std::env::var_os("SystemRoot").ok_or("无法定位 Windows 系统目录")?;
     let powershell = PathBuf::from(windows).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
@@ -250,22 +414,109 @@ fn run_restart(client: Client) -> Result<(), String> {
     )
 }
 
-pub(super) fn installed_version(_home: &Path, client: Client) -> Result<String, String> {
-    let family_versions: Vec<Vec<PackageVersion>> = known_families(client)
-        .iter()
-        .map(|family| {
-            package_full_names(family)
-                .into_iter()
-                .filter(|name| package_has_install_path(name))
-                .filter_map(|name| package_version(&name))
-                .collect()
-        })
-        .collect();
-    select_version(client, &family_versions)
+pub(super) fn detect(home: &Path, client: Client) -> Result<Detection, String> {
+    match client {
+        Client::Codex => {
+            if let Ok(version) = detect_msix_version(Client::Codex) {
+                return Ok(Detection {
+                    version,
+                    desktop_app_installed: true,
+                });
+            }
+            let local =
+                env_dir("LOCALAPPDATA").unwrap_or_else(|| home.join("AppData").join("Local"));
+            let roaming = env_dir("APPDATA").unwrap_or_else(|| home.join("AppData").join("Roaming"));
+            let cli = find_on_path(&["codex.exe", "codex.cmd"])
+                .or_else(|| find_bundled_codex_cli(&local))
+                .or_else(|| {
+                    let npm = roaming.join("npm").join("codex.cmd");
+                    npm.is_file().then_some(npm)
+                });
+            if let Some(bin) = cli {
+                let version = run_cli_version(&bin).unwrap_or_else(|| "CLI".into());
+                return Ok(Detection {
+                    version,
+                    desktop_app_installed: false,
+                });
+            }
+            Err(MISSING_CLIENT_ERROR.into())
+        }
+        Client::Claude => {
+            let version = detect_msix_version(Client::Claude)?;
+            Ok(Detection {
+                version,
+                desktop_app_installed: true,
+            })
+        }
+        Client::ClaudeCode => {
+            let bin = find_claude_code_cli(home).ok_or_else(|| "未检测到 Claude Code CLI".to_string())?;
+            let version = run_cli_version(&bin).unwrap_or_else(|| "CLI".into());
+            Ok(Detection {
+                version,
+                desktop_app_installed: false,
+            })
+        }
+        Client::Cursor => {
+            let exe = find_cursor_exe(home).ok_or_else(|| "未检测到 Cursor IDE".to_string())?;
+            let pkg_version = exe
+                .parent()
+                .and_then(|dir| read_package_json_version(&dir.join("resources").join("app").join("package.json")));
+            let version = pkg_version.unwrap_or_else(|| "Installed".into());
+            Ok(Detection {
+                version,
+                desktop_app_installed: true,
+            })
+        }
+        Client::OpenCode => {
+            let cli = find_opencode_cli(home);
+            let desktop = find_opencode_desktop_exe(home);
+            if let Some(bin) = cli {
+                let version = run_cli_version(&bin).unwrap_or_else(|| "CLI".into());
+                return Ok(Detection {
+                    version,
+                    desktop_app_installed: desktop.is_some(),
+                });
+            }
+            if let Some(exe) = desktop {
+                let pkg_version = exe
+                    .parent()
+                    .and_then(|dir| read_package_json_version(&dir.join("resources").join("app").join("package.json")));
+                return Ok(Detection {
+                    version: pkg_version.unwrap_or_else(|| "Desktop".into()),
+                    desktop_app_installed: true,
+                });
+            }
+            Err("未检测到 OpenCode CLI 或桌面端".into())
+        }
+    }
 }
 
 pub(super) fn reopen(_home: &Path, client: Client) -> Result<(), String> {
+    if !client.supports_restart() {
+        return Ok(());
+    }
     run_restart(client)
+}
+
+pub(super) fn launch_client(home: &Path, client: Client) -> Result<(), String> {
+    match client {
+        Client::Cursor => {
+            let exe = find_cursor_exe(home).ok_or_else(|| "未检测到 Cursor IDE".to_string())?;
+            Command::new(exe)
+                .spawn()
+                .map(|_| ())
+                .map_err(|_| "无法启动 Cursor IDE".to_string())
+        }
+        Client::OpenCode => {
+            let exe =
+                find_opencode_desktop_exe(home).ok_or_else(|| "未检测到 OpenCode 桌面端".to_string())?;
+            Command::new(exe)
+                .spawn()
+                .map(|_| ())
+                .map_err(|_| "无法启动 OpenCode 桌面端".to_string())
+        }
+        _ => Err("该客户端请直接从终端或开始菜单启动".into()),
+    }
 }
 
 #[cfg(test)]
@@ -332,5 +583,13 @@ mod tests {
     #[test]
     fn missing_package_family_returns_empty_without_shelling_out() {
         assert!(package_full_names("Korvexor.Nonexistent_2p2nqsd0c76g0").is_empty());
+    }
+
+    #[test]
+    fn semver_extractor_parses_cli_version_lines() {
+        assert_eq!(extract_semver("codex-cli 0.179.0-alpha.5.1"), Some("0.179.0-alpha.5.1".into()));
+        assert_eq!(extract_semver("2.1.354 (Claude Code)"), Some("2.1.354".into()));
+        assert_eq!(extract_semver("v1.15.13"), Some("1.15.13".into()));
+        assert_eq!(extract_semver("no version here"), None);
     }
 }

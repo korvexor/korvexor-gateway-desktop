@@ -5,12 +5,13 @@
 ))]
 use crate::account::LiveAccountService;
 #[cfg(feature = "desktop")]
-use crate::account::validate_external_url;
+use crate::account::{validate_external_url, validate_purchase_url};
 use crate::account::{
-    AccountSummary, AutoApplyOutcome, LoginResponse, RegisterResponse, ResendResponse,
-    SandboxAccountService,
+    AccountSummary, AutoApplyOutcome, LoginResponse, RedeemOutcome, RegisterResponse,
+    ResendResponse, SandboxAccountService,
 };
 use crate::desktop::{Client, Desktop};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
@@ -74,6 +75,12 @@ pub fn open_account_link(url: &str) -> Result<(), String> {
     open::that_detached(valid).map_err(|_| "无法打开链接".into())
 }
 
+#[cfg(feature = "desktop")]
+pub fn open_purchase_link(url: &str) -> Result<(), String> {
+    let valid = validate_purchase_url(url)?;
+    open::that_detached(valid).map_err(|_| "无法打开购买链接".into())
+}
+
 impl AccountRuntime {
     pub fn new() -> Self {
         Self::default()
@@ -121,6 +128,48 @@ impl AccountRuntime {
     ) -> Result<LoginResponse, String> {
         let sandbox = is_sandbox(desktop)?;
         dispatch!(self, sandbox, login(email, password))
+    }
+
+    pub fn login_with_oidc(
+        &self,
+        desktop: &Arc<Mutex<Desktop>>,
+        cancel: &AtomicBool,
+    ) -> Result<AccountSummary, String> {
+        let sandbox = is_sandbox(desktop)?;
+        if sandbox {
+            return self
+                .sandbox
+                .complete_oidc_exchange("sandbox-code", "http://127.0.0.1/callback", "sandbox");
+        }
+        #[cfg(all(
+            feature = "live",
+            any(windows, target_os = "macos"),
+            not(debug_assertions)
+        ))]
+        {
+            return self.live.login_with_oidc(cancel, |url| {
+                open::that_detached(url).map_err(|_| "无法打开系统浏览器完成登录".to_string())
+            });
+        }
+        #[cfg(not(all(
+            feature = "live",
+            any(windows, target_os = "macos"),
+            not(debug_assertions)
+        )))]
+        {
+            let _ = cancel;
+            self.sandbox
+                .complete_oidc_exchange("sandbox-code", "http://127.0.0.1/callback", "sandbox")
+        }
+    }
+
+    pub fn redeem_cdk(
+        &self,
+        desktop: &Arc<Mutex<Desktop>>,
+        code: &str,
+    ) -> Result<RedeemOutcome, String> {
+        let sandbox = is_sandbox(desktop)?;
+        dispatch!(self, sandbox, redeem_cdk(code))
     }
 
     pub fn logout(&self, desktop: &Arc<Mutex<Desktop>>) -> Result<AccountSummary, String> {
@@ -179,6 +228,11 @@ impl AccountRuntime {
     pub fn open_account_link(url: &str) -> Result<(), String> {
         open_account_link(url)
     }
+
+    #[cfg(feature = "desktop")]
+    pub fn open_purchase_link(url: &str) -> Result<(), String> {
+        open_purchase_link(url)
+    }
 }
 
 #[cfg(test)]
@@ -234,6 +288,27 @@ mod tests {
         let signed_out = runtime.logout(&desktop).expect("logout should succeed");
         assert!(!signed_out.signed_in);
         assert_eq!(signed_out.workspace_mode, "signed_out");
+    }
+
+    #[test]
+    fn sandbox_oidc_login_and_cdk_redemption_flow() {
+        let runtime = AccountRuntime::new();
+        let desktop = sandbox_desktop();
+        let cancel = AtomicBool::new(false);
+
+        let summary = runtime
+            .login_with_oidc(&desktop, &cancel)
+            .expect("sandbox OIDC login should succeed");
+        assert!(summary.signed_in);
+        assert_eq!(summary.email.as_deref(), Some("sandbox-sso@korvexor.cn"));
+
+        let redeemed = runtime
+            .redeem_cdk(&desktop, " ｋｖｘ－ｓａｎｄｂｏｘ－ｐｒｏ ")
+            .expect("sandbox CDK redeem should succeed");
+        assert_eq!(redeemed.effect, "ACTIVATED");
+        assert_eq!(redeemed.duration_days, 30);
+        assert_eq!(redeemed.summary.tier.as_deref(), Some("pro"));
+        assert!(redeemed.message.contains("Pro 专业版"));
     }
 
     #[test]

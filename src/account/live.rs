@@ -1,8 +1,10 @@
 use super::{
-    ACCOUNTS_ROOT, CONSOLE_API_ROOT, AccountSession, KeyCreateFetch, ParsedLogin, ParsedRegister,
-    RefreshFetch, ResendResponse, SummaryFetch, is_valid_token, parse_key_create_response,
-    parse_login_response, parse_refresh_response, parse_register_response, parse_resend_response,
-    parse_summary_response, parse_verify_confirm_response,
+    ACCOUNTS_ROOT, CONSOLE_API_ROOT, AccountSession, KeyCreateFetch, OidcTokenFetch, ParsedLogin,
+    ParsedRegister, RedeemFetch, RefreshFetch, ResendResponse, SubscriptionFetch, SummaryFetch,
+    is_valid_token, oidc::OIDC_CLIENT_ID, parse_key_create_response, parse_login_response,
+    parse_oidc_token_response, parse_redeem_response, parse_refresh_response,
+    parse_register_response, parse_resend_response, parse_subscription_response,
+    parse_summary_response, parse_userinfo_email, parse_verify_confirm_response,
 };
 use serde_json::json;
 use std::io::Read;
@@ -77,6 +79,25 @@ fn send_json(
     read_bounded_response(service, response)
 }
 
+fn send_form(
+    service: &str,
+    url: &str,
+    params: &[(&str, &str)],
+) -> Result<(u16, Vec<u8>), String> {
+    let http = account_http()?;
+    let encoded: String = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(params.iter().copied())
+        .finish();
+    let response = http
+        .post(url)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .header("Accept", "application/json")
+        .body(encoded)
+        .send()
+        .map_err(|error| map_transport_error(service, &error))?;
+    read_bounded_response(service, response)
+}
+
 fn get_bearer(service: &str, url: &str, access_token: &str) -> Result<(u16, Vec<u8>), String> {
     let http = account_http()?;
     let response = http
@@ -139,6 +160,52 @@ pub fn refresh(email: &str, refresh_token: &str) -> Result<RefreshFetch, String>
     parse_refresh_response(email, status, &body)
 }
 
+pub fn exchange_oidc_code(
+    code: &str,
+    redirect_uri: &str,
+    code_verifier: &str,
+) -> Result<OidcTokenFetch, String> {
+    let url = format!("{ACCOUNTS_ROOT}/oauth/token");
+    let (status, body) = send_form(
+        "Korvexor 账号服务",
+        &url,
+        &[
+            ("grant_type", "authorization_code"),
+            ("client_id", OIDC_CLIENT_ID),
+            ("code", code),
+            ("redirect_uri", redirect_uri),
+            ("code_verifier", code_verifier),
+        ],
+    )?;
+    parse_oidc_token_response(status, &body)
+}
+
+pub fn refresh_oidc(refresh_token: &str) -> Result<OidcTokenFetch, String> {
+    if !is_valid_token(refresh_token) {
+        return Ok(OidcTokenFetch::Unauthorized);
+    }
+    let url = format!("{ACCOUNTS_ROOT}/oauth/token");
+    let (status, body) = send_form(
+        "Korvexor 账号服务",
+        &url,
+        &[
+            ("grant_type", "refresh_token"),
+            ("client_id", OIDC_CLIENT_ID),
+            ("refresh_token", refresh_token),
+        ],
+    )?;
+    parse_oidc_token_response(status, &body)
+}
+
+pub fn fetch_oidc_userinfo_email(access_token: &str) -> Result<Option<String>, String> {
+    if !is_valid_token(access_token) {
+        return Ok(None);
+    }
+    let url = format!("{ACCOUNTS_ROOT}/oauth/userinfo");
+    let (status, body) = get_bearer("Korvexor 账号服务", &url, access_token)?;
+    parse_userinfo_email(status, &body)
+}
+
 pub fn fetch_desktop_summary(email: &str, access_token: &str) -> Result<SummaryFetch, String> {
     if !is_valid_token(access_token) {
         return Ok(SummaryFetch::Unauthorized);
@@ -146,6 +213,25 @@ pub fn fetch_desktop_summary(email: &str, access_token: &str) -> Result<SummaryF
     let url = format!("{CONSOLE_API_ROOT}/v1/desktop/summary");
     let (status, body) = get_bearer("Korvexor 控制台服务", &url, access_token)?;
     parse_summary_response(email, status, &body)
+}
+
+pub fn fetch_subscription(access_token: &str) -> Result<SubscriptionFetch, String> {
+    if !is_valid_token(access_token) {
+        return Ok(SubscriptionFetch::Unauthorized);
+    }
+    let url = format!("{CONSOLE_API_ROOT}/v1/subscription");
+    let (status, body) = get_bearer("Korvexor 控制台服务", &url, access_token)?;
+    parse_subscription_response(status, &body)
+}
+
+pub fn redeem_cdk(access_token: &str, code: &str) -> Result<RedeemFetch, String> {
+    if !is_valid_token(access_token) {
+        return Ok(RedeemFetch::Unauthorized);
+    }
+    let url = format!("{CONSOLE_API_ROOT}/v1/subscription/redeem");
+    let payload = json!({ "code": code });
+    let (status, body) = send_json("Korvexor 控制台服务", &url, Some(access_token), &payload)?;
+    parse_redeem_response(status, &body)
 }
 
 pub fn create_desktop_api_key(access_token: &str, label: &str) -> Result<KeyCreateFetch, String> {

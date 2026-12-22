@@ -196,6 +196,38 @@ impl GatewayApp {
                 }
             }
 
+            AppEvent::OidcLoggedIn { result, status } => {
+                if let Some(status) = status {
+                    self.model.apply_status(status);
+                }
+                match result {
+                    Ok(summary) => self.model.apply_oidc_login_success(*summary),
+                    Err(error) => self.model.apply_oidc_login_error(error),
+                }
+            }
+
+            AppEvent::CdkRedeemed { result } => match result {
+                Ok(outcome) => self.model.apply_cdk_redeem_success(*outcome),
+                Err(error) => self.model.apply_cdk_redeem_error(error),
+            },
+
+            AppEvent::DiagnosticClientFinished { client, result } => {
+                self.model.record_diagnostic_result(client, result);
+            }
+
+            AppEvent::DiagnosticsAllFinished { status } => {
+                self.model.finish_all_diagnostics(status);
+            }
+
+            AppEvent::CursorSetupKeyLoaded { result } => {
+                if let Some(ActiveDialog::CursorSetup(dialog)) = &mut self.model.active_dialog {
+                    match result {
+                        Ok(key) => dialog.raw_key = key,
+                        Err(error) => dialog.error = error,
+                    }
+                }
+            }
+
             AppEvent::LoggedOut(result) => match result {
                 Ok(summary) => self.model.apply_logout_success(*summary),
                 Err(error) => self.model.apply_account_error(error),
@@ -387,6 +419,7 @@ impl GatewayApp {
                     Some(ActiveDialog::Account(dialog)) => dialog.error = error,
                     Some(ActiveDialog::KeyEditor(editor)) => editor.error = error,
                     Some(ActiveDialog::ClientStatus(dialog)) => dialog.detail = error,
+                    Some(ActiveDialog::CursorSetup(dialog)) => dialog.error = error,
                     None => {
                         self.model.global_status = error;
                         self.model.global_status_error = true;
@@ -985,9 +1018,20 @@ impl GatewayApp {
                 OnboardingIntent::OpenAccountLogin => {
                     self.model.open_account_dialog(AccountPanel::Login);
                 }
+                OnboardingIntent::StartOidcLogin => {
+                    self.model.begin_oidc_login();
+                    self.worker.dispatch(WorkerCommand::StartOidcLogin);
+                }
+                OnboardingIntent::OpenPlanCdk => {
+                    self.model.active_tab = crate::ui::model::WorkspaceTab::PlanCdk;
+                }
                 OnboardingIntent::AutoApplyAll => self.start_auto_apply(None),
                 OnboardingIntent::OpenExternal(url) => {
                     self.worker.dispatch(WorkerCommand::OpenAccountLink { url });
+                }
+                OnboardingIntent::OpenPurchase(url) => {
+                    self.worker
+                        .dispatch(WorkerCommand::OpenPurchaseLink { url });
                 }
                 OnboardingIntent::RefreshAccount => self.start_account_refresh(false),
             }
@@ -2089,6 +2133,52 @@ impl GatewayApp {
                                     ctx.copy_text(path.clone());
                                     dialog.copied = true;
                                 }
+                            }
+                        });
+                    }
+
+                    Some(ActiveDialog::CursorSetup(dialog)) => {
+                        ui.label(
+                            RichText::new("Cursor 配置引导")
+                                .size(16.0)
+                                .strong()
+                                .color(Palette::INK),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(format!("Base URL: {}", dialog.guide.base_url))
+                                .monospace()
+                                .size(12.5)
+                                .color(Palette::INK_SUB),
+                        );
+                        for step in &dialog.guide.checklist {
+                            ui.label(RichText::new(*step).size(12.0).color(Palette::MUTED));
+                        }
+                        if !dialog.error.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(&dialog.error)
+                                    .size(12.5)
+                                    .color(Palette::ERR_INK),
+                            );
+                        }
+                        ui.add_space(12.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add_enabled_ui(!busy, |ui| {
+                                    primary_button(ui, "我已完成配置", Some(vec2(0.0, 32.0)), 13.0)
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                action = Some(DialogAction::ConfirmImport(Client::Cursor));
+                            }
+                            if ui
+                                .add_enabled_ui(!busy, |ui| quiet_button(ui, "关闭", 13.0))
+                                .inner
+                                .clicked()
+                            {
+                                action = Some(DialogAction::Close);
                             }
                         });
                     }

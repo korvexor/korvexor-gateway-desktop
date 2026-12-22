@@ -61,6 +61,40 @@ fn messages_accepts_the_auto_alias_from_the_gateway_catalog() {
     assert_eq!(verified.state, "verified");
 }
 #[test]
+fn chat_completions_accepts_auto_and_validates_choice_text() {
+    use gateway_desktop::gateway::evaluate_inference;
+
+    assert_eq!(
+        choose_model(
+            Protocol::ChatCompletions,
+            &["korvexor/auto", "korvexor/gpt-5.4"]
+        )
+        .unwrap(),
+        "korvexor/auto"
+    );
+    assert!(
+        evaluate_inference(
+            Protocol::ChatCompletions,
+            200,
+            br#"{"choices":[{"message":{"role":"assistant","content":"OK"}}]}"#
+        )
+        .is_ok()
+    );
+    assert!(
+        evaluate_inference(
+            Protocol::ChatCompletions,
+            200,
+            br#"{"choices":[{"message":{"role":"assistant","content":""}}]}"#
+        )
+        .is_err()
+    );
+    assert!(
+        evaluate_inference(Protocol::ChatCompletions, 402, b"{}")
+            .unwrap_err()
+            .contains("402")
+    );
+}
+#[test]
 fn an_inference_check_requires_a_protocol_specific_model_reply() {
     use gateway_desktop::gateway::evaluate_inference;
     assert!(evaluate_inference(Protocol::Responses, 200,

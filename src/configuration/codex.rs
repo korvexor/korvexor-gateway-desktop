@@ -1,10 +1,11 @@
-use crate::gateway::{AUTO_MODEL, CLAUDE_AUTO_MODEL, CODEX_CATALOG_PATH};
+use super::{
+    atomic_write, atomic_write_when, checked_path, durable_remove, operation_lock, read,
+};
+use crate::gateway::{AUTO_MODEL, CODEX_CATALOG_PATH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::fs::File;
+use std::path::Path;
 use toml_edit::{DocumentMut, Item, Table, TableLike, Value, value};
 
 const PROVIDER: &str = "korvexor";
@@ -376,41 +377,6 @@ pub(crate) fn codex_credential_referenced(dir: &Path) -> Result<bool, String> {
     Ok(configured_provider(&doc)?.is_some_and(|provider| provider.contains_key("auth")))
 }
 
-pub fn claude_profile(root: &str, helper: &Path) -> String {
-    claude_profile_settings(root, helper).to_string()
-}
-
-pub(crate) fn claude_profile_settings(root: &str, helper: &Path) -> serde_json::Value {
-    serde_json::json!({
-        "inferenceProvider": "gateway",
-        "inferenceCredentialKind": "helper-script",
-        "inferenceGatewayBaseUrl": root.trim_end_matches('/'),
-        "inferenceGatewayAuthScheme": "bearer",
-        "inferenceCredentialHelper": helper,
-        "inferenceCredentialHelperArgs": ["--credential", "claude"],
-        "inferenceCustomHeaders": {"X-Korvexor-Protocol": "anthropic"},
-        "inferenceModels": [{"name": CLAUDE_AUTO_MODEL, "labelOverride": "Auto"}]
-    })
-}
-
-pub fn claude_policy_values(root: &str, helper: &Path) -> BTreeMap<String, String> {
-    let profile: BTreeMap<String, serde_json::Value> =
-        serde_json::from_str(&claude_profile(root, helper))
-            .expect("generated profile is an object");
-    let mut values = profile
-        .into_iter()
-        .map(|(name, value)| {
-            let setting = value
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| value.to_string());
-            (name, setting)
-        })
-        .collect::<BTreeMap<_, _>>();
-    values.insert("deploymentMode".into(), "3p".into());
-    values
-}
-
 fn parse(text: Option<&str>) -> Result<DocumentMut, String> {
     text.unwrap_or_default()
         .parse()
@@ -612,53 +578,6 @@ fn lock(dir: &Path) -> Result<File, String> {
     operation_lock(dir, ".korvexor-desktop.lock")
 }
 
-pub(crate) fn operation_lock(dir: &Path, name: &str) -> Result<File, String> {
-    let path = checked_path(dir, name)?;
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
-        .map_err(io_error)?;
-    fs2::FileExt::try_lock_exclusive(&file).map_err(|_| "另一个配置操作正在运行")?;
-    Ok(file)
-}
-
-pub(crate) fn checked_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
-    let metadata = fs::symlink_metadata(dir).map_err(io_error)?;
-    if !metadata.is_dir() || is_link(&metadata) {
-        return Err("配置目录不是普通目录".into());
-    }
-    let path = dir.join(name);
-    match fs::symlink_metadata(&path) {
-        Ok(metadata) if is_link(&metadata) || !metadata.is_file() => {
-            Err("配置路径不是普通文件".into())
-        }
-        Ok(_) => Ok(path),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(path),
-        Err(error) => Err(io_error(error)),
-    }
-}
-
-fn is_link(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x400 != 0 {
-            return true;
-        }
-    }
-    metadata.file_type().is_symlink()
-}
-
-pub(crate) fn read(path: &Path) -> Result<Option<String>, String> {
-    match fs::read_to_string(path) {
-        Ok(data) => Ok(Some(data)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(io_error(error)),
-    }
-}
-
 fn read_journal(path: &Path) -> Result<Option<Journal>, String> {
     read(path)?
         .map(|text| serde_json::from_str(&text).map_err(|_| "配置记录无法解析".into()))
@@ -699,50 +618,10 @@ fn write_codex_config(
     Ok(())
 }
 
-pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
-    atomic_write_when(path, data, || Ok(()))
-}
-
-fn atomic_write_when(
-    path: &Path,
-    data: &[u8],
-    before_replace: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
-    let parent = path.parent().ok_or("配置路径缺少目录")?;
-    let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(io_error)?;
-    staged.write_all(data).map_err(io_error)?;
-    staged.as_file().sync_all().map_err(io_error)?;
-    before_replace()?;
-    staged
-        .persist(path)
-        .map_err(|error| io_error(error.error))?;
-    sync_directory(parent)
-}
-
-pub(crate) fn durable_remove(path: &Path) -> Result<(), String> {
-    let parent = path.parent().ok_or("配置路径缺少目录")?;
-    match fs::remove_file(path) {
-        Ok(()) => sync_directory(parent),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(io_error(error)),
-    }
-}
-
-fn sync_directory(_parent: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    File::open(_parent)
-        .and_then(|dir| dir.sync_all())
-        .map_err(io_error)?;
-    Ok(())
-}
-
-fn io_error(error: io::Error) -> String {
-    format!("配置文件访问失败（{}）", error.kind())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn catalogue_is_opted_into_after_legacy_setup_and_removed_on_restore() {

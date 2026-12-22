@@ -5,6 +5,12 @@ pub const AUTO_MODEL: &str = "korvexor/auto";
 pub const CLAUDE_AUTO_MODEL: &str = "korvexor/claude-auto";
 pub(crate) const CODEX_CATALOG_PATH: &str = "/v1/codex-models";
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InferenceReport {
+    pub model: String,
+    pub latency_ms: u64,
+}
+
 #[cfg(any(
     test,
     all(
@@ -99,7 +105,12 @@ mod catalog_tests {
 
 pub fn evaluate_inference(protocol: Protocol, status: u16, body: &[u8]) -> Result<(), String> {
     if status != 200 {
-        return Err(format!("Gateway 推理测试返回 HTTP {status}"));
+        return Err(match status {
+            401 => "Gateway 推理测试返回 HTTP 401（API Key 无效或已撤销）".into(),
+            402 => "Gateway 推理测试返回 HTTP 402（额度不足，请兑换 CDK 或升级套餐）".into(),
+            429 => "Gateway 推理测试返回 HTTP 429（请求过于频繁，请稍后重试）".into(),
+            _ => format!("Gateway 推理测试返回 HTTP {status}"),
+        });
     }
     let response: serde_json::Value =
         serde_json::from_slice(body).map_err(|_| "Gateway 推理响应无效")?;
@@ -110,6 +121,18 @@ pub fn evaluate_inference(protocol: Protocol, status: u16, body: &[u8]) -> Resul
                     && item["text"]
                         .as_str()
                         .is_some_and(|text| !text.trim().is_empty())
+            })
+        })
+    }
+    fn has_chat_content(value: &serde_json::Value) -> bool {
+        if let Some(text) = value.as_str() {
+            return !text.trim().is_empty();
+        }
+        value.as_array().is_some_and(|parts| {
+            parts.iter().any(|part| {
+                part["text"]
+                    .as_str()
+                    .is_some_and(|text| !text.trim().is_empty())
             })
         })
     }
@@ -126,6 +149,11 @@ pub fn evaluate_inference(protocol: Protocol, status: u16, body: &[u8]) -> Resul
         Protocol::Messages => {
             response["type"] == "message" && has_text(&response["content"], "text")
         }
+        Protocol::ChatCompletions => response["choices"].as_array().is_some_and(|choices| {
+            choices
+                .iter()
+                .any(|choice| has_chat_content(&choice["message"]["content"]))
+        }),
     };
     if !valid {
         return Err("Gateway 未返回完整的模型文本，请检查模型与余额".into());
@@ -138,9 +166,13 @@ pub fn evaluate_inference(protocol: Protocol, status: u16, body: &[u8]) -> Resul
     any(windows, target_os = "macos"),
     not(debug_assertions)
 ))]
-pub(crate) fn test_inference(protocol: Protocol, key: &str, model: &str) -> Result<(), String> {
+pub(crate) fn test_inference(
+    protocol: Protocol,
+    key: &str,
+    model: &str,
+) -> Result<InferenceReport, String> {
     use std::io::Read;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     validate_key(key)?;
     let http = gateway_http(Duration::from_secs(30)).map_err(|_| "无法初始化 Gateway 连接")?;
@@ -148,13 +180,27 @@ pub(crate) fn test_inference(protocol: Protocol, key: &str, model: &str) -> Resu
         Protocol::Responses => (
             "/v1/responses",
             serde_json::json!({
-                "model":model, "input":"Reply with OK.", "max_output_tokens":64, "store":false,
+                "model": model,
+                "input": "Reply with OK.",
+                "max_output_tokens": 64,
+                "store": false,
             }),
         ),
         Protocol::Messages => (
             "/v1/messages",
             serde_json::json!({
-                "model":model, "messages":[{"role":"user","content":"Reply with OK."}], "max_tokens":32,
+                "model": model,
+                "messages": [{"role": "user", "content": "Reply with OK."}],
+                "max_tokens": 64,
+            }),
+        ),
+        Protocol::ChatCompletions => (
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "Reply with OK."}],
+                "max_tokens": 64,
+                "stream": false,
             }),
         ),
     };
@@ -168,6 +214,7 @@ pub(crate) fn test_inference(protocol: Protocol, key: &str, model: &str) -> Resu
             .header("anthropic-version", "2023-06-01")
             .header("X-Korvexor-Protocol", "anthropic");
     }
+    let started = Instant::now();
     let response = request
         .send()
         .map_err(|_| "Gateway 推理测试超时或连接失败")?;
@@ -182,13 +229,24 @@ pub(crate) fn test_inference(protocol: Protocol, key: &str, model: &str) -> Resu
             return Err("Gateway 推理响应超出预期长度".into());
         }
     }
-    evaluate_inference(protocol, status, &payload)
+    let latency_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    evaluate_inference(protocol, status, &payload)?;
+    let resolved_model = serde_json::from_slice::<serde_json::Value>(&payload)
+        .ok()
+        .and_then(|value| value["model"].as_str().map(str::to_owned))
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| model.to_owned());
+    Ok(InferenceReport {
+        model: resolved_model,
+        latency_ms,
+    })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Protocol {
     Responses,
     Messages,
+    ChatCompletions,
 }
 
 pub fn validate_key(key: &str) -> Result<(), String> {
@@ -201,7 +259,7 @@ pub fn validate_key(key: &str) -> Result<(), String> {
 pub fn choose_model(protocol: Protocol, ids: &[&str]) -> Result<String, String> {
     ids.contains(&AUTO_MODEL)
         .then(|| match protocol {
-            Protocol::Responses => AUTO_MODEL.to_owned(),
+            Protocol::Responses | Protocol::ChatCompletions => AUTO_MODEL.to_owned(),
             Protocol::Messages => CLAUDE_AUTO_MODEL.to_owned(),
         })
         .ok_or_else(|| "当前 Key 无法使用自动选型，请检查 Gateway 中的可用模型".into())

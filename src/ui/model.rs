@@ -49,7 +49,7 @@ pub fn client_protocol_label(client: Client) -> &'static str {
 }
 
 pub fn client_config_mode_label(automatic: bool) -> &'static str {
-    if automatic { "自动托管" } else { "引导配置" }
+    if automatic { "自动配置" } else { "手动复制" }
 }
 
 pub fn format_number(value: u64) -> String {
@@ -92,12 +92,13 @@ pub fn format_tier(tier: Option<&str>) -> String {
         return "Korvexor".into();
     }
     match raw.to_ascii_lowercase().as_str() {
-        "free" => "Free".into(),
-        "trial" => "Free 体验包".into(),
+        "free" => "基础版".into(),
+        "trial" => "体验卡".into(),
+        "standard" => "标准版".into(),
         "starter" => "Starter".into(),
         "pro" => "Pro".into(),
         "team" => "Team".into(),
-        "enterprise" => "Enterprise".into(),
+        "enterprise" => "企业版".into(),
         "byok" => "BYOK".into(),
         _ => {
             let mut chars = raw.chars();
@@ -984,9 +985,9 @@ impl AppModel {
             if !any_configured {
                 return OnboardingView {
                     tone: OnboardingTone::Promo,
-                    title: "邮箱注册即领 10 万免费体验 Token".into(),
-                    sub: "1 分钟接通 Codex / Claude · 零配置即刻体验".into(),
-                    primary: Some(btn("免费邮箱注册", OnboardingIntent::OpenAccountRegister)),
+                    title: "登录即可兑换体验卡并一键配置".into(),
+                    sub: "1 分钟接通 Codex、Claude Code 与 Cursor".into(),
+                    primary: Some(btn("邮箱注册", OnboardingIntent::OpenAccountRegister)),
                     secondary: Some(btn("登录", OnboardingIntent::OpenAccountLogin)),
                     tertiary: None,
                 };
@@ -994,7 +995,7 @@ impl AppModel {
             return OnboardingView {
                 tone: OnboardingTone::Muted,
                 title: "已使用本地 API Key 运行".into(),
-                sub: "登录 Korvexor 账号可查看用量与省钱统计".into(),
+                sub: "登录 Korvexor 账号可兑换 CDK、一键配置并查看省量".into(),
                 primary: Some(btn("登录 / 注册", OnboardingIntent::OpenAccountLogin)),
                 secondary: None,
                 tertiary: None,
@@ -1008,13 +1009,13 @@ impl AppModel {
 
         if !s.degraded && s.workspace_mode == "trial" && !s.trial_exhausted {
             let title = format!(
-                "Free 体验包 · 剩余 {} / {} Token",
+                "体验卡 · 剩余 {} / {} Token",
                 format_number(s.trial_remaining_tokens),
                 format_number(s.trial_total_tokens)
             );
             let sub = if s.requests_30d > 0 && s.saved_tokens_30d > 0 {
                 format!(
-                    "近 30 天 {} 次调用 · AST 已省 {}%",
+                    "近 30 天 {} 次调用 · 已省 {}%",
                     format_number(s.requests_30d),
                     format_percent(s.saved_pct_30d)
                 )
@@ -1050,9 +1051,9 @@ impl AppModel {
                 title: if s.trial_exhausted {
                     "体验额度已用完".into()
                 } else {
-                    "工作区尚未启用模型".into()
+                    "工作区尚未启用额度".into()
                 },
-                sub: "绑定自有模型商 Key 免费续用，或前往控制台升级套餐".into(),
+                sub: "兑换体验卡/月卡 CDK 继续使用，或绑定自有模型 Key".into(),
                 primary: Some(btn(
                     "升级 / 绑自有 Key ↗",
                     OnboardingIntent::OpenExternal(bind_or_upgrade_url),
@@ -1082,7 +1083,7 @@ impl AppModel {
             "基础模式（支持自动生成 Key 与一键配置）".into()
         } else if s.requests_30d > 0 {
             format!(
-                "近 30 天 {} 次调用 · AST 已省 {} Token",
+                "近 30 天 {} 次调用 · 已省 {} Token",
                 format_number(s.requests_30d),
                 format_number(s.saved_tokens_30d)
             )
@@ -2045,12 +2046,13 @@ mod tests {
 
         assert_eq!(format_tier(None), "Korvexor");
         assert_eq!(format_tier(Some("   ")), "Korvexor");
-        assert_eq!(format_tier(Some("free")), "Free");
-        assert_eq!(format_tier(Some("TRIAL")), "Free 体验包");
+        assert_eq!(format_tier(Some("free")), "基础版");
+        assert_eq!(format_tier(Some("TRIAL")), "体验卡");
+        assert_eq!(format_tier(Some("standard")), "标准版");
         assert_eq!(format_tier(Some("starter")), "Starter");
         assert_eq!(format_tier(Some("Pro")), "Pro");
         assert_eq!(format_tier(Some("team")), "Team");
-        assert_eq!(format_tier(Some("enterprise")), "Enterprise");
+        assert_eq!(format_tier(Some("enterprise")), "企业版");
         assert_eq!(format_tier(Some("byok")), "BYOK");
         assert_eq!(format_tier(Some("custom")), "Custom");
 
@@ -2073,12 +2075,12 @@ mod tests {
 
         let view = model.resolve_onboarding();
         assert_eq!(view.tone, OnboardingTone::Promo);
-        assert_eq!(view.title, "邮箱注册即领 10 万免费体验 Token");
-        assert_eq!(view.sub, "1 分钟接通 Codex / Claude · 零配置即刻体验");
+        assert_eq!(view.title, "登录即可兑换体验卡并一键配置");
+        assert_eq!(view.sub, "1 分钟接通 Codex、Claude Code 与 Cursor");
         assert_eq!(
             view.primary,
             Some(OnboardingButton {
-                label: "免费邮箱注册".into(),
+                label: "邮箱注册".into(),
                 intent: OnboardingIntent::OpenAccountRegister,
                 enabled: true,
             })
@@ -2111,8 +2113,8 @@ mod tests {
 
         let view = model.resolve_onboarding();
         assert_eq!(view.tone, OnboardingTone::Active);
-        assert_eq!(view.title, "Free 体验包 · 剩余 85,000 / 100,000 Token");
-        assert_eq!(view.sub, "近 30 天 18 次调用 · AST 已省 40%");
+        assert_eq!(view.title, "体验卡 · 剩余 85,000 / 100,000 Token");
+        assert_eq!(view.sub, "近 30 天 18 次调用 · 已省 40%");
         assert_eq!(view.primary.as_ref().unwrap().label, "一键配置");
         assert_eq!(
             view.primary.as_ref().unwrap().intent,
@@ -2164,7 +2166,7 @@ mod tests {
         let view = model.resolve_onboarding();
         assert_eq!(view.tone, OnboardingTone::Warn);
         assert_eq!(view.title, "体验额度已用完");
-        assert_eq!(view.sub, "绑定自有模型商 Key 免费续用，或前往控制台升级套餐");
+        assert_eq!(view.sub, "兑换体验卡/月卡 CDK 继续使用，或绑定自有模型 Key");
         assert_eq!(view.primary.as_ref().unwrap().label, "升级 / 绑自有 Key ↗");
         assert_eq!(
             view.primary.as_ref().unwrap().intent,
@@ -2183,7 +2185,7 @@ mod tests {
         model.apply_account_summary(setup_required);
         let setup_view = model.resolve_onboarding();
         assert_eq!(setup_view.tone, OnboardingTone::Warn);
-        assert_eq!(setup_view.title, "工作区尚未启用模型");
+        assert_eq!(setup_view.title, "工作区尚未启用额度");
         assert_eq!(
             setup_view.primary.as_ref().unwrap().intent,
             OnboardingIntent::OpenExternal(UPGRADE_URL.into())
@@ -2230,7 +2232,7 @@ mod tests {
         let byok = model.resolve_onboarding();
         assert_eq!(byok.tone, OnboardingTone::Active);
         assert_eq!(byok.title, "Pro · Acme Studio");
-        assert_eq!(byok.sub, "近 30 天 42 次调用 · AST 已省 120,000 Token");
+        assert_eq!(byok.sub, "近 30 天 42 次调用 · 已省 120,000 Token");
         assert_eq!(byok.primary.as_ref().unwrap().label, "控制台 ↗");
         assert_eq!(byok.secondary.as_ref().unwrap().label, "刷新");
         assert_eq!(byok.tertiary, None);
@@ -2261,7 +2263,7 @@ mod tests {
         let view = model.resolve_onboarding();
         assert_eq!(view.tone, OnboardingTone::Muted);
         assert_eq!(view.title, "已使用本地 API Key 运行");
-        assert_eq!(view.sub, "登录 Korvexor 账号可查看用量与省钱统计");
+        assert_eq!(view.sub, "登录 Korvexor 账号可兑换 CDK、一键配置并查看省量");
         assert_eq!(view.primary.as_ref().unwrap().label, "登录 / 注册");
         assert_eq!(
             view.primary.as_ref().unwrap().intent,
@@ -2733,7 +2735,7 @@ mod tests {
         let profile = model.account_profile_view();
         assert_eq!(profile.email, "alice@korvexor.cn");
         assert_eq!(profile.workspace, "Alice Space");
-        assert_eq!(profile.tier, "Free");
+        assert_eq!(profile.tier, "基础版");
         assert_eq!(profile.usage_30d, "10 次 · 省 12,000 Token");
         assert_eq!(
             profile.trial_meter,

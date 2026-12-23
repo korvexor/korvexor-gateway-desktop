@@ -359,7 +359,7 @@ fn render_cursor_setup_dialog_body(
         );
         pill_chip(
             ui,
-            "安全只读 · 不改写 SQLite",
+            "手动复制配置",
             Palette::OK_BG,
             Palette::OK_BORDER,
             Palette::OK_INK,
@@ -376,7 +376,7 @@ fn render_cursor_setup_dialog_body(
     });
     ui.add_space(4.0);
     ui.label(
-        RichText::new("按以下 4 步完成 Cursor 接入，关闭弹窗后内存中明文 Key 将自动清零。")
+        RichText::new("按下面 4 步粘贴到 Cursor 即可，不会改动你的本地文件。")
             .size(12.0)
             .color(Palette::MUTED),
     );
@@ -481,7 +481,7 @@ fn render_cursor_setup_dialog_body(
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
                     ui.label(
-                        RichText::new("兼容虚拟槽位（点按复制）：")
+                        RichText::new("常用模型名（点按复制）：")
                             .size(11.5)
                             .color(Palette::MUTED),
                     );
@@ -785,7 +785,7 @@ fn render_account_dialog_body(
                 pw_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !locked;
             ui.add_space(4.0);
             ui.label(
-                RichText::new("至少 8 位密码，注册即领 10 万免费体验 Token")
+                RichText::new("至少 8 位密码，注册后可兑换体验卡或绑定自有 Key")
                     .size(12.0)
                     .color(Palette::MUTED),
             );
@@ -1051,7 +1051,7 @@ fn render_account_dialog_body(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 profile_stat_card(ui, "套餐方案", &profile_view.tier, col_w);
-                profile_stat_card(ui, "近 30 天用量 / AST 省钱", &profile_view.usage_30d, col_w);
+                profile_stat_card(ui, "近 30 天用量与省量", &profile_view.usage_30d, col_w);
             });
 
             if let Some(meter) = &profile_view.trial_meter {
@@ -1065,7 +1065,7 @@ fn render_account_dialog_body(
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("体验包余量")
+                                RichText::new("体验卡余量")
                                     .size(12.5)
                                     .color(Palette::MUTED),
                             );

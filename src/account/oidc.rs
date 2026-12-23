@@ -66,7 +66,7 @@ fn base64url_no_pad(input: &[u8]) -> String {
 
 pub fn build_authorize_url(redirect_uri: &str, pkce: &PkcePair) -> Result<String, String> {
     let mut url = url::Url::parse(&format!("{ACCOUNTS_ROOT}/oauth/authorize"))
-        .map_err(|e| format!("invalid accounts authorize URL: {e}"))?;
+        .map_err(|e| format!("登录地址无效：{e}"))?;
     url.query_pairs_mut()
         .append_pair("client_id", OIDC_CLIENT_ID)
         .append_pair("response_type", "code")
@@ -93,10 +93,10 @@ enum CallbackOutcome {
 impl LoopbackAuthListener {
     pub fn bind() -> Result<Self, String> {
         let listener = TcpListener::bind("127.0.0.1:0")
-            .map_err(|e| format!("failed to bind loopback OIDC callback listener: {e}"))?;
+            .map_err(|e| format!("无法启动本机登录回调，请重试（{e}）"))?;
         let port = listener
             .local_addr()
-            .map_err(|e| format!("failed to read loopback port: {e}"))?
+            .map_err(|e| format!("无法读取本机登录端口，请重试（{e}）"))?
             .port();
         Ok(Self {
             listener,
@@ -124,7 +124,7 @@ impl LoopbackAuthListener {
     ) -> Result<String, String> {
         self.listener
             .set_nonblocking(true)
-            .map_err(|e| format!("loopback nonblocking setup failed: {e}"))?;
+            .map_err(|e| format!("无法初始化本机登录监听，请重试（{e}）"))?;
         let deadline = Instant::now() + timeout;
 
         loop {
@@ -178,7 +178,7 @@ impl LoopbackAuthListener {
                 Err(err) if err.kind() == ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(50));
                 }
-                Err(err) => return Err(format!("loopback accept failed: {err}")),
+                Err(err) => return Err(format!("接收浏览器登录结果失败，请重试（{err}）")),
             }
         }
     }
@@ -204,15 +204,15 @@ pub fn parse_callback_request(raw_http: &str, expected_state: &str) -> Result<St
     let first_line = raw_http
         .lines()
         .next()
-        .ok_or_else(|| "empty loopback callback request".to_string())?;
+        .ok_or_else(|| "浏览器登录回调为空，请重试".to_string())?;
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
     if method != "GET" || !target.starts_with("/callback") {
-        return Err("unexpected callback request path".to_string());
+        return Err("无效的登录回调请求，请重试".to_string());
     }
     let parsed = url::Url::parse(&format!("http://127.0.0.1{target}"))
-        .map_err(|e| format!("invalid callback query: {e}"))?;
+        .map_err(|e| format!("登录回调参数无效，请重试（{e}）"))?;
     let mut code = None;
     let mut state = None;
     let mut error = None;
@@ -224,15 +224,15 @@ pub fn parse_callback_request(raw_http: &str, expected_state: &str) -> Result<St
             _ => {}
         }
     }
-    let actual_state = state.ok_or_else(|| "missing OIDC state parameter".to_string())?;
+    let actual_state = state.ok_or_else(|| "登录校验参数缺失，请重试".to_string())?;
     if actual_state != expected_state {
-        return Err("OIDC state mismatch".to_string());
+        return Err("登录校验失败，请重试".to_string());
     }
     if let Some(oauth_error) = error.filter(|e| !e.trim().is_empty()) {
         return Err(format!("浏览器登录未完成（{oauth_error}）"));
     }
     code.filter(|c| !c.trim().is_empty())
-        .ok_or_else(|| "missing OIDC authorization code".to_string())
+        .ok_or_else(|| "未收到登录授权码，请重试".to_string())
 }
 
 #[cfg(test)]

@@ -172,7 +172,7 @@ fn render_plan_summary_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
                                     .color(Palette::INK),
                             );
                             ui.label(
-                                RichText::new("新账号注册即领体验 Token")
+                                RichText::new("登录后兑换体验卡即可使用")
                                     .size(11.5)
                                     .color(Palette::SLATE_600),
                             );
@@ -232,7 +232,7 @@ fn render_plan_summary_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
                     });
                 });
 
-            // Metric 3: 30d AST Savings
+            // Metric 3: 30d Token Savings
             Frame::new()
                 .fill(Palette::SURFACE)
                 .stroke(Stroke::new(1.0_f32, Palette::BORDER))
@@ -244,7 +244,7 @@ fn render_plan_summary_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 3.0;
                         ui.label(
-                            RichText::new("近 30 天 AST 省钱")
+                            RichText::new("近 30 天已省 Token")
                                 .size(11.5)
                                 .color(Palette::MUTED),
                         );
@@ -292,9 +292,9 @@ fn render_plan_summary_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
             for perk in [
-                "1 Key 通用 Codex / Claude Code / Cursor / OpenCode",
-                "AST 智能上下文压缩",
-                "国内低延迟边缘节点",
+                "一套 Key 通用 4 款工具",
+                "自动省 Token",
+                "国内直连稳定",
             ] {
                 pill_chip(
                     ui,
@@ -338,7 +338,7 @@ fn render_cdk_redeem_card(ui: &mut Ui, model: &mut AppModel, actions: &mut Vec<U
             ui.add(
                 Label::new(
                     RichText::new(
-                        "输入官方 CDK 兑换码即可直接在桌面端激活或续期套餐，所有已配置客户端自动共享额度。",
+                        "粘贴体验卡或月卡 CDK，立即生效。",
                     )
                     .size(12.5)
                     .color(Palette::SLATE_600),
@@ -425,7 +425,7 @@ fn render_cdk_redeem_card(ui: &mut Ui, model: &mut AppModel, actions: &mut Vec<U
                                     TextEdit::singleline(&mut model.cdk_redeem.code_input)
                                         .frame(false)
                                         .font(FontId::monospace(14.0))
-                                        .hint_text("例如：KVX-XXXX-XXXX-XXXX")
+                                        .hint_text("例如：KXV-XXXX-XXXX-XXXX")
                                         .char_limit(64)
                                         .margin(Margin::symmetric(10, 7)),
                                 )
@@ -480,7 +480,7 @@ fn render_cdk_redeem_card(ui: &mut Ui, model: &mut AppModel, actions: &mut Vec<U
                 );
             } else {
                 ui.label(
-                    RichText::new("自动支持大小写、全角连字符与首尾空格标准化。")
+                    RichText::new("支持直接粘贴，自动忽略空格与大小写。")
                         .size(11.5)
                         .color(Palette::MUTED),
                 );
@@ -590,7 +590,7 @@ fn render_buy_cdk_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction
             ui.add(
                 Label::new(
                     RichText::new(
-                        "前往官方授权商店购买月卡 / 季卡 / 团队 CDK，复制兑换码后在上方一键激活。",
+                        "前往官方商店购买低价体验卡或月卡 CDK，复制后在上方兑换。",
                     )
                     .size(12.5)
                     .color(Palette::SLATE_600),
@@ -650,7 +650,7 @@ fn render_buy_cdk_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction
             ui.add(
                 Label::new(
                     RichText::new(
-                        "可通过 Korvexor 控制台套餐页、官方授权渠道或团队管理员获取 CDK；你也可以在控制台免费绑定自有模型商 API Key（BYOK）。",
+                        "可购买低价 7 天体验卡或月卡 CDK，也可在控制台绑定自己的上游模型 Key（BYOK）。",
                     )
                     .size(12.5)
                     .color(Palette::SLATE_600),
@@ -666,9 +666,9 @@ fn render_buy_cdk_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for (num, title, desc) in [
-                    ("1", "查看套餐方案", "在控制台浏览 Free / Pro / Team 权益与额度说明"),
-                    ("2", "获取官方 CDK", "通过官方授权渠道或工作区管理员领取兑换码"),
-                    ("3", "桌面端即时激活", "粘贴到上方兑换框点击「立即兑换」即可使用"),
+                    ("1", "选体验卡或月卡", "在控制台浏览体验卡、标准版与企业版方案"),
+                    ("2", "获取官方 CDK", "通过官方商店或团队管理员获取兑换码"),
+                    ("3", "粘贴立即开通", "粘贴到上方兑换框点击「立即兑换」即可使用"),
                 ] {
                     Frame::new()
                         .fill(Palette::SURFACE)

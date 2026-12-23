@@ -75,11 +75,11 @@ pub(super) fn render_welcome_stage(
 }
 
 fn render_left_hero(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction>) {
-    // Edge node pill
+    // Direct endpoint pill
     ui.horizontal(|ui| {
         pill_chip(
             ui,
-            "国内低延迟边缘节点 · api.korvexor.cn",
+            "国内直连 · api.korvexor.cn",
             Palette::ACCENT_SOFT,
             Palette::ACCENT_BORDER,
             Palette::ACCENT_INK,
@@ -88,7 +88,7 @@ fn render_left_hero(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction>) 
 
     ui.add_space(12.0);
     ui.label(
-        RichText::new("一个 API Key，\n接通全部 AI 编程工具")
+        RichText::new("一个 Key，\n接通你的 AI 编程工具")
             .size(22.0)
             .strong()
             .color(Palette::INK),
@@ -97,7 +97,7 @@ fn render_left_hero(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction>) 
     ui.add(
         Label::new(
             RichText::new(
-                "统一接入 Codex、Claude Code、Cursor 与 OpenCode，自动托管配置、智能路由模型，内置 AST 上下文压缩帮你省 Token。",
+                "自动配置 Codex、Claude Code、Cursor 和 OpenCode，长对话自动省 Token。",
             )
             .size(13.0)
             .color(Palette::SLATE_600),
@@ -119,7 +119,7 @@ fn render_left_hero(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction>) 
 
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("本机 AI 客户端雷达")
+                    RichText::new("本机已安装工具")
                         .size(13.0)
                         .strong()
                         .color(Palette::INK),
@@ -198,20 +198,20 @@ fn render_left_hero(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction>) 
     // 3 Compact Value Highlights
     render_value_row(
         ui,
-        "原子托管配置",
-        "自动写入配置文件并支持一键无损恢复，不破坏原有 MCP 与习惯设置",
+        "不改乱原配置",
+        "自动写入网关地址，随时一键还原",
     );
     ui.add_space(6.0);
     render_value_row(
         ui,
-        "AST 智能省钱",
-        "自动识别并压缩冗余代码上下文，近 30 天节省 Token 透明可见",
+        "长对话自动省 Token",
+        "自动精简重复上下文，省多少看得见",
     );
     ui.add_space(6.0);
     render_value_row(
         ui,
-        "多方式灵活启用",
-        "支持浏览器一键登录领体验额度、CDK 激活码兑换或直接填入自有 Key",
+        "买码即用或自带 Key",
+        "支持体验卡/月卡 CDK 兑换，也可直接填 Key",
     );
 }
 
@@ -338,7 +338,7 @@ fn render_right_onboarding_card(
             ui.add_space(3.0);
             ui.add(
                 Label::new(
-                    RichText::new("登录账号即可自动签发专属 Key，注册立领免费体验额度。")
+                    RichText::new("登录后兑换体验卡（CDK）或绑定自有 Key，自动完成配置。")
                         .size(12.5)
                         .color(Palette::MUTED),
                 )
@@ -367,7 +367,7 @@ fn render_right_onboarding_card(
                                         .color(Palette::ACCENT_INK),
                                 );
                                 ui.label(
-                                    RichText::new("完成后将自动返回客户端，无需手动复制凭据")
+                                    RichText::new("在浏览器完成后会自动回来")
                                         .size(11.5)
                                         .color(Palette::SLATE_600),
                                 );
@@ -509,14 +509,14 @@ fn render_right_onboarding_card(
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("已有 CDK 激活码？")
+                            RichText::new("有体验卡 / CDK？")
                                 .size(13.0)
                                 .strong()
                                 .color(Palette::ACCENT_INK),
                         );
                         pill_chip(
                             ui,
-                            "快捷通道",
+                            "直达兑换",
                             Color32::WHITE,
                             Palette::ACCENT_BORDER,
                             Palette::ACCENT,
@@ -526,7 +526,7 @@ fn render_right_onboarding_card(
                     ui.add(
                         Label::new(
                             RichText::new(
-                                "登录后自动直达「套餐与 CDK」页立即兑换，激活后所有工具自动共享额度。",
+                                "登录后粘贴兑换码即可开通，本机工具通用。",
                             )
                             .size(11.5)
                             .color(Palette::SLATE_600),

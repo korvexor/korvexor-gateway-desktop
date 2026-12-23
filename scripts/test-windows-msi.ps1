@@ -251,14 +251,21 @@ static class GatewayDataFixtures
         Check(GatewayDataActions.CanRemoveFiles(roaming, local, codex), "settled local data");
         var targets = new List<string>();
         GatewayDataActions.RemoveGatewayCredentials(targets.Add);
-        Check(targets.Count == 7 &&
+        Check(targets.Count == 14 &&
               targets.Contains("codex.com.korvexor.gateway-desktop") &&
               targets.Contains("claude.com.korvexor.gateway-desktop") &&
+              targets.Contains("claude-code.com.korvexor.gateway-desktop") &&
+              targets.Contains("cursor.com.korvexor.gateway-desktop") &&
+              targets.Contains("opencode.com.korvexor.gateway-desktop") &&
               targets.Contains("codex-transaction-backup.com.korvexor.gateway-desktop") &&
               targets.Contains("claude-transaction-backup.com.korvexor.gateway-desktop") &&
+              targets.Contains("claude-code-transaction-backup.com.korvexor.gateway-desktop") &&
+              targets.Contains("cursor-transaction-backup.com.korvexor.gateway-desktop") &&
+              targets.Contains("opencode-transaction-backup.com.korvexor.gateway-desktop") &&
               targets.Contains("account-access.com.korvexor.gateway-desktop") &&
               targets.Contains("account-refresh.com.korvexor.gateway-desktop") &&
-              targets.Contains("account-email.com.korvexor.gateway-desktop"), "exact credential targets");
+              targets.Contains("account-email.com.korvexor.gateway-desktop") &&
+              targets.Contains("account-auth-origin.com.korvexor.gateway-desktop"), "exact credential targets");
         GatewayDataActions.RemoveData(roaming, local, false);
         Check(!Directory.Exists(roaming) && !Directory.Exists(local), "app-owned directories removed");
         Check(File.ReadAllText(config) == "# Previously tried Korvexor\nmodel = 'unrelated'", "Codex config unchanged");

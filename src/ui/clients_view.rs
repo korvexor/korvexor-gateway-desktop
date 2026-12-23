@@ -54,7 +54,7 @@ pub(super) fn render_clients_tab(
 
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("桌面应用（3P 策略）")
+                        RichText::new("桌面应用")
                             .size(12.0)
                             .strong()
                             .color(Palette::MUTED),
@@ -74,7 +74,7 @@ pub(super) fn render_clients_tab(
                 ui.horizontal(|ui| {
                     if quiet_button_colored(
                         ui,
-                        "+ 显示 Claude Desktop（桌面应用 3P 策略）",
+                        "+ 显示 Claude Desktop",
                         12.0,
                         Palette::MUTED,
                     )
@@ -130,7 +130,7 @@ fn render_smart_top_banner(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAc
                                 ui.add(
                                     Label::new(
                                         RichText::new(
-                                            "本地 API Key 模式 · 登录后可自动签发 Key、兑换 CDK 并查看 AST 省钱统计",
+                                            "当前为手动 Key 模式 · 登录后可兑换 CDK、一键配置并查看省量",
                                         )
                                         .size(12.0)
                                         .color(Palette::SLATE_600),
@@ -220,13 +220,13 @@ fn render_smart_top_banner(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAc
     // Active signed-in banner
     let (title, sub) = if !s.degraded && s.workspace_mode == "trial" {
         let title = format!(
-            "Free 体验包 · 剩余 {} / {} Token",
+            "体验卡 · 剩余 {} / {} Token",
             format_number(s.trial_remaining_tokens),
             format_number(s.trial_total_tokens)
         );
         let sub = if s.requests_30d > 0 && s.saved_tokens_30d > 0 {
             format!(
-                "近 30 天 {} 次调用 · AST 已省 {}%（{} Token）",
+                "近 30 天 {} 次调用 · 已省 {}%（{} Token）",
                 format_number(s.requests_30d),
                 format_percent(s.saved_pct_30d),
                 format_number(s.saved_tokens_30d)
@@ -261,7 +261,7 @@ fn render_smart_top_banner(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAc
         let title = format!("{tier} · {workspace}");
         let sub = if s.requests_30d > 0 {
             format!(
-                "近 30 天 {} 次调用 · AST 已省 {} Token（{}%）",
+                "近 30 天 {} 次调用 · 已省 {} Token（{}%）",
                 format_number(s.requests_30d),
                 format_number(s.saved_tokens_30d),
                 format_percent(s.saved_pct_30d)

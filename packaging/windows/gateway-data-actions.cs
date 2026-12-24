@@ -14,7 +14,11 @@ public static class GatewayDataActions
 {
     private const string AppId = "com.korvexor.gateway-desktop";
     private const string OperationLock = "desktop-operation.lock";
+    private const string SettingsFile = "settings.json";
     private const string PolicyPath = @"SOFTWARE\Policies\Claude";
+    private const string AutostartRunPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    private const string AutostartApprovedPath = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+    private const string AutostartValueName = "KorvexorGatewayDesktop";
     private static readonly string[] Clients = { "codex", "claude", "claude-code", "cursor", "opencode" };
     private static readonly string[] AccountCredentials = { "account-access", "account-refresh", "account-email", "account-auth-origin" };
 
@@ -25,6 +29,28 @@ public static class GatewayDataActions
         bool allowed = Run(session, false, userSid);
         session["GatewayDataCanBeRemoved"] = allowed ? "1" : "";
         session["GATEWAY_CLEANUP_USER"] = allowed ? userSid : "";
+        return ActionResult.Success;
+    }
+
+    [CustomAction]
+    public static ActionResult RemoveGatewayAutostart(Session session)
+    {
+        try
+        {
+            string userSid = session.CustomActionData.ContainsKey("UserSid")
+                ? session.CustomActionData["UserSid"]
+                : null;
+            using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
+            {
+                if (identity.User == null || string.IsNullOrEmpty(userSid) || identity.User.Value != userSid)
+                    return ActionResult.Success;
+                RemoveAutostartRegistration(userSid);
+            }
+        }
+        catch (Exception error)
+        {
+            session.Log("Gateway autostart cleanup skipped: {0}.", error.GetType().Name);
+        }
         return ActionResult.Success;
     }
 
@@ -67,6 +93,7 @@ public static class GatewayDataActions
                 if (!remove) return true;
 
                 RemoveGatewayCredentials(DeleteCredential);
+                RemoveAutostartRegistration(userSid);
                 RemoveData(roaming, local, operation != null);
             }
             if (OperationFileIsPresent(roaming))
@@ -168,7 +195,7 @@ public static class GatewayDataActions
             foreach (string path in Directory.EnumerateFileSystemEntries(roaming))
             {
                 string name = Path.GetFileName(path);
-                if (name == OperationLock)
+                if (name == OperationLock || name == SettingsFile)
                 {
                     if (IsDirectoryOrMissing(path)) return false;
                     continue;
@@ -191,7 +218,7 @@ public static class GatewayDataActions
             foreach (string path in Directory.EnumerateFileSystemEntries(local))
             {
                 string name = Path.GetFileName(path);
-                if ((name != "EBWebView" && name != "logs") || !IsDirectory(path)) return false;
+                if ((name != "EBWebView" && name != "logs" && name != "updates") || !IsDirectory(path)) return false;
                 CheckTree(path);
             }
         }
@@ -245,13 +272,42 @@ public static class GatewayDataActions
         if (IsDirectory(webView)) Directory.Delete(webView, true);
         string logs = Path.Combine(local, "logs");
         if (IsDirectory(logs)) Directory.Delete(logs, true);
+        string updates = Path.Combine(local, "updates");
+        if (IsDirectory(updates)) Directory.Delete(updates, true);
         RemoveEmptyFolder(local);
+        string settings = Path.Combine(roaming, SettingsFile);
+        if (Attributes(settings).HasValue) File.Delete(settings);
         foreach (string client in Clients)
         {
             string record = Path.Combine(roaming, client + "-lifecycle.json");
             if (Attributes(record).HasValue) File.Delete(record);
         }
         if (!haveOperationLock) RemoveEmptyFolder(roaming);
+    }
+
+    internal static void RemoveAutostartRegistration(string userSid)
+    {
+        if (string.IsNullOrEmpty(userSid)) return;
+        using (RegistryKey users = RegistryKey.OpenBaseKey(RegistryHive.Users, RegistryView.Registry64))
+        using (RegistryKey user = users.OpenSubKey(userSid))
+        {
+            if (user == null) return;
+            RemoveAutostartValues(user);
+        }
+    }
+
+    internal static void RemoveAutostartValues(RegistryKey userRoot)
+    {
+        foreach (string subPath in new[] { AutostartRunPath, AutostartApprovedPath })
+        {
+            using (RegistryKey key = userRoot.OpenSubKey(subPath, true))
+            {
+                if (key != null)
+                {
+                    key.DeleteValue(AutostartValueName, false);
+                }
+            }
+        }
     }
 
     private static void RemoveEmptyFolder(string path)

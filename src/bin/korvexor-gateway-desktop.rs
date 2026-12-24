@@ -1,12 +1,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use gateway_desktop::desktop::Desktop;
+use gateway_desktop::desktop::autostart::AUTOSTART_ARG;
+use gateway_desktop::desktop::settings;
 use gateway_desktop::desktop::single_instance::InstanceGuard;
 use gateway_desktop::desktop::updater::InstallOutcome;
 use gateway_desktop::ui::{theme, view::GatewayApp};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
+
+fn is_autostart_launch() -> bool {
+    std::env::args_os().skip(1).any(|arg| arg == AUTOSTART_ARG)
+}
 
 fn main() -> ExitCode {
     #[cfg(all(
@@ -36,13 +42,19 @@ fn main() -> ExitCode {
         }
     };
 
+    let initial_settings = settings::load_settings(desktop.is_sandbox());
+    let start_minimized = is_autostart_launch() && initial_settings.start_minimized_on_autostart;
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Korvexor Gateway")
-        .with_inner_size([920.0, 640.0])
-        .with_min_inner_size([840.0, 580.0])
+        .with_inner_size([1040.0, 680.0])
+        .with_min_inner_size([900.0, 600.0])
         .with_resizable(true)
         .with_decorations(false)
         .with_maximize_button(true);
+    if start_minimized {
+        viewport = viewport.with_active(false);
+    }
     if let Some(icon) = theme::load_window_icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -62,6 +74,10 @@ fn main() -> ExitCode {
         "Korvexor Gateway",
         options,
         Box::new(move |cc| {
+            if start_minimized {
+                cc.egui_ctx
+                    .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
             Ok(Box::new(GatewayApp::new(
                 cc,
                 desktop,
@@ -84,7 +100,13 @@ fn main() -> ExitCode {
     {
         let _ = gateway_desktop::desktop::updater::relaunch_macos_app(&app_path);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    if let Ok(mut slot) = install_outcome.lock()
+        && let Some(InstallOutcome::WindowsInstallerHandoff(handoff)) = slot.take()
+    {
+        let _ = gateway_desktop::desktop::updater::launch_windows_installer_handoff(&handoff);
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = install_outcome;
 
     ExitCode::SUCCESS

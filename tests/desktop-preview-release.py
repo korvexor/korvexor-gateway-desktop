@@ -273,6 +273,114 @@ class PreviewReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'missing R2 configuration'):
                 preview.r2_config(required=True)
 
+    def test_validate_minisign_signature_requires_matching_tab_version(self):
+        good_sig = (
+            'untrusted comment: signature from minisign secret key\n'
+            'RUQBAgMEBQYHCKgrpMz6hHHE51DsyCl969L1xyIegz68BP11UqaTR3hOdR+05OUHDID308+TNb7DQwxUsTTsvHYx5kziJLxsXw0=\n'
+            'trusted comment: timestamp:1700000000\tfile:korvexor-gateway-desktop-0.4.0-windows-x64.msi\tversion:0.4.0\n'
+            'JIpe8cuMr7isyTwtXHY8Twrk4XQALImve6E0lMa+s2eCOE8xgsiB4Y5NOUrxBNl+4O6o1PHvKM3rhzxO8SyLAg==\n'
+        )
+        self.assertTrue(preview.validate_minisign_signature(good_sig, '0.4.0', 'app.msi'))
+        with self.assertRaisesRegex(ValueError, 'version mismatch'):
+            preview.validate_minisign_signature(good_sig, '0.4.1', 'app.msi')
+        with self.assertRaisesRegex(ValueError, 'version mismatch'):
+            preview.validate_minisign_signature(
+                good_sig.replace('\tversion:0.4.0', ' version:0.4.0'), '0.4.0', 'app.msi'
+            )
+
+    def test_publish_r2_with_updater_uploads_archives_sigs_and_non_immutable_latest_json(self):
+        valid_env = {
+            'R2_ACCOUNT_ID': '0123456789abcdef0123456789abcdef',
+            'R2_ACCESS_KEY_ID': 'ak-test',
+            'R2_SECRET_ACCESS_KEY': 'sk-test',
+        }
+        version = '0.4.0'
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            src = root / 'src'
+            staged = root / 'staged'
+            src.mkdir()
+
+            expected_bytes = {}
+            expected_digests = {}
+            for stage_kind, (_, suffix) in preview.STAGE_TYPES.items():
+                raw = f'payload-{stage_kind}'.encode('utf-8')
+                source_file = src / f'raw-{stage_kind}.{suffix}'
+                source_file.write_bytes(raw)
+                digest = preview.stage_artifact(version, stage_kind, source_file, staged)
+                fname, _ = preview.stage_filename(version, stage_kind)
+                expected_bytes[fname] = raw
+                expected_digests[fname] = digest
+
+            expected_sigs = {}
+            for _, (_, fname) in preview.updater_artifact_names(version).items():
+                sig_bytes = (
+                    'untrusted comment: signature from minisign secret key\n'
+                    'RUQBAgMEBQYHCKgrpMz6hHHE51DsyCl969L1xyIegz68BP11UqaTR3hOdR+05OUHDID308+TNb7DQwxUsTTsvHYx5kziJLxsXw0=\n'
+                    f'trusted comment: timestamp:1700000000\tfile:{fname}\tversion:{version}\n'
+                    'JIpe8cuMr7isyTwtXHY8Twrk4XQALImve6E0lMa+s2eCOE8xgsiB4Y5NOUrxBNl+4O6o1PHvKM3rhzxO8SyLAg==\n'
+                ).encode('utf-8')
+                (staged / f'{fname}.sig').write_bytes(sig_bytes)
+                expected_sigs[fname] = sig_bytes
+
+            uploaded = []
+            uploaded_manifest = {}
+
+            def fake_request(method, path, *, host=preview.HOST, expected=200, headers=None, body=None, timeout=60):
+                if method == 'PUT' and host.endswith('.r2.cloudflarestorage.com'):
+                    raw = body if isinstance(body, bytes) else body.read()
+                    self.assertEqual(hashlib.sha256(raw).hexdigest(), headers['x-amz-content-sha256'])
+                    uploaded.append((path, headers['Cache-Control'], headers['Content-Type']))
+                    if path.endswith('/v1/desktop-updates/latest.json'):
+                        uploaded_manifest['bytes'] = raw
+                    return io.BytesIO(b'')
+                if method == 'GET' and host == 'dl.korvexor.com':
+                    if path == '/v1/desktop-updates/latest.json':
+                        return io.BytesIO(uploaded_manifest['bytes'])
+                    tail = path.rsplit('/', 1)[-1]
+                    if tail.endswith('.sha256'):
+                        name = tail[:-7]
+                        return io.BytesIO(f'{expected_digests[name]}  {name}\n'.encode('ascii'))
+                    if tail.endswith('.sig'):
+                        name = tail[:-4]
+                        return io.BytesIO(expected_sigs[name])
+                    return io.BytesIO(expected_bytes[tail])
+                raise AssertionError(f'unexpected request {method} {host}{path}')
+
+            with patch.dict('os.environ', valid_env, clear=True), \
+                    patch.object(preview, 'tag_source', return_value=None), \
+                    patch.object(preview, 'request', side_effect=fake_request), \
+                    patch.object(preview, 'publish_github_release') as publish:
+                preview.publish_r2(version, self.sha, staged, with_updater=True)
+                # 3 installers + 3 sha256 + 2 macos tar.gz + 2 sha256 + 3 sigs + 1 latest.json = 14 uploads
+                self.assertEqual(len(uploaded), 14)
+                # latest.json MUST be uploaded last with short non-immutable Cache-Control!
+                last_path, last_cc, last_ct = uploaded[-1]
+                self.assertEqual(last_path, '/korvexor-downloads/v1/desktop-updates/latest.json')
+                self.assertEqual(last_cc, preview.R2_MANIFEST_CACHE_CONTROL)
+                self.assertNotIn('immutable', last_cc)
+                self.assertEqual(last_ct, 'application/json; charset=utf-8')
+                manifest = json.loads(uploaded_manifest['bytes'].decode('utf-8'))
+                self.assertEqual(manifest['version'], version)
+                self.assertEqual(
+                    set(manifest['platforms']),
+                    {'windows-x86_64', 'darwin-aarch64', 'darwin-x86_64'},
+                )
+                for entry in manifest['platforms'].values():
+                    self.assertTrue(entry['url'].startswith('https://dl.korvexor.com/v1/desktop-updates/artifacts/0.4.0/'))
+                    self.assertEqual(len(entry['sha256']), 64)
+                    self.assertGreater(entry['size'], 0)
+                publish.assert_called_once_with(version, self.sha, download_host='dl.korvexor.com')
+
+            # Missing .sig fails closed before touching R2.
+            (staged / f'korvexor-gateway-desktop-{version}-windows-x64.msi.sig').unlink()
+            with patch.dict('os.environ', valid_env, clear=True), \
+                    patch.object(preview, 'tag_source', return_value=None), \
+                    patch.object(preview, 'request') as req:
+                with self.assertRaisesRegex(ValueError, 'missing minisign signature sidecar'):
+                    preview.publish_r2(version, self.sha, staged, with_updater=True)
+                req.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()

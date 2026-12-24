@@ -23,7 +23,7 @@ fn main() {
         resource
             .set_icon("icons/gateway-logo.ico")
             .set("ProductName", "Korvexor Gateway")
-            .set("FileDescription", "Korvexor Gateway Desktop")
+            .set("FileDescription", "Korvexor Gateway")
             .set("CompanyName", "Korvexor");
         resource
             .compile_for("korvexor-gateway-desktop")

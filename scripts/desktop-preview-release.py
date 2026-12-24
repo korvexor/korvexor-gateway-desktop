@@ -25,6 +25,8 @@ PUBLIC = '/v1/desktop-updates/artifacts'
 DEFAULT_R2_BUCKET = 'korvexor-downloads'
 DEFAULT_R2_PUBLIC_HOST = 'dl.korvexor.com'
 R2_CACHE_CONTROL = 'public, max-age=2592000, immutable'
+R2_MANIFEST_KEY = 'v1/desktop-updates/latest.json'
+R2_MANIFEST_CACHE_CONTROL = 'public, max-age=60, must-revalidate'
 EMPTY_SHA256 = hashlib.sha256(b'').hexdigest()
 AUDIENCE = 'korvexor-desktop-preview'
 MAX_BYTES = 256 * 1024 * 1024
@@ -33,6 +35,18 @@ PACKAGE_TYPES = {
     'windows-x64': 'msi',
     'macos-arm64': 'dmg',
     'macos-x86_64': 'dmg',
+}
+UPDATER_PACKAGES = {
+    'windows-x64': ('windows-x86_64', 'msi'),
+    'macos-arm64': ('darwin-aarch64', 'app.tar.gz'),
+    'macos-x86_64': ('darwin-x86_64', 'app.tar.gz'),
+}
+STAGE_TYPES = {
+    'windows-x64': ('windows-x64', 'msi'),
+    'macos-arm64': ('macos-arm64', 'dmg'),
+    'macos-x86_64': ('macos-x86_64', 'dmg'),
+    'macos-arm64-updater': ('macos-arm64', 'app.tar.gz'),
+    'macos-x86_64-updater': ('macos-x86_64', 'app.tar.gz'),
 }
 PRODUCT = 'korvexor-gateway-desktop'
 
@@ -72,6 +86,18 @@ def release_source(version):
 
 def artifact_names(version):
     return {platform: f'{PRODUCT}-{version}-{platform}.{suffix}' for platform, suffix in PACKAGE_TYPES.items()}
+
+
+def updater_artifact_names(version):
+    return {
+        platform: (manifest_key, f'{PRODUCT}-{version}-{platform}.{suffix}')
+        for platform, (manifest_key, suffix) in UPDATER_PACKAGES.items()
+    }
+
+
+def stage_filename(version, stage_kind):
+    platform, suffix = STAGE_TYPES[stage_kind]
+    return f'{PRODUCT}-{version}-{platform}.{suffix}', suffix
 
 
 @contextmanager
@@ -195,7 +221,7 @@ def check_r2(config):
         print(f"R2 bucket {config['bucket']} accepted the publish credentials")
 
 
-def upload_r2_file(config, object_key, source, payload_sha256, content_type):
+def upload_r2_file(config, object_key, source, payload_sha256, content_type, *, cache_control=R2_CACHE_CONTROL):
     path = f"/{config['bucket']}/{object_key.lstrip('/')}"
     with source.open('rb') as contents:
         length = os.fstat(contents.fileno()).st_size
@@ -207,13 +233,103 @@ def upload_r2_file(config, object_key, source, payload_sha256, content_type):
             payload_sha256,
             config,
             extra_headers={
-                'Cache-Control': R2_CACHE_CONTROL,
+                'Cache-Control': cache_control,
                 'Content-Type': content_type,
             },
         )
         headers['Content-Length'] = str(length)
         with request('PUT', path, host=config['endpoint_host'], expected=200, headers=headers, body=contents, timeout=300):
             print(f"Mirrored {object_key} to R2 bucket {config['bucket']} ({length} bytes, SHA-256 {payload_sha256})")
+
+
+def upload_r2_bytes(config, object_key, payload, content_type, *, cache_control):
+    if not 0 < len(payload) <= MAX_METADATA:
+        raise PreviewError(f'R2 metadata upload size invalid for {object_key}')
+    payload_sha256 = hashlib.sha256(payload).hexdigest()
+    path = f"/{config['bucket']}/{object_key.lstrip('/')}"
+    headers = r2_signed_headers(
+        'PUT',
+        path,
+        payload_sha256,
+        config,
+        extra_headers={
+            'Cache-Control': cache_control,
+            'Content-Type': content_type,
+        },
+    )
+    headers['Content-Length'] = str(len(payload))
+    with request('PUT', path, host=config['endpoint_host'], expected=200, headers=headers, body=payload, timeout=60):
+        print(f"Published {object_key} to R2 bucket {config['bucket']} ({len(payload)} bytes, Cache-Control: {cache_control})")
+
+
+def extract_minisign_signed_version(sig_text):
+    for line in sig_text.splitlines():
+        if line.startswith('trusted comment:'):
+            comment = line[len('trusted comment:'):].strip()
+            found = None
+            for token in comment.split('\t'):
+                if token.startswith('version:'):
+                    val = token[len('version:'):]
+                    if not val or found is not None:
+                        return None
+                    found = val
+            return found
+    return None
+
+
+def validate_minisign_signature(sig_text, version, filename):
+    stripped = sig_text.strip()
+    if not stripped or len(stripped) > 4096:
+        raise PreviewError(f'invalid minisign signature for {filename}')
+    signed_version = extract_minisign_signed_version(stripped)
+    if signed_version != version:
+        raise PreviewError(
+            f'minisign trusted comment version mismatch for {filename}: expected {version}, got {signed_version!r}'
+        )
+    return stripped + '\n'
+
+
+def build_update_manifest(version, public_host, updater_entries, *, pub_date=None, notes=None):
+    timestamp = pub_date or datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    platforms = {}
+    for manifest_key, entry in sorted(updater_entries.items()):
+        filename = entry['filename']
+        platforms[manifest_key] = {
+            'url': f'https://{public_host}{PUBLIC}/{version}/{filename}',
+            'signature': entry['signature'],
+            'sha256': entry['sha256'],
+            'size': entry['size'],
+        }
+    return {
+        'version': version,
+        'pub_date': timestamp,
+        'notes': notes or f'Korvexor Gateway v{version}',
+        'platforms': platforms,
+    }
+
+
+def verify_public_sig(version, filename, expected_sig_bytes, *, host=HOST):
+    path = f'{PUBLIC}/{version}/{filename}.sig'
+    with request('GET', path, host=host, headers={'Accept-Encoding': 'identity'}) as response:
+        actual = response.read(4097)
+    if actual != expected_sig_bytes:
+        raise PreviewError(f'public minisign signature differs for {filename}')
+    print(f'Public readback of {filename}.sig from {host} verified')
+
+
+def verify_public_manifest(expected_bytes, version, *, host=HOST):
+    path = f'/{R2_MANIFEST_KEY}'
+    with request('GET', path, host=host, headers={'Accept-Encoding': 'identity'}) as response:
+        actual = response.read(MAX_METADATA + 1)
+    if actual != expected_bytes:
+        raise PreviewError('public latest.json manifest readback differs from uploaded payload')
+    parsed = json.loads(actual.decode('utf-8'))
+    if parsed.get('version') != version:
+        raise PreviewError('public latest.json version mismatch')
+    expected_keys = {manifest_key for manifest_key, _ in UPDATER_PACKAGES.values()}
+    if set(parsed.get('platforms', {})) != expected_keys:
+        raise PreviewError('public latest.json missing required platform entries')
+    print(f'Public readback of {R2_MANIFEST_KEY} from {host} verified (v{version})')
 
 
 def upload(version, platform, source):
@@ -344,8 +460,8 @@ def mirror_release_to_r2(config, version, digests, staging_dir):
 
 
 def stage_artifact(version, platform, source, output_dir):
-    filename = artifact_names(version)[platform]
-    if source.is_symlink() or source.suffix != f'.{PACKAGE_TYPES[platform]}' or not source.is_file():
+    filename, expected_suffix = stage_filename(version, platform)
+    if source.is_symlink() or not source.name.endswith(f'.{expected_suffix}') or not source.is_file():
         raise PreviewError('installer type does not match the release platform')
     with source.open('rb') as contents:
         length = os.fstat(contents.fileno()).st_size
@@ -361,33 +477,101 @@ def stage_artifact(version, platform, source, output_dir):
     return digest
 
 
+def _verify_staged_file(staging_dir, filename):
+    artifact_path = staging_dir / filename
+    sidecar_path = staging_dir / f'{filename}.sha256'
+    if artifact_path.is_symlink() or not artifact_path.is_file():
+        raise PreviewError(f'missing staged installer {filename}')
+    if sidecar_path.is_symlink() or not sidecar_path.is_file():
+        raise PreviewError(f'missing staged SHA-256 sidecar for {filename}')
+    with artifact_path.open('rb') as contents:
+        length = os.fstat(contents.fileno()).st_size
+        if not 0 < length <= MAX_BYTES:
+            raise PreviewError(f'staged installer size falls outside the release limit for {filename}')
+        actual = hashlib.file_digest(contents, 'sha256').hexdigest()
+    sidecar = sidecar_path.read_text(encoding='ascii').split()
+    if sidecar != [actual, filename]:
+        raise PreviewError(f'staged SHA-256 sidecar differs for {filename}')
+    return actual, length
+
+
 def verify_staged_dir(version, staging_dir):
     digests = {}
     for filename in artifact_names(version).values():
-        artifact_path = staging_dir / filename
-        sidecar_path = staging_dir / f'{filename}.sha256'
-        if artifact_path.is_symlink() or not artifact_path.is_file():
-            raise PreviewError(f'missing staged installer {filename}')
-        if sidecar_path.is_symlink() or not sidecar_path.is_file():
-            raise PreviewError(f'missing staged SHA-256 sidecar for {filename}')
-        with artifact_path.open('rb') as contents:
-            length = os.fstat(contents.fileno()).st_size
-            if not 0 < length <= MAX_BYTES:
-                raise PreviewError(f'staged installer size falls outside the release limit for {filename}')
-            actual = hashlib.file_digest(contents, 'sha256').hexdigest()
-        sidecar = sidecar_path.read_text(encoding='ascii').split()
-        if sidecar != [actual, filename]:
-            raise PreviewError(f'staged SHA-256 sidecar differs for {filename}')
+        actual, _ = _verify_staged_file(staging_dir, filename)
         digests[filename] = actual
     return digests
 
 
-def publish_r2(version, sha, staging_dir):
+def verify_staged_updater_dir(version, staging_dir):
+    entries = {}
+    for _, (manifest_key, filename) in updater_artifact_names(version).items():
+        actual_sha, size = _verify_staged_file(staging_dir, filename)
+        sig_path = staging_dir / f'{filename}.sig'
+        if sig_path.is_symlink() or not sig_path.is_file():
+            raise PreviewError(f'missing minisign signature sidecar for {filename}')
+        sig_text = validate_minisign_signature(sig_path.read_text(encoding='utf-8'), version, filename)
+        entries[manifest_key] = {
+            'filename': filename,
+            'sha256': actual_sha,
+            'size': size,
+            'signature': sig_text.strip(),
+            'sig_bytes': sig_path.read_bytes(),
+            'sig_path': sig_path,
+        }
+    return entries
+
+
+def publish_r2(version, sha, staging_dir, *, with_updater=False):
     if (existing := tag_source(f'v{version}')) is not None and existing != sha:
         raise PreviewError('GitHub tag already belongs to a different source commit')
     r2 = r2_config(required=True)
     digests = verify_staged_dir(version, staging_dir)
+    updater_entries = verify_staged_updater_dir(version, staging_dir) if with_updater else None
+
     mirror_release_to_r2(r2, version, digests, staging_dir)
+
+    if updater_entries is not None:
+        prefix = f"{PUBLIC.lstrip('/')}/{version}"
+        # Upload macOS .app.tar.gz archives (not already uploaded by mirror_release_to_r2) and all .sig files.
+        for entry in updater_entries.values():
+            filename = entry['filename']
+            if filename not in digests:
+                artifact_path = staging_dir / filename
+                sidecar_path = staging_dir / f'{filename}.sha256'
+                upload_r2_file(r2, f'{prefix}/{filename}', artifact_path, entry['sha256'], 'application/octet-stream')
+                sidecar_digest = hashlib.sha256(sidecar_path.read_bytes()).hexdigest()
+                upload_r2_file(
+                    r2,
+                    f'{prefix}/{filename}.sha256',
+                    sidecar_path,
+                    sidecar_digest,
+                    'text/plain; charset=utf-8',
+                )
+                verify_public_file(version, filename, entry['sha256'], host=r2['public_host'])
+
+            sig_digest = hashlib.sha256(entry['sig_bytes']).hexdigest()
+            upload_r2_file(
+                r2,
+                f'{prefix}/{filename}.sig',
+                entry['sig_path'],
+                sig_digest,
+                'text/plain; charset=utf-8',
+            )
+            verify_public_sig(version, filename, entry['sig_bytes'], host=r2['public_host'])
+
+        # Atomically publish mutable latest.json ONLY after every versioned artifact + .sig verified on public host.
+        manifest = build_update_manifest(version, r2['public_host'], updater_entries)
+        manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + '\n').encode('utf-8')
+        upload_r2_bytes(
+            r2,
+            R2_MANIFEST_KEY,
+            manifest_bytes,
+            'application/json; charset=utf-8',
+            cache_control=R2_MANIFEST_CACHE_CONTROL,
+        )
+        verify_public_manifest(manifest_bytes, version, host=r2['public_host'])
+
     publish_github_release(version, sha, download_host=r2['public_host'])
 
 
@@ -419,7 +603,7 @@ def main():
     commands.add_parser('probe')
     commands.add_parser('probe-r2')
     stage = commands.add_parser('stage')
-    stage.add_argument('platform', choices=PACKAGE_TYPES)
+    stage.add_argument('platform', choices=STAGE_TYPES)
     stage.add_argument('file', type=Path)
     stage.add_argument('output_dir', type=Path)
     send = commands.add_parser('upload')
@@ -427,6 +611,7 @@ def main():
     send.add_argument('file', type=Path)
     pub_r2 = commands.add_parser('publish-r2')
     pub_r2.add_argument('staging_dir', type=Path)
+    pub_r2.add_argument('--with-updater', action='store_true')
     commands.add_parser('finalize')
     args = parser.parse_args()
 
@@ -447,7 +632,7 @@ def main():
     elif args.command == 'upload':
         upload(args.version, args.platform, args.file)
     elif args.command == 'publish-r2':
-        publish_r2(args.version, sha, args.staging_dir)
+        publish_r2(args.version, sha, args.staging_dir, with_updater=args.with_updater)
     else:
         finalize(args.version, sha)
 

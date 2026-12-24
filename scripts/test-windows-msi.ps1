@@ -18,12 +18,12 @@ $repo = Split-Path -Parent $PSScriptRoot
 $markerKey = 'HKLM:\Software\Korvexor\GatewayDesktop\Installer'
 $legacyKey = 'HKCU:\Software\Korvexor\GatewayDesktop\Installer'
 $appsKey = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\KorvexorGatewayDesktop'
-$shortcutName = 'Korvexor Gateway Desktop.lnk'
+$shortcutName = 'Korvexor Gateway.lnk'
 $links = @(
     (Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) $shortcutName)
     (Join-Path ([Environment]::GetFolderPath('CommonPrograms')) $shortcutName)
 )
-$uninstallLink = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Uninstall Korvexor Gateway Desktop.lnk'
+$uninstallLink = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Uninstall Korvexor Gateway.lnk'
 $allLinks = @($links) + $uninstallLink
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -80,7 +80,7 @@ function Test-InstalledLinksAndRegistration([string] $directory) {
     $marker = Get-ItemProperty -LiteralPath $markerKey
     $entry = Get-ItemProperty -LiteralPath "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$($marker.ProductCode)"
     if ($marker.InstallPath.TrimEnd('\') -ne $directory -or $entry.WindowsInstaller -ne 1 -or
-        $entry.SystemComponent -eq 1 -or $entry.DisplayName -ne 'Korvexor Gateway Desktop' -or
+        $entry.SystemComponent -eq 1 -or $entry.DisplayName -ne 'Korvexor Gateway' -or
         $entry.InstallLocation.TrimEnd('\') -ne $directory -or (Test-Path -LiteralPath $appsKey)) {
         throw 'The installed product must have one visible native MSI registration.'
     }
@@ -225,11 +225,16 @@ static class GatewayDataFixtures
         string config = Path.Combine(codex, "config.toml");
         string journal = Path.Combine(codex, ".korvexor-desktop.json");
         string policy = Path.Combine(roaming, "claude-windows-policy.json");
+        string settings = Path.Combine(roaming, "settings.json");
         string webview = Path.Combine(local, "EBWebView");
+        string updates = Path.Combine(local, "updates");
         Directory.CreateDirectory(roaming);
         Directory.CreateDirectory(codex);
         Directory.CreateDirectory(webview);
+        Directory.CreateDirectory(Path.Combine(updates, "0.4.1"));
         File.WriteAllText(Path.Combine(webview, "cache"), "Gateway Desktop fixture");
+        File.WriteAllText(Path.Combine(updates, "0.4.1", "ready.json"), "{\"version\":\"0.4.1\"}");
+        File.WriteAllText(settings, "{\"schema_version\":1,\"launch_on_startup\":true}");
         File.WriteAllText(config, "model = 'unrelated'");
 
         File.WriteAllText(record, "{\"phase\":\"restore_restart\",\"restart\":\"pending\",\"manual_import_confirmed\":false,\"verification\":null}");

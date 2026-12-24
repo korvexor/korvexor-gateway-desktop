@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod account_service;
+pub mod autostart;
 #[cfg(all(
     feature = "live",
     any(windows, target_os = "macos"),
@@ -31,6 +32,7 @@ mod platform;
 #[cfg(all(feature = "live", windows, not(debug_assertions)))]
 #[path = "desktop/windows.rs"]
 mod platform;
+pub mod settings;
 #[cfg(feature = "desktop")]
 pub mod single_instance;
 #[cfg(all(feature = "live", windows, not(debug_assertions)))]

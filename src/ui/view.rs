@@ -1,5 +1,5 @@
 use crate::desktop::installer_jobs::InstallProgress;
-use crate::desktop::updater::InstallOutcome;
+use crate::desktop::updater::{InstallOutcome, UpdateCheckOutcome, UpdateStatus};
 use crate::desktop::worker::{AppEvent, Worker, WorkerCommand};
 use crate::desktop::{Client, Desktop};
 use crate::gateway::GATEWAY_ROOT;
@@ -459,8 +459,39 @@ impl GatewayApp {
                 }
             }
 
+            AppEvent::SettingsLoaded { .. }
+            | AppEvent::SettingsSaved(_)
+            | AppEvent::AutostartUpdated { .. }
+            | AppEvent::StagedUpdateHydrated(_)
+            | AppEvent::UpdateDownloadProgress { .. }
+            | AppEvent::UpdateDownloadFinished { .. } => {}
+
             AppEvent::UpdateChecked { manual, result } => match result {
-                Ok(status) => self.model.apply_update_status(status, manual),
+                Ok(outcome) => {
+                    let status = match outcome {
+                        UpdateCheckOutcome::Unavailable(reason) => UpdateStatus {
+                            state: "unavailable",
+                            version: self.model.app_version.clone(),
+                            message: reason,
+                        },
+                        UpdateCheckOutcome::UpToDate { .. } => UpdateStatus {
+                            state: "current",
+                            version: self.model.app_version.clone(),
+                            message: "当前暂无可用更新".into(),
+                        },
+                        UpdateCheckOutcome::Available { update, .. } => UpdateStatus {
+                            state: "available",
+                            message: format!("可更新到 {}", update.version),
+                            version: update.version,
+                        },
+                        UpdateCheckOutcome::AlreadyReady { staged, .. } => UpdateStatus {
+                            state: "available",
+                            message: format!("v{} 已下载就绪", staged.version),
+                            version: staged.version,
+                        },
+                    };
+                    self.model.apply_update_status(status, manual);
+                }
                 Err(error) => self.model.apply_update_check_error(error, manual),
             },
 
@@ -1521,13 +1552,15 @@ impl eframe::App for GatewayApp {
             self.handle_event(ctx, event);
         }
 
-        if ctx.input(|i| i.viewport().close_requested())
-            && !self.closing_for_update
-            && (self.worker.in_progress() || self.model.busy)
-        {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.model.global_status = "请等待当前操作完成".into();
-            self.model.global_status_error = true;
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if !self.closing_for_update && (self.worker.in_progress() || self.model.busy) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.model.global_status = "请等待当前操作完成".into();
+                self.model.global_status_error = true;
+            } else {
+                // Gracefully cancel any non-blocking background update download without blocking close.
+                self.worker.cancel_background_update_download();
+            }
         }
 
         self.tick_timers(ctx);

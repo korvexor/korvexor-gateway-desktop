@@ -53,7 +53,7 @@ try {
     if ($LASTEXITCODE) { throw 'Unable to identify build source.' }
     $dirty = [bool](git status --porcelain)
     $information = [ordered]@{
-        product = 'Korvexor Gateway Desktop'; version = $version
+        product = 'Korvexor Gateway'; version = $version
         sourceRevision = $revision; sourceModified = $dirty; localBuild = [bool]$LocalBuild
         builtAt = [DateTime]::UtcNow.ToString('o')
         executableSha256 = (Get-FileHash -LiteralPath $application -Algorithm SHA256).Hash.ToLowerInvariant()

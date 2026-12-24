@@ -119,6 +119,22 @@ pub fn app_local_data_dir() -> Result<PathBuf, String> {
     }
 }
 
+pub fn updates_staging_dir() -> Result<PathBuf, String> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok(home_dir()?
+            .join("Library")
+            .join("Caches")
+            .join(APP_IDENTIFIER)
+            .join("updates"))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(app_local_data_dir()?.join("updates"))
+    }
+}
+
 pub fn download_dir() -> Result<PathBuf, String> {
     #[cfg(feature = "desktop")]
     if let Some(dir) = directories::UserDirs::new()

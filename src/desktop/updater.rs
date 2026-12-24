@@ -1,3 +1,4 @@
+use crate::configuration::atomic_write;
 use crate::desktop::Desktop;
 use crate::desktop::installer_jobs::InstallerJobs;
 use crate::desktop::update_policy;
@@ -16,10 +17,12 @@ use reqwest::blocking::Client as HttpClient;
 #[cfg(all(feature = "live", any(windows, target_os = "macos")))]
 use reqwest::header::{ACCEPT, CONTENT_RANGE, ETAG, IF_RANGE, RANGE};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, Read};
 #[cfg(all(feature = "live", any(windows, target_os = "macos")))]
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
 #[cfg(any(test, all(feature = "live", target_os = "macos", not(debug_assertions))))]
 use std::path::Component;
 use std::path::{Path, PathBuf};
@@ -27,7 +30,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(all(feature = "live", any(windows, target_os = "macos")))]
 use std::time::{Duration, Instant};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 
 include!(concat!(env!("OUT_DIR"), "/update_channel.rs"));
@@ -35,6 +38,9 @@ include!(concat!(env!("OUT_DIR"), "/update_channel.rs"));
 pub const UNAVAILABLE: &str = "此版本或安装方式暂未启用在线更新";
 
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+const MAX_UPDATE_BYTES: u64 = 256 * 1024 * 1024;
+const STREAM_READ_BUFFER_BYTES: usize = 64 * 1024;
+const READY_METADATA_FILE: &str = "ready.json";
 #[cfg(all(feature = "live", any(windows, target_os = "macos")))]
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(20);
 #[cfg(all(feature = "live", any(windows, target_os = "macos")))]
@@ -43,8 +49,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(all(feature = "live", any(windows, target_os = "macos")))]
 const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
-#[cfg(all(feature = "live", any(windows, target_os = "macos")))]
-const MAX_UPDATE_BYTES: u64 = 256 * 1024 * 1024;
 #[cfg(all(feature = "live", any(windows, target_os = "macos")))]
 const MAX_UPDATE_DURATION: Duration = Duration::from_secs(600);
 #[cfg(all(feature = "live", any(windows, target_os = "macos")))]
@@ -83,11 +87,90 @@ pub struct PendingUpdate {
     pub version: String,
     pub download_url: Url,
     pub signature: String,
+    pub sha256: Option<String>,
+    pub size: Option<u64>,
+    pub notes: Option<String>,
+    pub pub_date: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedUpdate {
+    pub version: String,
+    pub filename: String,
+    pub staged_path: PathBuf,
+    pub sha256: String,
+    pub signature: String,
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub pub_date: Option<String>,
+    pub downloaded_at_unix: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateCheckOutcome {
+    Unavailable(String),
+    UpToDate {
+        checked_at_unix: u64,
+    },
+    Available {
+        update: PendingUpdate,
+        checked_at_unix: u64,
+    },
+    AlreadyReady {
+        staged: StagedUpdate,
+        checked_at_unix: u64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateUiState {
+    Unavailable {
+        reason: String,
+    },
+    Idle {
+        last_checked_unix: u64,
+    },
+    Checking {
+        manual: bool,
+    },
+    UpToDate {
+        checked_at_unix: u64,
+    },
+    Available {
+        update: PendingUpdate,
+    },
+    Downloading {
+        version: String,
+        downloaded: u64,
+        total: Option<u64>,
+        notes: Option<String>,
+    },
+    ReadyToInstall {
+        staged: StagedUpdate,
+    },
+    Installing {
+        version: String,
+    },
+    Error {
+        message: String,
+        retryable: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowsHandoff {
+    pub msi_path: PathBuf,
+    pub staging_dir: PathBuf,
+    pub log_path: Option<PathBuf>,
+    pub executable: PathBuf,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InstallOutcome {
     WindowsInstallerLaunched,
+    WindowsInstallerHandoff(WindowsHandoff),
     MacosBundleReplaced(PathBuf),
 }
 
@@ -145,6 +228,10 @@ pub fn extract_signed_version(trusted_comment: &str) -> Option<&str> {
 #[derive(Deserialize)]
 struct Manifest {
     version: String,
+    #[serde(default)]
+    pub_date: Option<String>,
+    #[serde(default)]
+    notes: Option<String>,
     platforms: BTreeMap<String, ManifestPlatform>,
 }
 
@@ -152,6 +239,29 @@ struct Manifest {
 struct ManifestPlatform {
     url: String,
     signature: String,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    size: Option<u64>,
+}
+
+fn is_valid_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_safe_version_dir_name(version: &str) -> bool {
+    !version.is_empty()
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+        && !version.contains("..")
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 pub fn parse_manifest_for_platform(
@@ -197,10 +307,37 @@ pub fn parse_manifest_for_platform(
         return Err("更新清单中的安装包地址或签名无效".into());
     }
 
+    let sha256 = match entry.sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(hex) if is_valid_sha256_hex(hex) => Some(hex.to_ascii_lowercase()),
+        Some(_) => return Err("更新清单中的安装包地址或签名无效".into()),
+        None => None,
+    };
+    if let Some(size) = entry.size
+        && (size == 0 || size > MAX_UPDATE_BYTES)
+    {
+        return Err("更新清单中的安装包地址或签名无效".into());
+    }
+    let notes = manifest
+        .notes
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let pub_date = manifest
+        .pub_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
     Ok(Some(PendingUpdate {
         version: manifest.version,
         download_url,
         signature: signature.to_owned(),
+        sha256,
+        size: entry.size,
+        notes,
+        pub_date,
     }))
 }
 
@@ -435,6 +572,22 @@ impl UpdateChannel {
     ) -> Result<(), String> {
         verify_signature_with_key(&self.pubkey, payload, signature_raw, expected_version)
     }
+
+    pub fn verify_file_signature(
+        &self,
+        path: &Path,
+        signature_raw: &str,
+        expected_version: &str,
+        expected_sha256: Option<&str>,
+    ) -> Result<(String, u64), String> {
+        verify_file_streaming_with_key(
+            &self.pubkey,
+            path,
+            signature_raw,
+            expected_version,
+            expected_sha256,
+        )
+    }
 }
 
 #[cfg(all(feature = "live", any(windows, target_os = "macos")))]
@@ -499,17 +652,255 @@ pub fn verify_update_signature(
     verify_signature_with_key(&pubkey, payload, signature_raw, expected_version)
 }
 
+fn format_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub fn compute_file_sha256_streaming(path: &Path) -> Result<(String, u64), String> {
+    let meta = fs::symlink_metadata(path).map_err(|_| "更新包校验失败，已停止更新")?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err("更新包校验失败，已停止更新".into());
+    }
+    let mut file = fs::File::open(path).map_err(|_| "更新包校验失败，已停止更新")?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; STREAM_READ_BUFFER_BYTES];
+    let mut total = 0u64;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total = total
+                    .checked_add(n as u64)
+                    .ok_or("更新包长度超出安全上限")?;
+                if total > MAX_UPDATE_BYTES {
+                    return Err("更新包长度超出安全上限".into());
+                }
+                hasher.update(&buf[..n]);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err("更新包校验失败，已停止更新".into()),
+        }
+    }
+    if total == 0 {
+        return Err("更新包校验失败，已停止更新".into());
+    }
+    let digest = format_hex_lower(&hasher.finalize());
+    Ok((digest, total))
+}
+
 #[cfg(all(feature = "live", any(windows, target_os = "macos")))]
-fn http_client(timeout: Duration, error_message: &'static str) -> Result<HttpClient, String> {
-    HttpClient::builder()
+fn verify_file_streaming_with_key(
+    pubkey: &PublicKey,
+    path: &Path,
+    signature_raw: &str,
+    expected_version: &str,
+    expected_sha256: Option<&str>,
+) -> Result<(String, u64), String> {
+    let meta = fs::symlink_metadata(path).map_err(|_| SIGNATURE_VERIFY_ERROR)?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err(SIGNATURE_VERIFY_ERROR.into());
+    }
+    let signature = parse_signature(signature_raw)?;
+    let signed_version =
+        extract_signed_version(signature.trusted_comment()).ok_or(SIGNATURE_VERIFY_ERROR)?;
+    if signed_version != expected_version {
+        return Err(SIGNATURE_VERIFY_ERROR.into());
+    }
+    let mut verifier = pubkey
+        .verify_stream(&signature)
+        .map_err(|_| SIGNATURE_VERIFY_ERROR)?;
+    let mut file = fs::File::open(path).map_err(|_| SIGNATURE_VERIFY_ERROR)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; STREAM_READ_BUFFER_BYTES];
+    let mut total = 0u64;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total = total
+                    .checked_add(n as u64)
+                    .ok_or("更新包长度超出安全上限")?;
+                if total > MAX_UPDATE_BYTES {
+                    return Err("更新包长度超出安全上限".into());
+                }
+                hasher.update(&buf[..n]);
+                verifier.update(&buf[..n]);
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return Err(SIGNATURE_VERIFY_ERROR.into()),
+        }
+    }
+    if total == 0 {
+        return Err(SIGNATURE_VERIFY_ERROR.into());
+    }
+    verifier.finalize().map_err(|_| SIGNATURE_VERIFY_ERROR)?;
+    let digest = format_hex_lower(&hasher.finalize());
+    if let Some(expected) = expected_sha256
+        && digest != expected.trim().to_ascii_lowercase()
+    {
+        return Err("更新包 SHA-256 校验失败，已停止更新".into());
+    }
+    Ok((digest, total))
+}
+
+#[cfg(all(feature = "live", any(windows, target_os = "macos")))]
+pub fn verify_update_file_signature(
+    pubkey_raw: &str,
+    path: &Path,
+    signature_raw: &str,
+    expected_version: &str,
+    expected_sha256: Option<&str>,
+) -> Result<(String, u64), String> {
+    let pubkey = parse_public_key(pubkey_raw)?;
+    verify_file_streaming_with_key(&pubkey, path, signature_raw, expected_version, expected_sha256)
+}
+
+/// Normalizes a Windows `Internet Settings\ProxyServer` string (single endpoint or
+/// semicolon-separated protocol map like `http=127.0.0.1:8080;https=127.0.0.1:7890`)
+/// into an HTTP/HTTPS proxy URL suitable for `reqwest::Proxy::https`.
+pub fn parse_windows_proxy_server(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let chosen = if trimmed.contains('=') {
+        let mut https_entry = None;
+        let mut http_entry = None;
+        for pair in trimmed.split(';') {
+            let pair = pair.trim();
+            let Some((scheme, target)) = pair.split_once('=') else {
+                continue;
+            };
+            let target = target.trim();
+            if target.is_empty() {
+                continue;
+            }
+            match scheme.trim().to_ascii_lowercase().as_str() {
+                "https" => https_entry = Some(target),
+                "http" => http_entry = Some(target),
+                _ => {}
+            }
+        }
+        https_entry.or(http_entry)?
+    } else {
+        trimmed
+    };
+    normalize_proxy_url(chosen)
+}
+
+fn normalize_proxy_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let parsed = Url::parse(&candidate).ok()?;
+    match parsed.scheme() {
+        "http" | "https" if parsed.has_host() => Some(parsed.to_string()),
+        _ => None,
+    }
+}
+
+#[cfg(all(feature = "live", any(windows, target_os = "macos")))]
+fn detect_system_https_proxy() -> Option<String> {
+    for var in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+        if let Ok(val) = std::env::var(var)
+            && let Some(normalized) = normalize_proxy_url(&val)
+        {
+            return Some(normalized);
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use winreg::RegKey;
+        use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let internet = hkcu
+            .open_subkey_with_flags(
+                r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+                KEY_READ,
+            )
+            .ok()?;
+        let enabled: u32 = internet.get_value("ProxyEnable").unwrap_or(0);
+        if enabled != 1 {
+            return None;
+        }
+        let server: String = internet.get_value("ProxyServer").ok()?;
+        return parse_windows_proxy_server(&server);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Command;
+        let output = Command::new("/usr/sbin/scutil").arg("--proxy").output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut enabled = false;
+        let mut host: Option<String> = None;
+        let mut port: Option<String> = None;
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some((k, v)) = line.split_once(':') {
+                let k = k.trim();
+                let v = v.trim();
+                match k {
+                    "HTTPSEnable" => enabled = v == "1",
+                    "HTTPSProxy" if !v.is_empty() => host = Some(v.to_owned()),
+                    "HTTPSPort" if !v.is_empty() => port = Some(v.to_owned()),
+                    _ => {}
+                }
+            }
+        }
+        if enabled
+            && let (Some(h), Some(p)) = (host, port)
+        {
+            return normalize_proxy_url(&format!("{h}:{p}"));
+        }
+        return None;
+    }
+}
+
+#[cfg(all(feature = "live", any(windows, target_os = "macos")))]
+fn http_client_with_proxy(
+    timeout: Duration,
+    proxy_url: Option<&str>,
+    error_message: &'static str,
+) -> Result<HttpClient, String> {
+    let mut builder = HttpClient::builder()
         .https_only(true)
-        .no_proxy()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(timeout)
         .tcp_keepalive(TCP_KEEPALIVE)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| error_message.into())
+        .redirect(reqwest::redirect::Policy::none());
+    match proxy_url {
+        Some(raw) => {
+            let proxy = reqwest::Proxy::https(raw).map_err(|_| error_message.to_string())?;
+            builder = builder.proxy(proxy);
+        }
+        None => {
+            builder = builder.no_proxy();
+        }
+    }
+    builder.build().map_err(|_| error_message.into())
+}
+
+#[cfg(all(feature = "live", any(windows, target_os = "macos")))]
+fn http_client(timeout: Duration, error_message: &'static str) -> Result<HttpClient, String> {
+    http_client_with_proxy(timeout, None, error_message)
 }
 
 #[cfg(all(feature = "live", any(windows, target_os = "macos")))]
@@ -517,13 +908,29 @@ pub fn fetch_manifest(
     channel: &UpdateChannel,
     current_version: &str,
 ) -> Result<Option<PendingUpdate>, String> {
-    let client = http_client(MANIFEST_TIMEOUT, "无法初始化桌面工具更新")?;
+    let direct_client = http_client_with_proxy(MANIFEST_TIMEOUT, None, "无法初始化桌面工具更新")?;
     let deadline = Instant::now() + MANIFEST_TIMEOUT;
-    let mut response = client
+    let mut response = match direct_client
         .get(channel.endpoint.clone())
         .header(ACCEPT, "application/json")
         .send()
-        .map_err(|_| "无法检查桌面工具更新，请检查网络或代理设置后重试")?;
+    {
+        Ok(resp) => resp,
+        Err(_) => {
+            if let Some(proxy) = detect_system_https_proxy()
+                && let Ok(proxy_client) =
+                    http_client_with_proxy(MANIFEST_TIMEOUT, Some(&proxy), "无法初始化桌面工具更新")
+            {
+                proxy_client
+                    .get(channel.endpoint.clone())
+                    .header(ACCEPT, "application/json")
+                    .send()
+                    .map_err(|_| "无法检查桌面工具更新，请检查网络或代理设置后重试")?
+            } else {
+                return Err("无法检查桌面工具更新，请检查网络或代理设置后重试".into());
+            }
+        }
+    };
     let status = response.status().as_u16();
     if status == 204 {
         return Ok(None);
@@ -736,6 +1143,440 @@ where
     }
 }
 
+#[cfg(all(feature = "live", any(windows, target_os = "macos")))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PartMeta {
+    url: String,
+    etag: Option<String>,
+    total: Option<u64>,
+}
+
+#[cfg(all(feature = "live", any(windows, target_os = "macos")))]
+fn load_part_meta(meta_path: &Path, expected_url: &str) -> Option<PartMeta> {
+    let meta = fs::symlink_metadata(meta_path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return None;
+    }
+    let raw = fs::read_to_string(meta_path).ok()?;
+    let parsed: PartMeta = serde_json::from_str(&raw).ok()?;
+    (parsed.url == expected_url).then_some(parsed)
+}
+
+#[cfg(all(feature = "live", any(windows, target_os = "macos")))]
+fn save_part_meta(meta_path: &Path, meta: &PartMeta) {
+    if let Ok(encoded) = serde_json::to_vec(meta) {
+        let _ = atomic_write(meta_path, &encoded);
+    }
+}
+
+/// Streams an update artifact directly to `part_path` in 64KB chunks with HTTP `Range`/`If-Range`
+/// resume across transient failures and restarts, capped at `MAX_UPDATE_BYTES`, with Direct-first
+/// -> System-Proxy fallback.
+#[cfg(all(feature = "live", any(windows, target_os = "macos")))]
+pub fn download_to_disk_resumable<F>(
+    url: &Url,
+    part_path: &Path,
+    meta_path: &Path,
+    cancel: &UpdateCancel,
+    mut on_progress: F,
+) -> Result<u64, String>
+where
+    F: FnMut(UpdateProgress),
+{
+    use std::io::{Seek, SeekFrom, Write};
+
+    let mut use_proxy: Option<String> = None;
+    let mut client = http_client_with_proxy(IO_TIMEOUT, None, "无法建立安全更新连接")?;
+    let cancel_flag = cancel.flag();
+    let deadline = Instant::now() + MAX_UPDATE_DURATION;
+
+    if let Ok(meta) = fs::symlink_metadata(part_path)
+        && (meta.is_dir() || meta.file_type().is_symlink())
+    {
+        return Err("更新缓存文件路径异常".into());
+    }
+
+    let (mut file, mut downloaded, mut expected_total, mut etag) =
+        if let Some(prev) = load_part_meta(meta_path, url.as_str())
+            && let Ok(existing) = fs::OpenOptions::new().read(true).write(true).open(part_path)
+            && let Ok(len) = existing.metadata().map(|m| m.len())
+            && len <= MAX_UPDATE_BYTES
+            && prev.total.is_none_or(|t| len <= t)
+        {
+            let mut f = existing;
+            f.seek(SeekFrom::End(0))
+                .map_err(|_| "无法读取更新缓存文件".to_string())?;
+            (f, len, prev.total, prev.etag)
+        } else {
+            let _ = fs::remove_file(part_path);
+            let _ = fs::remove_file(meta_path);
+            let f = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(part_path)
+                .map_err(|_| "无法创建更新缓存文件".to_string())?;
+            (f, 0u64, None, None)
+        };
+
+    let mut consecutive_failures = 0usize;
+    let mut full_restarts = 0usize;
+    let mut last_report = Instant::now();
+    let mut read_buf = vec![0u8; DOWNLOAD_READ_BUFFER_BYTES];
+
+    on_progress(UpdateProgress {
+        phase: "downloading",
+        downloaded,
+        total: expected_total,
+    });
+
+    if let Some(total) = expected_total
+        && downloaded == total
+        && total > 0
+    {
+        file.sync_all()
+            .map_err(|_| "无法保存更新缓存文件".to_string())?;
+        return Ok(downloaded);
+    }
+
+    loop {
+        if cancel.is_cancelled() {
+            return Err(CANCELLED_ERROR.into());
+        }
+        if Instant::now() >= deadline {
+            return Err("下载桌面工具更新超时，请稍后重试".into());
+        }
+
+        let offset = downloaded;
+        let build_req = |http: &HttpClient| {
+            let mut req = http
+                .get(url.clone())
+                .header(ACCEPT, "application/octet-stream")
+                .header("Accept-Encoding", "identity");
+            if offset > 0 {
+                req = req.header(RANGE, format!("bytes={offset}-"));
+                if let Some(tag) = &etag {
+                    req = req.header(IF_RANGE, tag);
+                }
+            }
+            req
+        };
+
+        let mut response = match build_req(&client).send() {
+            Ok(response) => response,
+            Err(_) => {
+                // Direct-first -> System-Proxy fallback on initial transport failure.
+                if use_proxy.is_none()
+                    && let Some(proxy) = detect_system_https_proxy()
+                    && let Ok(proxy_client) =
+                        http_client_with_proxy(IO_TIMEOUT, Some(&proxy), "无法建立安全更新连接")
+                {
+                    use_proxy = Some(proxy);
+                    client = proxy_client;
+                    if let Ok(resp) = build_req(&client).send() {
+                        resp
+                    } else {
+                        consecutive_failures += 1;
+                        if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                            return Err("无法下载桌面工具更新包，请检查网络或代理设置后重试".into());
+                        }
+                        let delay = Duration::from_secs(
+                            BACKOFF_SECONDS
+                                [(consecutive_failures - 1).min(BACKOFF_SECONDS.len() - 1)],
+                        );
+                        sleep_interruptible(delay, &cancel_flag)?;
+                        continue;
+                    }
+                } else {
+                    consecutive_failures += 1;
+                    if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                        return Err("无法下载桌面工具更新包，请检查网络或代理设置后重试".into());
+                    }
+                    let delay = Duration::from_secs(
+                        BACKOFF_SECONDS
+                            [(consecutive_failures - 1).min(BACKOFF_SECONDS.len() - 1)],
+                    );
+                    sleep_interruptible(delay, &cancel_flag)?;
+                    continue;
+                }
+            }
+        };
+
+        let status = response.status().as_u16();
+        if matches!(status, 502..=504) {
+            consecutive_failures += 1;
+            if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                return Err("无法下载桌面工具更新包，请稍后重试".into());
+            }
+            let delay = Duration::from_secs(
+                BACKOFF_SECONDS[(consecutive_failures - 1).min(BACKOFF_SECONDS.len() - 1)],
+            );
+            sleep_interruptible(delay, &cancel_flag)?;
+            continue;
+        }
+
+        let content_range = response
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok());
+        let content_length = response.content_length();
+        let response_etag = response
+            .headers()
+            .get(ETAG)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+
+        match update_policy::validate_update_response(
+            status,
+            offset,
+            expected_total,
+            content_range,
+            content_length,
+            MAX_UPDATE_BYTES,
+        )? {
+            update_policy::UpdateRangePlan::Append { total } => {
+                if expected_total.is_none() {
+                    expected_total = total;
+                }
+                if etag.is_none() {
+                    etag = response_etag;
+                }
+                save_part_meta(
+                    meta_path,
+                    &PartMeta {
+                        url: url.to_string(),
+                        etag: etag.clone(),
+                        total: expected_total,
+                    },
+                );
+            }
+            update_policy::UpdateRangePlan::RestartFromZero { total } => {
+                full_restarts += 1;
+                if full_restarts > MAX_FULL_RESTARTS {
+                    return Err("更新包下载多次重置，请稍后重试".into());
+                }
+                file.set_len(0)
+                    .and_then(|_| file.seek(SeekFrom::Start(0)))
+                    .map_err(|_| "无法重置更新缓存文件".to_string())?;
+                downloaded = 0;
+                expected_total = total;
+                etag = response_etag;
+                save_part_meta(
+                    meta_path,
+                    &PartMeta {
+                        url: url.to_string(),
+                        etag: etag.clone(),
+                        total: expected_total,
+                    },
+                );
+            }
+        }
+
+        let mut made_progress = false;
+        let mut stream_failed = false;
+        loop {
+            if cancel.is_cancelled() {
+                let _ = file.flush();
+                return Err(CANCELLED_ERROR.into());
+            }
+            if Instant::now() >= deadline {
+                return Err("下载桌面工具更新超时，请稍后重试".into());
+            }
+            match response.read(&mut read_buf) {
+                Ok(0) => break,
+                Ok(count) => {
+                    let next_len = downloaded
+                        .checked_add(count as u64)
+                        .ok_or("更新包长度超出安全上限")?;
+                    if next_len > MAX_UPDATE_BYTES {
+                        return Err("更新包长度超出安全上限".into());
+                    }
+                    if expected_total.is_some_and(|total| next_len > total) {
+                        return Err("更新包长度与清单响应不一致".into());
+                    }
+                    file.write_all(&read_buf[..count])
+                        .map_err(|_| "写入更新缓存文件失败，请检查磁盘空间".to_string())?;
+                    downloaded = next_len;
+                    made_progress = true;
+                    if last_report.elapsed() >= PROGRESS_INTERVAL
+                        || expected_total == Some(downloaded)
+                    {
+                        on_progress(UpdateProgress {
+                            phase: "downloading",
+                            downloaded,
+                            total: expected_total,
+                        });
+                        last_report = Instant::now();
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    stream_failed = true;
+                    break;
+                }
+            }
+        }
+
+        if !stream_failed
+            && expected_total.is_none_or(|total| downloaded == total)
+            && downloaded > 0
+        {
+            file.sync_all()
+                .map_err(|_| "无法保存更新缓存文件".to_string())?;
+            return Ok(downloaded);
+        }
+        if made_progress {
+            consecutive_failures = 0;
+            sleep_interruptible(Duration::from_millis(250), &cancel_flag)?;
+        } else {
+            consecutive_failures += 1;
+            if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                return Err("无法下载桌面工具更新包，请稍后重试".into());
+            }
+            let delay = Duration::from_secs(
+                BACKOFF_SECONDS[(consecutive_failures - 1).min(BACKOFF_SECONDS.len() - 1)],
+            );
+            sleep_interruptible(delay, &cancel_flag)?;
+        }
+    }
+}
+
+pub fn hydrate_staged_update_in_dir<V>(
+    staging_root: &Path,
+    current_version: &str,
+    mut verify_file: V,
+) -> Option<StagedUpdate>
+where
+    V: FnMut(&StagedUpdate) -> Result<(), String>,
+{
+    let Ok(entries) = fs::read_dir(staging_root) else {
+        return None;
+    };
+    let mut best: Option<(String, PathBuf, StagedUpdate)> = None;
+    let mut to_remove: Vec<PathBuf> = Vec::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let Some(dir_name) = entry.file_name().to_str().map(str::to_owned) else {
+            to_remove.push(path);
+            continue;
+        };
+        if !is_safe_version_dir_name(&dir_name) {
+            to_remove.push(path);
+            continue;
+        }
+        match compare_semver(&dir_name, current_version) {
+            Ok(ord) if ord.is_gt() => {}
+            _ => {
+                // Already installed this version (or older / invalid) — clean up stale staging dir.
+                to_remove.push(path);
+                continue;
+            }
+        }
+
+        let ready_path = path.join(READY_METADATA_FILE);
+        let Ok(ready_meta) = fs::symlink_metadata(&ready_path) else {
+            // Incomplete `.part` download for a newer version — leave intact for resume.
+            continue;
+        };
+        if !ready_meta.is_file() || ready_meta.file_type().is_symlink() {
+            to_remove.push(path);
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&ready_path) else {
+            to_remove.push(path);
+            continue;
+        };
+        let Ok(mut staged) = serde_json::from_str::<StagedUpdate>(&raw) else {
+            to_remove.push(path);
+            continue;
+        };
+        if staged.version != dir_name
+            || staged.filename.is_empty()
+            || staged.filename.contains('/')
+            || staged.filename.contains('\\')
+            || !is_valid_sha256_hex(&staged.sha256)
+        {
+            to_remove.push(path);
+            continue;
+        }
+        let expected_file = path.join(&staged.filename);
+        staged.staged_path = expected_file.clone();
+        let Ok(file_meta) = fs::symlink_metadata(&expected_file) else {
+            to_remove.push(path);
+            continue;
+        };
+        if !file_meta.is_file() || file_meta.file_type().is_symlink() {
+            to_remove.push(path);
+            continue;
+        }
+        if verify_file(&staged).is_err() {
+            to_remove.push(path);
+            continue;
+        }
+
+        let is_newer = match &best {
+            None => true,
+            Some((best_ver, _, _)) => {
+                compare_semver(&staged.version, best_ver).is_ok_and(|o| o.is_gt())
+            }
+        };
+        if is_newer {
+            if let Some((_, old_dir, _)) = best.replace((staged.version.clone(), path, staged)) {
+                to_remove.push(old_dir);
+            }
+        } else {
+            to_remove.push(path);
+        }
+    }
+
+    for stale in to_remove {
+        let _ = fs::remove_dir_all(stale);
+    }
+
+    best.map(|(_, _, staged)| staged)
+}
+
+pub fn promote_verified_part(
+    version_dir: &Path,
+    part_path: &Path,
+    meta_path: &Path,
+    filename: &str,
+    update: &PendingUpdate,
+    sha256: String,
+    size_bytes: u64,
+) -> Result<StagedUpdate, String> {
+    let final_path = version_dir.join(filename);
+    if fs::symlink_metadata(&final_path).is_ok() {
+        let _ = fs::remove_file(&final_path);
+    }
+    fs::rename(part_path, &final_path).map_err(|_| "无法保存已校验的更新包".to_string())?;
+    let _ = fs::remove_file(meta_path);
+
+    let staged = StagedUpdate {
+        version: update.version.clone(),
+        filename: filename.to_owned(),
+        staged_path: final_path,
+        sha256,
+        signature: update.signature.clone(),
+        size_bytes,
+        notes: update.notes.clone(),
+        pub_date: update.pub_date.clone(),
+        downloaded_at_unix: unix_now_secs(),
+    };
+    let encoded = serde_json::to_vec_pretty(&staged)
+        .map_err(|_| "无法写入更新缓存元数据".to_string())?;
+    atomic_write(&version_dir.join(READY_METADATA_FILE), &encoded)?;
+    Ok(staged)
+}
+
 pub fn prune_old_update_logs(dir: &Path, keep: usize) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -887,15 +1728,154 @@ fn machine_msi_directory() -> Option<PathBuf> {
     (PathBuf::from(registered).canonicalize().ok()? == path).then_some(path)
 }
 
+#[cfg(any(test, all(feature = "live", windows, not(debug_assertions))))]
+fn stage_windows_msi_from_file(
+    base_temp_dir: &Path,
+    version: &str,
+    source_path: &Path,
+) -> Result<(tempfile::TempDir, PathBuf), String> {
+    if !is_safe_version_dir_name(version) {
+        return Err("更新包校验失败，已停止更新".into());
+    }
+    if !is_real_absolute_dir(base_temp_dir) {
+        return Err("无法安装桌面工具更新，请关闭其他实例后重试".into());
+    }
+    let src_meta = fs::symlink_metadata(source_path)
+        .map_err(|_| "更新包校验失败，已停止更新".to_string())?;
+    if !src_meta.is_file() || src_meta.file_type().is_symlink() {
+        return Err("更新包校验失败，已停止更新".into());
+    }
+
+    let staging_dir = tempfile::Builder::new()
+        .prefix("korvexor-gateway-update-")
+        .tempdir_in(base_temp_dir)
+        .map_err(|_| "无法安装桌面工具更新，请关闭其他实例后重试")?;
+    let mut staged = tempfile::NamedTempFile::new_in(staging_dir.path())
+        .map_err(|_| "无法安装桌面工具更新，请关闭其他实例后重试")?;
+    let mut reader = fs::File::open(source_path)
+        .map_err(|_| "更新包校验失败，已停止更新".to_string())?;
+    io::copy(&mut reader, staged.as_file_mut())
+        .and_then(|_| staged.as_file().sync_all())
+        .map_err(|_| "无法安装桌面工具更新，请关闭其他实例后重试")?;
+
+    let target = staging_dir
+        .path()
+        .join(format!("korvexor-gateway-desktop-{version}.msi"));
+    if !target.is_absolute() {
+        return Err("无法安装桌面工具更新，请关闭其他实例后重试".into());
+    }
+    staged
+        .persist_noclobber(&target)
+        .map_err(|_| "无法安装桌面工具更新，请关闭其他实例后重试")?;
+    Ok((staging_dir, target))
+}
+
+#[cfg(windows)]
+const WINDOWS_HANDOFF_SCRIPT: &str = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$parentPid = 0
+[void][int]::TryParse($env:KORVEXOR_UPDATE_PARENT_PID, [ref]$parentPid)
+if ($parentPid -gt 0) {
+    Wait-Process -Id $parentPid -Timeout 15 -ErrorAction SilentlyContinue
+}
+$msi = $env:KORVEXOR_UPDATE_MSI
+$stageDir = $env:KORVEXOR_UPDATE_STAGE_DIR
+$logPath = $env:KORVEXOR_UPDATE_LOG
+$exePath = $env:KORVEXOR_UPDATE_EXE
+$msiexec = Join-Path $env:SystemRoot 'System32\msiexec.exe'
+$args = @('/i', ('"' + $msi + '"'), '/passive', 'REBOOT=ReallySuppress')
+if ($logPath) {
+    $args += @('/L*V!', ('"' + $logPath + '"'))
+}
+$exitCode = 1603
+try {
+    $proc = Start-Process -FilePath $msiexec -ArgumentList $args -PassThru -Wait
+    if ($null -ne $proc) {
+        $exitCode = $proc.ExitCode
+    }
+} catch {
+    $exitCode = 1223
+}
+if ($stageDir -and (Test-Path -LiteralPath $stageDir)) {
+    Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+if (($exitCode -in @(0, 3010, 1602, 1223)) -and $exePath -and (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+    Start-Process -FilePath $exePath -WorkingDirectory (Split-Path -Parent $exePath)
+}
+"#;
+
+/// Spawns a detached, non-elevated Windows helper that waits for this process to exit,
+/// runs `msiexec /i <staged_msi> /passive REBOOT=ReallySuppress`, cleans up the temp staging dir,
+/// and relaunches `korvexor-gateway-desktop.exe` on success (`0`/`3010`) or UAC cancel (`1602`/`1223`).
+#[cfg(windows)]
+pub fn launch_windows_installer_handoff(handoff: &WindowsHandoff) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+    let system_root = std::env::var_os("SystemRoot")
+        .ok_or("无法安装桌面工具更新，请关闭其他实例后重试")?;
+    let system_root_path = PathBuf::from(&system_root);
+    if !system_root_path.is_absolute() {
+        return Err("无法安装桌面工具更新，请关闭其他实例后重试".into());
+    }
+    let powershell = system_root_path.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let mut command = std::process::Command::new(powershell);
+    command
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            WINDOWS_HANDOFF_SCRIPT,
+        ])
+        .env("KORVEXOR_UPDATE_PARENT_PID", std::process::id().to_string())
+        .env("KORVEXOR_UPDATE_MSI", &handoff.msi_path)
+        .env("KORVEXOR_UPDATE_STAGE_DIR", &handoff.staging_dir)
+        .env("KORVEXOR_UPDATE_EXE", &handoff.executable)
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    if let Some(log_path) = &handoff.log_path {
+        command.env("KORVEXOR_UPDATE_LOG", log_path);
+    } else {
+        command.env_remove("KORVEXOR_UPDATE_LOG");
+    }
+    command
+        .spawn()
+        .map_err(|_| "无法安装桌面工具更新，请关闭其他实例后重试".to_string())?;
+    Ok(())
+}
+
+#[cfg(all(feature = "live", windows, not(debug_assertions)))]
+fn prepare_windows_handoff_from_file(
+    installed_executable: &Path,
+    version: &str,
+    verified_file: &Path,
+) -> Result<InstallOutcome, String> {
+    let base_temp = resolve_windows_temp_base(
+        paths::app_local_data_dir().ok().as_deref(),
+        std::env::temp_dir(),
+    )?;
+    let (staging_dir, msi_path) =
+        stage_windows_msi_from_file(&base_temp, version, verified_file)?;
+    let log_path = windows_update_log_path();
+    let staging_path = staging_dir.keep();
+    Ok(InstallOutcome::WindowsInstallerHandoff(WindowsHandoff {
+        msi_path,
+        staging_dir: staging_path,
+        log_path,
+        executable: installed_executable.to_path_buf(),
+    }))
+}
+
 #[cfg(all(feature = "live", windows, not(debug_assertions)))]
 fn install_verified_bytes(
-    _installed_executable: &Path,
+    installed_executable: &Path,
     update: &PendingUpdate,
     bytes: &[u8],
 ) -> Result<InstallOutcome, String> {
-    // Never write temporary MSI files inside %LOCALAPPDATA%\com.korvexor.gateway-desktop\,
-    // because GatewayDataActions rejects uninstall cleanup if anything other than EBWebView
-    // or logs exists there.
     let base_temp = resolve_windows_temp_base(
         paths::app_local_data_dir().ok().as_deref(),
         std::env::temp_dir(),
@@ -905,29 +1885,13 @@ fn install_verified_bytes(
         return Err("无法安装桌面工具更新，请关闭其他实例后重试".into());
     }
     let log_path = windows_update_log_path();
-    let system_root = std::env::var_os("SystemRoot")
-        .ok_or("无法安装桌面工具更新，请关闭其他实例后重试")?;
-    let system_root_path = PathBuf::from(&system_root);
-    if !system_root_path.is_absolute() {
-        return Err("无法安装桌面工具更新，请关闭其他实例后重试".into());
-    }
-    let msiexec = system_root_path.join(r"System32\msiexec.exe");
-    let mut command = std::process::Command::new(msiexec);
-    command
-        .arg("/i")
-        .arg(&msi_path)
-        .arg("/passive")
-        .arg("REBOOT=ReallySuppress");
-    if let Some(log_path) = log_path {
-        command.arg("/L*V!").arg(log_path);
-    }
-    command
-        .spawn()
-        .map_err(|_| "无法安装桌面工具更新，请关闭其他实例后重试".to_string())?;
-    // Keep staged directory only after msiexec has spawned; on any prior error, dropping
-    // `staging_dir` removes the staged MSI and directory automatically.
-    let _ = staging_dir.keep();
-    Ok(InstallOutcome::WindowsInstallerLaunched)
+    let staging_path = staging_dir.keep();
+    Ok(InstallOutcome::WindowsInstallerHandoff(WindowsHandoff {
+        msi_path,
+        staging_dir: staging_path,
+        log_path,
+        executable: installed_executable.to_path_buf(),
+    }))
 }
 
 #[cfg(any(test, all(feature = "live", target_os = "macos", not(debug_assertions))))]
@@ -1337,6 +2301,319 @@ pub struct UpdateRuntime;
 impl UpdateRuntime {
     pub fn new() -> Self {
         Self
+    }
+
+    pub fn is_channel_available(&self, installed_executable: Option<&Path>) -> bool {
+        #[cfg(all(
+            feature = "live",
+            any(windows, target_os = "macos"),
+            not(debug_assertions)
+        ))]
+        {
+            UpdateChannel::from_compiled().is_some()
+                && verified_installed_executable(installed_executable).is_some()
+        }
+        #[cfg(not(all(
+            feature = "live",
+            any(windows, target_os = "macos"),
+            not(debug_assertions)
+        )))]
+        {
+            let _ = installed_executable;
+            false
+        }
+    }
+
+    pub fn hydrate_staged_update(
+        &self,
+        installed_executable: Option<&Path>,
+        current_version: &str,
+    ) -> Option<StagedUpdate> {
+        #[cfg(all(
+            feature = "live",
+            any(windows, target_os = "macos"),
+            not(debug_assertions)
+        ))]
+        {
+            let channel = UpdateChannel::from_compiled()?;
+            verified_installed_executable(installed_executable)?;
+            let staging_root = paths::updates_staging_dir().ok()?;
+            hydrate_staged_update_in_dir(&staging_root, current_version, |staged| {
+                channel
+                    .verify_file_signature(
+                        &staged.staged_path,
+                        &staged.signature,
+                        &staged.version,
+                        Some(&staged.sha256),
+                    )
+                    .map(|_| ())
+            })
+        }
+        #[cfg(not(all(
+            feature = "live",
+            any(windows, target_os = "macos"),
+            not(debug_assertions)
+        )))]
+        {
+            let _ = (installed_executable, current_version);
+            None
+        }
+    }
+
+    pub fn check_update_v2(
+        &self,
+        installed_executable: Option<&Path>,
+        current_version: &str,
+    ) -> Result<UpdateCheckOutcome, String> {
+        let now = unix_now_secs();
+        #[cfg(all(
+            feature = "live",
+            any(windows, target_os = "macos"),
+            not(debug_assertions)
+        ))]
+        {
+            if let Some(channel) = UpdateChannel::from_compiled()
+                && verified_installed_executable(installed_executable).is_some()
+            {
+                return match fetch_manifest(&channel, current_version)? {
+                    Some(update) => {
+                        if let Some(staged) =
+                            self.hydrate_staged_update(installed_executable, current_version)
+                            && staged.version == update.version
+                        {
+                            return Ok(UpdateCheckOutcome::AlreadyReady {
+                                staged,
+                                checked_at_unix: now,
+                            });
+                        }
+                        Ok(UpdateCheckOutcome::Available {
+                            update,
+                            checked_at_unix: now,
+                        })
+                    }
+                    None => Ok(UpdateCheckOutcome::UpToDate {
+                        checked_at_unix: now,
+                    }),
+                };
+            }
+        }
+        #[cfg(not(all(
+            feature = "live",
+            any(windows, target_os = "macos"),
+            not(debug_assertions)
+        )))]
+        let _ = (installed_executable, current_version, now);
+
+        Ok(UpdateCheckOutcome::Unavailable(UNAVAILABLE.into()))
+    }
+
+    pub fn download_update<F>(
+        &self,
+        installed_executable: Option<&Path>,
+        current_version: &str,
+        expected_update: &PendingUpdate,
+        cancel: &UpdateCancel,
+        mut on_progress: F,
+    ) -> Result<StagedUpdate, String>
+    where
+        F: FnMut(UpdateProgress),
+    {
+        #[cfg(all(
+            feature = "live",
+            any(windows, target_os = "macos"),
+            not(debug_assertions)
+        ))]
+        {
+            let channel = UpdateChannel::from_compiled().ok_or(UNAVAILABLE)?;
+            verified_installed_executable(installed_executable).ok_or(UNAVAILABLE)?;
+            let suffix = update_policy::platform_artifact(std::env::consts::OS, std::env::consts::ARCH)
+                .ok_or(UNAVAILABLE)?;
+            if !is_safe_version_dir_name(&expected_update.version) {
+                return Err("更新清单中的安装包地址或签名无效".into());
+            }
+            if compare_semver(&expected_update.version, current_version)
+                .is_err_and(|_| true)
+                || compare_semver(&expected_update.version, current_version)
+                    .is_ok_and(|o| !o.is_gt())
+            {
+                return Err("可用版本已变化，请重新检查更新".into());
+            }
+            if !update_policy::artifact_matches(
+                channel.endpoint(),
+                &expected_update.download_url,
+                &expected_update.version,
+                suffix,
+            ) {
+                return Err("更新清单中的安装包地址或签名无效".into());
+            }
+
+            cancel.reset();
+            let staging_root = paths::updates_staging_dir()?;
+            fs::create_dir_all(&staging_root)
+                .map_err(|_| "无法创建更新缓存目录".to_string())?;
+            let version_dir = staging_root.join(&expected_update.version);
+            fs::create_dir_all(&version_dir)
+                .map_err(|_| "无法创建更新缓存目录".to_string())?;
+            let filename = format!(
+                "korvexor-gateway-desktop-{}-{suffix}",
+                expected_update.version
+            );
+            let part_path = version_dir.join(format!("{filename}.part"));
+            let meta_path = version_dir.join(format!("{filename}.part.meta"));
+
+            download_to_disk_resumable(
+                &expected_update.download_url,
+                &part_path,
+                &meta_path,
+                cancel,
+                &mut on_progress,
+            )?;
+            if cancel.is_cancelled() {
+                return Err(CANCELLED_ERROR.into());
+            }
+            let (sha256, size_bytes) = match channel.verify_file_signature(
+                &part_path,
+                &expected_update.signature,
+                &expected_update.version,
+                expected_update.sha256.as_deref(),
+            ) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    let _ = fs::remove_file(&part_path);
+                    let _ = fs::remove_file(&meta_path);
+                    return Err(error);
+                }
+            };
+            if cancel.is_cancelled() {
+                return Err(CANCELLED_ERROR.into());
+            }
+            promote_verified_part(
+                &version_dir,
+                &part_path,
+                &meta_path,
+                &filename,
+                expected_update,
+                sha256,
+                size_bytes,
+            )
+        }
+        #[cfg(not(all(
+            feature = "live",
+            any(windows, target_os = "macos"),
+            not(debug_assertions)
+        )))]
+        {
+            let _ = (
+                installed_executable,
+                current_version,
+                expected_update,
+                cancel,
+                &mut on_progress,
+            );
+            Err(UNAVAILABLE.into())
+        }
+    }
+
+    pub fn apply_staged_update(
+        &self,
+        installed_executable: Option<&Path>,
+        current_version: &str,
+        expected_version: &str,
+        desktop: &Arc<Mutex<Desktop>>,
+        installers: &InstallerJobs,
+    ) -> Result<InstallOutcome, String> {
+        #[cfg(all(
+            feature = "live",
+            any(windows, target_os = "macos"),
+            not(debug_assertions)
+        ))]
+        {
+            let channel = UpdateChannel::from_compiled().ok_or(UNAVAILABLE)?;
+            let executable =
+                verified_installed_executable(installed_executable).ok_or(UNAVAILABLE)?;
+            if !is_safe_version_dir_name(expected_version) {
+                return Err("更新包校验失败，已停止更新".into());
+            }
+            if !compare_semver(expected_version, current_version).is_ok_and(|o| o.is_gt()) {
+                return Err("可用版本已变化，请重新检查更新".into());
+            }
+            installers.ensure_update_safe()?;
+            {
+                let desktop = desktop.lock().map_err(|_| "桌面服务不可用")?;
+                desktop.ensure_update_safe()?;
+            }
+
+            let staging_root = paths::updates_staging_dir()?;
+            let version_dir = staging_root.join(expected_version);
+            let ready_path = version_dir.join(READY_METADATA_FILE);
+            let raw = fs::read_to_string(&ready_path)
+                .map_err(|_| "已下载的更新包不存在或已过期，请重新检查更新")?;
+            let staged: StagedUpdate = serde_json::from_str(&raw)
+                .map_err(|_| "已下载的更新包元数据损坏，请重新下载")?;
+            if staged.version != expected_version
+                || staged.filename.is_empty()
+                || staged.filename.contains('/')
+                || staged.filename.contains('\\')
+            {
+                return Err("更新包校验失败，已停止更新".into());
+            }
+            let file_path = version_dir.join(&staged.filename);
+
+            // TOCTOU defense: re-verify SHA-256 + minisign Ed25519 signature right before install.
+            channel.verify_file_signature(
+                &file_path,
+                &staged.signature,
+                &staged.version,
+                Some(&staged.sha256),
+            )?;
+
+            installers.ensure_update_safe()?;
+            {
+                let desktop = desktop.lock().map_err(|_| "桌面服务不可用")?;
+                desktop.ensure_update_safe()?;
+            }
+
+            #[cfg(windows)]
+            {
+                prepare_windows_handoff_from_file(&executable, &staged.version, &file_path)
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let bytes = fs::read(&file_path)
+                    .map_err(|_| "无法读取已下载的更新包，请重新下载".to_string())?;
+                let update = PendingUpdate {
+                    version: staged.version.clone(),
+                    download_url: channel.endpoint().clone(),
+                    signature: staged.signature.clone(),
+                    sha256: Some(staged.sha256.clone()),
+                    size: Some(staged.size_bytes),
+                    notes: staged.notes.clone(),
+                    pub_date: staged.pub_date.clone(),
+                };
+                install_verified_bytes(&executable, &update, &bytes).map_err(|err| {
+                    if err.contains("无法安装") {
+                        "无法写入应用程序目录，请确认对 /Applications 拥有写入权限，或手动下载 DMG 覆盖安装".into()
+                    } else {
+                        err
+                    }
+                })
+            }
+        }
+        #[cfg(not(all(
+            feature = "live",
+            any(windows, target_os = "macos"),
+            not(debug_assertions)
+        )))]
+        {
+            let _ = (
+                installed_executable,
+                current_version,
+                expected_version,
+                desktop,
+                installers,
+            );
+            Err(UNAVAILABLE.into())
+        }
     }
 
     pub fn check_update(
@@ -2033,5 +3310,189 @@ mod tests {
                 .is_none()
             );
         }
+
+        #[test]
+        fn verify_file_signature_streams_sha256_and_minisign_checks() {
+            let dir = tempfile::tempdir().unwrap();
+            let file_path = dir.path().join("pkg.msi");
+            fs::write(&file_path, PAYLOAD).unwrap();
+            let (expected_sha, expected_size) = compute_file_sha256_streaming(&file_path).unwrap();
+            assert_eq!(expected_size, PAYLOAD.len() as u64);
+
+            let (sha, size) = verify_update_file_signature(
+                PUB_A_TAURI,
+                &file_path,
+                SIG_VALID_TAURI,
+                "0.3.0",
+                Some(&expected_sha),
+            )
+            .expect("valid file should verify");
+            assert_eq!(sha, expected_sha);
+            assert_eq!(size, expected_size);
+
+            // Wrong expected SHA-256 fails.
+            let wrong_sha = "0".repeat(64);
+            assert!(
+                verify_update_file_signature(
+                    PUB_A_TAURI,
+                    &file_path,
+                    SIG_VALID_TAURI,
+                    "0.3.0",
+                    Some(&wrong_sha),
+                )
+                .is_err()
+            );
+
+            // Wrong version fails.
+            assert_eq!(
+                verify_update_file_signature(
+                    PUB_A_TAURI,
+                    &file_path,
+                    SIG_WRONG_VER_TAURI,
+                    "0.3.0",
+                    None,
+                ),
+                Err(SIGNATURE_VERIFY_ERROR.into())
+            );
+
+            // Tampered file fails.
+            let mut tampered = PAYLOAD.to_vec();
+            tampered[0] ^= 0xFF;
+            fs::write(&file_path, &tampered).unwrap();
+            assert_eq!(
+                verify_update_file_signature(PUB_A_TAURI, &file_path, SIG_VALID_TAURI, "0.3.0", None),
+                Err(SIGNATURE_VERIFY_ERROR.into())
+            );
+        }
+    }
+
+    #[test]
+    fn parse_windows_proxy_server_handles_single_and_protocol_map() {
+        assert_eq!(
+            parse_windows_proxy_server("127.0.0.1:7890").as_deref(),
+            Some("http://127.0.0.1:7890/")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:8080;https=127.0.0.1:7890").as_deref(),
+            Some("http://127.0.0.1:7890/")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:8080;ftp=127.0.0.1:2121").as_deref(),
+            Some("http://127.0.0.1:8080/")
+        );
+        assert_eq!(parse_windows_proxy_server("   "), None);
+        assert_eq!(parse_windows_proxy_server("socks=127.0.0.1:1080"), None);
+    }
+
+    #[test]
+    fn parse_manifest_accepts_optional_sha256_size_notes_and_rejects_bad_sha256() {
+        let manifest_url = sample_manifest_url();
+        let sha = "a".repeat(64);
+        let manifest = format!(
+            r#"{{
+                "version": "0.4.1",
+                "pub_date": "2026-12-24T12:00:00Z",
+                "notes": "Bug fixes and improvements",
+                "platforms": {{
+                    "windows-x86_64": {{
+                        "url": "https://api.korvexor.cn/v1/desktop-updates/artifacts/0.4.1/korvexor-gateway-desktop-0.4.1-windows-x64.msi",
+                        "signature": "c2ln",
+                        "sha256": "{sha}",
+                        "size": 123456
+                    }}
+                }}
+            }}"#
+        );
+        let parsed = parse_manifest_for_platform(
+            manifest.as_bytes(),
+            &manifest_url,
+            "0.4.0",
+            "windows",
+            "x86_64",
+        )
+        .expect("manifest ok")
+        .expect("newer version");
+        assert_eq!(parsed.sha256.as_deref(), Some(sha.as_str()));
+        assert_eq!(parsed.size, Some(123456));
+        assert_eq!(parsed.notes.as_deref(), Some("Bug fixes and improvements"));
+        assert_eq!(parsed.pub_date.as_deref(), Some("2026-12-24T12:00:00Z"));
+
+        let bad_sha = manifest.replace(&sha, "not-a-sha256");
+        assert!(
+            parse_manifest_for_platform(
+                bad_sha.as_bytes(),
+                &manifest_url,
+                "0.4.0",
+                "windows",
+                "x86_64",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn hydrate_staged_updates_prunes_stale_and_tampered_and_selects_highest_verified() {
+        let root = tempfile::tempdir().unwrap();
+
+        let make_staged = |ver: &str, content: &[u8]| {
+            let vdir = root.path().join(ver);
+            fs::create_dir_all(&vdir).unwrap();
+            let filename = format!("korvexor-gateway-desktop-{ver}-windows-x64.msi");
+            let part = vdir.join(format!("{filename}.part"));
+            let meta = vdir.join(format!("{filename}.part.meta"));
+            fs::write(&part, content).unwrap();
+            fs::write(&meta, b"{}").unwrap();
+            let (sha, size) = compute_file_sha256_streaming(&part).unwrap();
+            let pending = PendingUpdate {
+                version: ver.into(),
+                download_url: Url::parse(&format!(
+                    "https://dl.korvexor.com/v1/desktop-updates/artifacts/{ver}/{filename}"
+                ))
+                .unwrap(),
+                signature: format!("sig-{ver}"),
+                sha256: Some(sha.clone()),
+                size: Some(size),
+                notes: Some(format!("Release {ver}")),
+                pub_date: None,
+            };
+            promote_verified_part(&vdir, &part, &meta, &filename, &pending, sha, size).unwrap()
+        };
+
+        // 0.4.0 (stale == current), 0.4.1 (superseded), 0.4.2 (valid highest), 0.4.3 (tampered)
+        let _ = make_staged("0.4.0", b"old-bytes");
+        let _ = make_staged("0.4.1", b"mid-bytes");
+        let expected = make_staged("0.4.2", b"good-newest-bytes");
+        let bad = make_staged("0.4.3", b"tampered-bytes");
+        fs::write(&bad.staged_path, b"corrupted-after-stage").unwrap();
+
+        let hydrated = hydrate_staged_update_in_dir(root.path(), "0.4.0", |staged| {
+            let (actual_sha, _) = compute_file_sha256_streaming(&staged.staged_path)?;
+            if actual_sha != staged.sha256 {
+                return Err("sha mismatch".into());
+            }
+            Ok(())
+        })
+        .expect("0.4.2 should hydrate");
+
+        assert_eq!(hydrated.version, expected.version);
+        assert_eq!(hydrated.sha256, expected.sha256);
+        assert!(root.path().join("0.4.2").is_dir());
+        assert!(!root.path().join("0.4.0").exists(), "stale <= current must be pruned");
+        assert!(!root.path().join("0.4.1").exists(), "older staged must be pruned");
+        assert!(!root.path().join("0.4.3").exists(), "tampered staged must be pruned");
+    }
+
+    #[test]
+    fn stage_windows_msi_from_file_copies_and_cleans_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("verified.msi");
+        fs::write(&src, b"msi-payload-0.4.1").unwrap();
+
+        let (staging_dir, staged_msi) =
+            stage_windows_msi_from_file(dir.path(), "0.4.1", &src).expect("stage ok");
+        assert_eq!(fs::read(&staged_msi).unwrap(), b"msi-payload-0.4.1");
+        let path_copy = staging_dir.path().to_path_buf();
+        drop(staging_dir);
+        assert!(!path_copy.exists());
     }
 }

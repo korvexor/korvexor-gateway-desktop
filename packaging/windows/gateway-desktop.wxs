@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-  <Product Id="*" Name="Korvexor Gateway Desktop" Language="1033"
+  <Product Id="*" Name="Korvexor Gateway" Language="1033"
            Version="$(var.ProductVersion)" Manufacturer="Korvexor"
            UpgradeCode="5D257D2D-860C-4038-85D5-86F563DECFA3">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine"
@@ -59,8 +59,16 @@
     <SetProperty Id="RemoveGatewayData" Value="UserSid=[GATEWAY_CLEANUP_USER]" Before="RemoveGatewayData" Sequence="execute">
       Installed AND REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE AND UILevel = 5 AND GATEWAY_REMOVE_DATA = "1"
     </SetProperty>
+    <CustomAction Id="RemoveGatewayAutostart" BinaryKey="GatewayDataActions" DllEntry="RemoveGatewayAutostart"
+                  Execute="commit" Impersonate="yes" Return="ignore" />
+    <SetProperty Id="RemoveGatewayAutostart" Value="UserSid=[UserSID]" Before="RemoveGatewayAutostart" Sequence="execute">
+      Installed AND REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE
+    </SetProperty>
     <InstallExecuteSequence>
       <Custom Action="ValidateGatewayInstallDirectory" After="InstallInitialize">NOT Installed</Custom>
+      <Custom Action="RemoveGatewayAutostart" Before="RemoveGatewayData">
+        Installed AND REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE
+      </Custom>
       <Custom Action="RemoveGatewayData" Before="InstallFinalize">
         Installed AND REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE AND UILevel = 5 AND GATEWAY_REMOVE_DATA = "1"
       </Custom>
@@ -90,11 +98,11 @@
       <Component Id="ApplicationShortcuts" Guid="810706F4-4ADA-4814-B42A-087E90AE814B" Win64="yes">
         <RegistryValue Root="HKMU" Key="Software\Korvexor\GatewayDesktop\Shortcuts"
                        Name="Installed" Value="1" Type="integer" KeyPath="yes" />
-        <Shortcut Id="GatewayDesktopShortcut" Name="Korvexor Gateway Desktop"
+        <Shortcut Id="GatewayDesktopShortcut" Name="Korvexor Gateway"
                   Directory="DesktopFolder" Target="[#GatewayDesktopExe]" WorkingDirectory="INSTALLDIR" Icon="GatewayIcon" />
-        <Shortcut Id="GatewayStartMenuShortcut" Name="Korvexor Gateway Desktop"
+        <Shortcut Id="GatewayStartMenuShortcut" Name="Korvexor Gateway"
                   Directory="ProgramMenuFolder" Target="[#GatewayDesktopExe]" WorkingDirectory="INSTALLDIR" Icon="GatewayIcon" />
-        <Shortcut Id="GatewayUninstallShortcut" Name="Uninstall Korvexor Gateway Desktop"
+        <Shortcut Id="GatewayUninstallShortcut" Name="Uninstall Korvexor Gateway"
                   Directory="ProgramMenuFolder" Target="[System64Folder]msiexec.exe"
                   Arguments="/x [ProductCode] /qf" Icon="GatewayIcon" />
       </Component>
@@ -123,7 +131,7 @@
         <RemoveFolder Id="RemoveSupport" On="uninstall" />
       </Component>
     </DirectoryRef>
-    <Feature Id="GatewayDesktop" Title="Korvexor Gateway Desktop" Level="1">
+    <Feature Id="GatewayDesktop" Title="Korvexor Gateway" Level="1">
       <ComponentRef Id="ApplicationFiles" />
       <ComponentRef Id="ApplicationShortcuts" />
       <ComponentRef Id="MachineInstallation" />

@@ -3,16 +3,26 @@ use crate::account::{
     ResendResponse,
 };
 use crate::desktop::account_service::AccountRuntime;
+use crate::desktop::autostart::{self, AutostartStatus};
 use crate::desktop::installer_jobs::{InstallProgress, InstallerJobs};
 use crate::desktop::paths;
+use crate::desktop::settings::{self, AppSettings};
 use crate::desktop::updater::{
-    InstallOutcome, UpdateCancel, UpdateProgress, UpdateRuntime, UpdateStatus,
+    InstallOutcome, PendingUpdate, StagedUpdate, UpdateCancel, UpdateCheckOutcome, UpdateProgress,
+    UpdateRuntime,
 };
 use crate::desktop::{Action, Client, Desktop, Status};
 use crate::ui::model::{ClientOperation, WEBSITE_URL};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SupportDir {
+    AppData,
+    Logs,
+    Downloads,
+}
 
 #[derive(Clone, Default)]
 pub struct AppActivity(Arc<AtomicBool>);
@@ -96,9 +106,22 @@ pub enum WorkerCommand {
     OpenInstaller {
         client: Client,
     },
+    LoadSettings,
+    SaveSettings(AppSettings),
+    SetLaunchOnStartup(bool),
+    OpenSupportDir(SupportDir),
+    HydrateStagedUpdate,
     CheckUpdate {
         manual: bool,
     },
+    DownloadUpdate {
+        update: PendingUpdate,
+    },
+    CancelUpdateDownload,
+    ApplyStagedUpdate {
+        version: String,
+    },
+    SkipUpdateVersion(String),
     InstallUpdate {
         version: String,
     },
@@ -187,9 +210,28 @@ pub enum AppEvent {
         client: Client,
         result: Result<InstallProgress, String>,
     },
+    SettingsLoaded {
+        settings: AppSettings,
+        autostart: AutostartStatus,
+    },
+    SettingsSaved(Result<AppSettings, String>),
+    AutostartUpdated {
+        result: Result<AutostartStatus, String>,
+        settings: AppSettings,
+    },
+    StagedUpdateHydrated(Option<StagedUpdate>),
     UpdateChecked {
         manual: bool,
-        result: Result<UpdateStatus, String>,
+        result: Result<UpdateCheckOutcome, String>,
+    },
+    UpdateDownloadProgress {
+        version: String,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    UpdateDownloadFinished {
+        version: String,
+        result: Result<StagedUpdate, String>,
     },
     UpdateProgress(UpdateProgress),
     UpdateInstalled(InstallOutcome),
@@ -206,6 +248,7 @@ pub struct Worker {
     installers: InstallerJobs,
     updater: UpdateRuntime,
     update_cancel: UpdateCancel,
+    update_download_active: Arc<AtomicBool>,
     oidc_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     activity: AppActivity,
     installed_executable: Option<PathBuf>,
@@ -226,6 +269,7 @@ impl Worker {
             installers: InstallerJobs::new(),
             updater: UpdateRuntime::new(),
             update_cancel: UpdateCancel::new(),
+            update_download_active: Arc::new(AtomicBool::new(false)),
             oidc_cancel: Arc::new(Mutex::new(None)),
             activity: AppActivity::new(),
             installed_executable,
@@ -236,6 +280,14 @@ impl Worker {
 
     pub fn in_progress(&self) -> bool {
         self.activity.in_progress()
+    }
+
+    pub fn is_update_downloading(&self) -> bool {
+        self.update_download_active.load(Ordering::Acquire)
+    }
+
+    pub fn cancel_background_update_download(&self) {
+        self.update_cancel.cancel();
     }
 
     fn emit(tx: &mpsc::Sender<AppEvent>, ctx: &egui::Context, event: AppEvent) {
@@ -753,17 +805,233 @@ impl Worker {
                 });
             }
 
+            WorkerCommand::LoadSettings => {
+                let desktop = Arc::clone(&self.desktop);
+                let installed_executable = self.installed_executable.clone();
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let is_sandbox = desktop.lock().is_ok_and(|d| d.is_sandbox());
+                    let loaded = settings::load_settings(is_sandbox);
+                    let autostart_status = autostart::reconcile_autostart(
+                        installed_executable.as_deref(),
+                        loaded.launch_on_startup,
+                    );
+                    Self::emit(
+                        &tx,
+                        &ctx,
+                        AppEvent::SettingsLoaded {
+                            settings: loaded,
+                            autostart: autostart_status,
+                        },
+                    );
+                });
+            }
+
+            WorkerCommand::SaveSettings(next) => {
+                let desktop = Arc::clone(&self.desktop);
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let is_sandbox = desktop.lock().is_ok_and(|d| d.is_sandbox());
+                    let result = settings::save_settings(is_sandbox, &next);
+                    Self::emit(&tx, &ctx, AppEvent::SettingsSaved(result));
+                });
+            }
+
+            WorkerCommand::SetLaunchOnStartup(enabled) => {
+                let desktop = Arc::clone(&self.desktop);
+                let installed_executable = self.installed_executable.clone();
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let is_sandbox = desktop.lock().is_ok_and(|d| d.is_sandbox());
+                    let mut current = settings::load_settings(is_sandbox);
+                    let result = autostart::set_autostart(installed_executable.as_deref(), enabled);
+                    if let Ok(ref status) = result {
+                        current.launch_on_startup = status.is_enabled();
+                        if let Ok(saved) = settings::save_settings(is_sandbox, &current) {
+                            current = saved;
+                        }
+                    }
+                    Self::emit(
+                        &tx,
+                        &ctx,
+                        AppEvent::AutostartUpdated {
+                            result,
+                            settings: current,
+                        },
+                    );
+                });
+            }
+
+            WorkerCommand::OpenSupportDir(dir) => {
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let result = match dir {
+                        SupportDir::AppData => paths::app_data_dir().and_then(|p| {
+                            let target = if p.exists() {
+                                p
+                            } else {
+                                p.parent().unwrap_or(&p).to_path_buf()
+                            };
+                            open::that_detached(&target)
+                                .map_err(|_| "无法打开应用数据目录".to_string())
+                        }),
+                        SupportDir::Logs => paths::app_local_data_dir().and_then(|local| {
+                            let logs = local.join("logs");
+                            let target = if logs.exists() {
+                                logs
+                            } else if local.exists() {
+                                local
+                            } else {
+                                local.parent().unwrap_or(&local).to_path_buf()
+                            };
+                            open::that_detached(&target)
+                                .map_err(|_| "无法打开日志目录".to_string())
+                        }),
+                        SupportDir::Downloads => paths::download_dir().and_then(|downloads| {
+                            let korvexor = downloads.join("Korvexor");
+                            let target = if korvexor.is_dir() {
+                                korvexor
+                            } else {
+                                downloads
+                            };
+                            open::that_detached(&target)
+                                .map_err(|_| "无法打开下载目录".to_string())
+                        }),
+                    };
+                    Self::emit(
+                        &tx,
+                        &ctx,
+                        AppEvent::ExternalLinkOpened {
+                            client: None,
+                            result,
+                        },
+                    );
+                });
+            }
+
+            WorkerCommand::HydrateStagedUpdate => {
+                let updater = self.updater.clone();
+                let installed_executable = self.installed_executable.clone();
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let staged = updater.hydrate_staged_update(
+                        installed_executable.as_deref(),
+                        env!("CARGO_PKG_VERSION"),
+                    );
+                    Self::emit(&tx, &ctx, AppEvent::StagedUpdateHydrated(staged));
+                });
+            }
+
             WorkerCommand::CheckUpdate { manual } => {
                 let updater = self.updater.clone();
                 let installed_executable = self.installed_executable.clone();
                 let tx = self.tx.clone();
                 let ctx = self.ctx.clone();
                 std::thread::spawn(move || {
-                    let result = updater.check_update(
+                    let result = updater.check_update_v2(
                         installed_executable.as_deref(),
                         env!("CARGO_PKG_VERSION"),
                     );
                     Self::emit(&tx, &ctx, AppEvent::UpdateChecked { manual, result });
+                });
+            }
+
+            WorkerCommand::DownloadUpdate { update } => {
+                // Non-blocking background download: uses its own AtomicBool separate from AppActivity
+                // so client operations and window close are NEVER blocked.
+                if self
+                    .update_download_active
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    return;
+                }
+                let updater = self.updater.clone();
+                let installed_executable = self.installed_executable.clone();
+                let update_cancel = self.update_cancel.clone();
+                let download_active = Arc::clone(&self.update_download_active);
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                let version = update.version.clone();
+                std::thread::spawn(move || {
+                    let tx_progress = tx.clone();
+                    let ctx_progress = ctx.clone();
+                    let version_progress = version.clone();
+                    let result = updater.download_update(
+                        installed_executable.as_deref(),
+                        env!("CARGO_PKG_VERSION"),
+                        &update,
+                        &update_cancel,
+                        move |progress| {
+                            Self::emit(
+                                &tx_progress,
+                                &ctx_progress,
+                                AppEvent::UpdateDownloadProgress {
+                                    version: version_progress.clone(),
+                                    downloaded: progress.downloaded,
+                                    total: progress.total,
+                                },
+                            );
+                        },
+                    );
+                    download_active.store(false, Ordering::Release);
+                    Self::emit(
+                        &tx,
+                        &ctx,
+                        AppEvent::UpdateDownloadFinished { version, result },
+                    );
+                });
+            }
+
+            WorkerCommand::CancelUpdateDownload | WorkerCommand::CancelUpdate => {
+                self.update_cancel.cancel();
+            }
+
+            WorkerCommand::ApplyStagedUpdate { version } => {
+                let guard = match self.activity.begin() {
+                    Ok(guard) => guard,
+                    Err(error) => {
+                        Self::emit(&self.tx, &self.ctx, AppEvent::UpdateInstallFailed(error));
+                        return;
+                    }
+                };
+                let updater = self.updater.clone();
+                let installed_executable = self.installed_executable.clone();
+                let desktop = Arc::clone(&self.desktop);
+                let installers = self.installers.clone();
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let result = updater.apply_staged_update(
+                        installed_executable.as_deref(),
+                        env!("CARGO_PKG_VERSION"),
+                        &version,
+                        &desktop,
+                        &installers,
+                    );
+                    drop(guard);
+                    match result {
+                        Ok(outcome) => Self::emit(&tx, &ctx, AppEvent::UpdateInstalled(outcome)),
+                        Err(error) => Self::emit(&tx, &ctx, AppEvent::UpdateInstallFailed(error)),
+                    }
+                });
+            }
+
+            WorkerCommand::SkipUpdateVersion(version) => {
+                let desktop = Arc::clone(&self.desktop);
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let is_sandbox = desktop.lock().is_ok_and(|d| d.is_sandbox());
+                    let mut current = settings::load_settings(is_sandbox);
+                    current.skipped_version = Some(version);
+                    let result = settings::save_settings(is_sandbox, &current);
+                    Self::emit(&tx, &ctx, AppEvent::SettingsSaved(result));
                 });
             }
 
@@ -806,10 +1074,6 @@ impl Worker {
                         Err(error) => Self::emit(&tx, &ctx, AppEvent::UpdateInstallFailed(error)),
                     }
                 });
-            }
-
-            WorkerCommand::CancelUpdate => {
-                self.update_cancel.cancel();
             }
 
             WorkerCommand::OpenAccountLink { url } => {

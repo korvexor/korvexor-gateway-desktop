@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
 import tomllib
 from urllib.parse import quote, urlencode, urlsplit
 
@@ -317,12 +318,39 @@ def verify_public_sig(version, filename, expected_sig_bytes, *, host=HOST):
     print(f'Public readback of {filename}.sig from {host} verified')
 
 
-def verify_public_manifest(expected_bytes, version, *, host=HOST):
+def verify_public_manifest(
+    expected_bytes,
+    version,
+    *,
+    host=HOST,
+    max_wait_secs=75,
+    poll_interval_secs=5,
+    monotonic=time.monotonic,
+    sleep=time.sleep,
+):
     path = f'/{R2_MANIFEST_KEY}'
-    with request('GET', path, host=host, headers={'Accept-Encoding': 'identity'}) as response:
-        actual = response.read(MAX_METADATA + 1)
-    if actual != expected_bytes:
-        raise PreviewError('public latest.json manifest readback differs from uploaded payload')
+    deadline = monotonic() + max_wait_secs
+    last_error = 'public latest.json manifest readback differs from uploaded payload'
+    while True:
+        try:
+            with request(
+                'GET',
+                path,
+                host=host,
+                headers={'Accept-Encoding': 'identity', 'Cache-Control': 'no-cache'},
+            ) as response:
+                actual = response.read(MAX_METADATA + 1)
+            if actual == expected_bytes:
+                break
+            last_error = 'public latest.json manifest readback differs from uploaded payload'
+        except (PreviewError, HTTPException, OSError) as err:
+            last_error = str(err) or f'manifest readback error ({type(err).__name__})'
+
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise PreviewError(last_error)
+        sleep(min(poll_interval_secs, remaining))
+
     parsed = json.loads(actual.decode('utf-8'))
     if parsed.get('version') != version:
         raise PreviewError('public latest.json version mismatch')

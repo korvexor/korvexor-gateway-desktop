@@ -909,7 +909,7 @@ pub fn fetch_manifest(
     current_version: &str,
 ) -> Result<Option<PendingUpdate>, String> {
     let direct_client = http_client_with_proxy(MANIFEST_TIMEOUT, None, "无法初始化桌面工具更新")?;
-    let deadline = Instant::now() + MANIFEST_TIMEOUT;
+    let mut deadline = Instant::now() + MANIFEST_TIMEOUT;
     let mut response = match direct_client
         .get(channel.endpoint.clone())
         .header(ACCEPT, "application/json")
@@ -921,11 +921,15 @@ pub fn fetch_manifest(
                 && let Ok(proxy_client) =
                     http_client_with_proxy(MANIFEST_TIMEOUT, Some(&proxy), "无法初始化桌面工具更新")
             {
-                proxy_client
+                let resp = proxy_client
                     .get(channel.endpoint.clone())
                     .header(ACCEPT, "application/json")
                     .send()
-                    .map_err(|_| "无法检查桌面工具更新，请检查网络或代理设置后重试")?
+                    .map_err(|_| "无法检查桌面工具更新，请检查网络或代理设置后重试")?;
+                // Reset body-read deadline after fallback succeeds so a slow direct timeout
+                // does not immediately abort reading the proxied manifest body.
+                deadline = Instant::now() + MANIFEST_TIMEOUT;
+                resp
             } else {
                 return Err("无法检查桌面工具更新，请检查网络或代理设置后重试".into());
             }
@@ -1789,7 +1793,7 @@ if ($logPath) {
 }
 $exitCode = 1603
 try {
-    $proc = Start-Process -FilePath $msiexec -ArgumentList $args -PassThru -Wait
+    $proc = Start-Process -FilePath $msiexec -ArgumentList $args -PassThru -Wait -ErrorAction Stop
     if ($null -ne $proc) {
         $exitCode = $proc.ExitCode
     }
@@ -2543,21 +2547,35 @@ impl UpdateRuntime {
                 desktop.ensure_update_safe()?;
             }
 
+            let suffix =
+                update_policy::platform_artifact(std::env::consts::OS, std::env::consts::ARCH)
+                    .ok_or(UNAVAILABLE)?;
+            let expected_filename = format!("korvexor-gateway-desktop-{expected_version}-{suffix}");
+
             let staging_root = paths::updates_staging_dir()?;
             let version_dir = staging_root.join(expected_version);
             let ready_path = version_dir.join(READY_METADATA_FILE);
+            let ready_meta = fs::symlink_metadata(&ready_path)
+                .map_err(|_| "已下载的更新包不存在或已过期，请重新检查更新")?;
+            if !ready_meta.is_file() || ready_meta.file_type().is_symlink() {
+                return Err("更新包校验失败，已停止更新".into());
+            }
             let raw = fs::read_to_string(&ready_path)
                 .map_err(|_| "已下载的更新包不存在或已过期，请重新检查更新")?;
             let staged: StagedUpdate = serde_json::from_str(&raw)
                 .map_err(|_| "已下载的更新包元数据损坏，请重新下载")?;
             if staged.version != expected_version
-                || staged.filename.is_empty()
-                || staged.filename.contains('/')
-                || staged.filename.contains('\\')
+                || staged.filename != expected_filename
+                || !is_valid_sha256_hex(&staged.sha256)
             {
                 return Err("更新包校验失败，已停止更新".into());
             }
             let file_path = version_dir.join(&staged.filename);
+            let file_meta = fs::symlink_metadata(&file_path)
+                .map_err(|_| "已下载的更新包不存在或已过期，请重新检查更新")?;
+            if !file_meta.is_file() || file_meta.file_type().is_symlink() {
+                return Err("更新包校验失败，已停止更新".into());
+            }
 
             // TOCTOU defense: re-verify SHA-256 + minisign Ed25519 signature right before install.
             channel.verify_file_signature(

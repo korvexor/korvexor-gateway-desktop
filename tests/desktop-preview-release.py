@@ -381,6 +381,62 @@ class PreviewReleaseTests(unittest.TestCase):
                     preview.publish_r2(version, self.sha, staged, with_updater=True)
                 req.assert_not_called()
 
+    def test_verify_public_manifest_retries_through_cdn_cache_and_fails_after_timeout(self):
+        expected = json.dumps({
+            'version': '0.4.1',
+            'pub_date': '2026-12-24T12:00:00Z',
+            'notes': 'Korvexor Gateway v0.4.1',
+            'platforms': {
+                'windows-x86_64': {'url': 'https://dl.korvexor.com/a', 'signature': 's', 'sha256': '0' * 64, 'size': 1},
+                'darwin-aarch64': {'url': 'https://dl.korvexor.com/b', 'signature': 's', 'sha256': '0' * 64, 'size': 1},
+                'darwin-x86_64': {'url': 'https://dl.korvexor.com/c', 'signature': 's', 'sha256': '0' * 64, 'size': 1},
+            },
+        }).encode('utf-8')
+        stale = b'{"version":"0.4.0","platforms":{}}'
+
+        now = [0.0]
+        sleeps = []
+
+        def fake_monotonic():
+            return now[0]
+
+        def fake_sleep(secs):
+            sleeps.append(secs)
+            now[0] += secs
+
+        # Succeeds when CDN refreshes on the 3rd attempt (within 75s window).
+        with patch.object(
+            preview,
+            'request',
+            side_effect=[io.BytesIO(stale), io.BytesIO(stale), io.BytesIO(expected)],
+        ):
+            preview.verify_public_manifest(
+                expected,
+                '0.4.1',
+                host='dl.korvexor.com',
+                max_wait_secs=75,
+                poll_interval_secs=5,
+                monotonic=fake_monotonic,
+                sleep=fake_sleep,
+            )
+        self.assertEqual(sleeps, [5, 5])
+
+        # Fails once deadline expires if manifest remains stale.
+        now[0] = 0.0
+        sleeps.clear()
+        with patch.object(preview, 'request', side_effect=lambda *a, **kw: io.BytesIO(stale)):
+            with self.assertRaisesRegex(ValueError, 'differs from uploaded payload'):
+                preview.verify_public_manifest(
+                    expected,
+                    '0.4.1',
+                    host='dl.korvexor.com',
+                    max_wait_secs=15,
+                    poll_interval_secs=5,
+                    monotonic=fake_monotonic,
+                    sleep=fake_sleep,
+                )
+        self.assertEqual(sleeps, [5, 5, 5])
+
 
 if __name__ == '__main__':
     unittest.main()

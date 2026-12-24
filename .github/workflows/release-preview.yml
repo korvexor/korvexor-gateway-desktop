@@ -262,7 +262,34 @@ jobs:
           trap 'shred -u "$key_dir/updater.key" 2>/dev/null || true; rm -rf "$key_dir"' EXIT
           printf '%s\n' "$UPDATER_MINISIGN_SECRET_KEY" > "$key_dir/updater.key"
           chmod 600 "$key_dir/updater.key"
-          printf '%s\n' "$KORVEXOR_UPDATE_PUBKEY" > "$key_dir/updater.pub"
+          # Support all 3 pubkey formats accepted by updater.rs::parse_public_key:
+          # (1) raw 2-line minisign .pub box, (2) Tauri base64-encoded .pub box, (3) single-line RW... key.
+          pubkey_mode=$(python3 - "$key_dir/updater.pub" <<'PY'
+import base64, os, sys
+raw = os.environ["KORVEXOR_UPDATE_PUBKEY"].strip()
+out = sys.argv[1]
+if "\n" in raw:
+    with open(out, "w", encoding="utf-8") as fh:
+        fh.write(raw + "\n")
+    print("file")
+else:
+    decoded = None
+    try:
+        cand = base64.b64decode(raw, validate=True).decode("utf-8")
+        if "\n" in cand and "untrusted comment:" in cand:
+            decoded = cand.strip() + "\n"
+    except Exception:
+        decoded = None
+    if decoded is not None:
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write(decoded)
+        print("file")
+    else:
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write(raw)
+        print("inline")
+PY
+          )
           ts=$(date -u +%s)
           for artifact in \
             "korvexor-gateway-desktop-${VERSION}-windows-x64.msi" \
@@ -271,8 +298,13 @@ jobs:
             file="$RUNNER_TEMP/preview-artifacts/$artifact"
             test -f "$file"
             comment=$(printf 'timestamp:%s\tfile:%s\tversion:%s' "$ts" "$artifact" "$VERSION")
-            printf '%s\n' "${UPDATER_MINISIGN_PASSWORD:-}" | minisign -S -s "$key_dir/updater.key" -t "$comment" -m "$file" -x "${file}.sig"
-            minisign -V -p "$key_dir/updater.pub" -m "$file" -x "${file}.sig"
+            # Pass -H explicitly to guarantee prehashed (ED) signatures required by minisign_verify::verify_stream.
+            printf '%s\n' "${UPDATER_MINISIGN_PASSWORD:-}" | minisign -S -H -s "$key_dir/updater.key" -t "$comment" -m "$file" -x "${file}.sig"
+            if [ "$pubkey_mode" = "file" ]; then
+              minisign -V -p "$key_dir/updater.pub" -m "$file" -x "${file}.sig"
+            else
+              minisign -V -P "$(cat "$key_dir/updater.pub")" -m "$file" -x "${file}.sig"
+            fi
           done
       - name: Verify staged installers, upload to Cloudflare R2, verify dl.korvexor.com readback, and publish preview
         env:

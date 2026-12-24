@@ -5,7 +5,7 @@ use crate::ui::components::{
     quiet_button_colored, secondary_button, status_badge,
 };
 use crate::ui::model::{
-    AppModel, BadgeTone, ClientOperation, WorkspaceTab, client_display_name, client_index,
+    AppModel, BadgeTone, ClientOperation, WorkspaceRoute, client_display_name, client_index,
     client_protocol_label,
 };
 use crate::ui::theme::Palette;
@@ -385,7 +385,7 @@ fn render_diagnostic_client_row(
                             ui.label(RichText::new(hint).size(11.5).color(Palette::INK_SUB));
                             if show_plan_cta && link_button(ui, "前往套餐与 CDK →", 11.5).clicked()
                             {
-                                actions.push(UiAction::SwitchTab(WorkspaceTab::PlanCdk));
+                                actions.push(UiAction::Navigate(WorkspaceRoute::PlanCdk));
                             }
                         });
                     });

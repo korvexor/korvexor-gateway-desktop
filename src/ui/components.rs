@@ -219,40 +219,238 @@ pub fn tab_button(ui: &mut Ui, text: &str, selected: bool, width: f32) -> Respon
     .inner
 }
 
-pub fn nav_tab_button(ui: &mut Ui, text: &str, selected: bool) -> Response {
-    ui.scope(|ui| {
-        let w = &mut ui.visuals_mut().widgets;
-        let fg = if selected {
-            Palette::INK
-        } else {
-            Palette::SLATE_600
-        };
-        if selected {
-            w.inactive.weak_bg_fill = Palette::CARD;
-            w.inactive.bg_fill = Palette::CARD;
-            w.inactive.bg_stroke = Stroke::new(1.0_f32, Palette::BORDER);
-            w.hovered.weak_bg_fill = Palette::CARD;
-            w.hovered.bg_fill = Palette::CARD;
-            w.hovered.bg_stroke = Stroke::new(1.0_f32, Palette::BORDER);
-        } else {
-            w.inactive.weak_bg_fill = Color32::TRANSPARENT;
-            w.inactive.bg_fill = Color32::TRANSPARENT;
-            w.inactive.bg_stroke = Stroke::NONE;
-            w.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 180);
-            w.hovered.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 180);
-            w.hovered.bg_stroke = Stroke::NONE;
-        }
-        let mut rich = RichText::new(text).size(12.5).color(fg);
-        if selected {
-            rich = rich.strong();
-        }
-        ui.add(
-            Button::new(rich)
-                .corner_radius(CornerRadius::same(6))
-                .min_size(vec2(54.0, 26.0)),
+pub fn sidebar_nav_item(
+    ui: &mut Ui,
+    label: &str,
+    selected: bool,
+    badge: Option<(&str, bool)>,
+) -> Response {
+    let width = ui.available_width();
+    let height = 34.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+
+    let (bg, border, fg) = if selected {
+        (
+            Palette::ACCENT_SOFT,
+            Stroke::new(1.0_f32, Palette::ACCENT_BORDER),
+            Palette::ACCENT_INK,
         )
-    })
-    .inner
+    } else if resp.hovered() {
+        (Palette::SURFACE_2, Stroke::NONE, Palette::INK)
+    } else {
+        (Color32::TRANSPARENT, Stroke::NONE, Palette::INK_SUB)
+    };
+
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(7),
+        bg,
+        border,
+        egui::StrokeKind::Inside,
+    );
+
+    if selected {
+        let bar = Rect::from_min_size(
+            pos2(rect.left() + 3.0, rect.top() + 7.0),
+            vec2(3.0, rect.height() - 14.0),
+        );
+        ui.painter()
+            .rect_filled(bar, CornerRadius::same(2), Palette::ACCENT);
+    }
+
+    let text_x = rect.left() + 14.0;
+    let font = FontId::proportional(13.0);
+    let galley = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font, fg));
+    let text_y = rect.center().y - galley.size().y * 0.5;
+    ui.painter().galley(pos2(text_x, text_y), galley, fg);
+
+    if let Some((badge_text, warn)) = badge {
+        let (b_bg, b_fg) = if warn {
+            (Palette::WARN_BG, Palette::WARN_INK)
+        } else {
+            (Palette::ACCENT_SOFT_HOVER, Palette::ACCENT_INK)
+        };
+        let b_font = FontId::proportional(10.5);
+        let b_galley = ui.fonts(|f| f.layout_no_wrap(badge_text.to_owned(), b_font, b_fg));
+        let b_w = b_galley.size().x + 10.0;
+        let b_h = 18.0;
+        let b_rect = Rect::from_min_size(
+            pos2(rect.right() - b_w - 8.0, rect.center().y - b_h * 0.5),
+            vec2(b_w, b_h),
+        );
+        ui.painter()
+            .rect_filled(b_rect, CornerRadius::same(9), b_bg);
+        ui.painter().galley(
+            pos2(
+                b_rect.center().x - b_galley.size().x * 0.5,
+                b_rect.center().y - b_galley.size().y * 0.5,
+            ),
+            b_galley,
+            b_fg,
+        );
+    }
+
+    resp
+}
+
+pub fn toggle_switch(ui: &mut Ui, checked: bool, enabled: bool) -> Response {
+    let desired = vec2(38.0, 21.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(desired, sense);
+    let radius = rect.height() * 0.5;
+
+    let bg = if !enabled {
+        Palette::BORDER
+    } else if checked {
+        if resp.hovered() {
+            Palette::ACCENT_HOVER
+        } else {
+            Palette::ACCENT
+        }
+    } else if resp.hovered() {
+        Palette::BORDER_HOVER
+    } else {
+        Palette::CODE_BORDER
+    };
+
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(radius.round() as u8), bg);
+
+    let knob_r = radius - 2.5;
+    let knob_x = if checked {
+        rect.right() - radius
+    } else {
+        rect.left() + radius
+    };
+    let knob_color = if enabled {
+        Color32::WHITE
+    } else {
+        Palette::SURFACE
+    };
+    ui.painter()
+        .circle_filled(pos2(knob_x, rect.center().y), knob_r, knob_color);
+
+    resp
+}
+
+/// Renders an inline non-modal 2-step confirmation bar.
+/// Returns `(confirmed, cancelled)`.
+pub fn inline_confirm_strip(
+    ui: &mut Ui,
+    title: &str,
+    detail: &str,
+    confirm_label: &str,
+    enabled: bool,
+) -> (bool, bool) {
+    let mut confirmed = false;
+    let mut cancelled = false;
+    Frame::new()
+        .fill(Palette::WARN_BG)
+        .stroke(Stroke::new(1.0_f32, Palette::WARN_BORDER))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.label(
+                    RichText::new(title)
+                        .size(13.0)
+                        .strong()
+                        .color(Palette::WARN_INK),
+                );
+                if !detail.is_empty() {
+                    ui.add(
+                        Label::new(
+                            RichText::new(detail)
+                                .size(12.0)
+                                .color(Palette::WARN_SUB),
+                        )
+                        .wrap(),
+                    );
+                }
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    if ui
+                        .add_enabled_ui(enabled, |ui| {
+                            primary_button(ui, confirm_label, Some(vec2(0.0, 28.0)), 12.5)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        confirmed = true;
+                    }
+                    if ui
+                        .add_enabled_ui(enabled, |ui| {
+                            secondary_button(ui, "取消", Some(vec2(0.0, 28.0)), 12.5)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        cancelled = true;
+                    }
+                });
+            });
+        });
+    (confirmed, cancelled)
+}
+
+pub fn step_header(ui: &mut Ui, num: &str, title: &str, badge: Option<&str>) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+        pill_chip(ui, num, Palette::ACCENT, Palette::ACCENT, Color32::WHITE);
+        ui.label(RichText::new(title).size(13.0).strong().color(Palette::INK));
+        if let Some(b) = badge {
+            pill_chip(
+                ui,
+                b,
+                Palette::WARN_BG,
+                Palette::WARN_BORDER,
+                Palette::WARN_INK,
+            );
+        }
+    });
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn format_relative_check_time(checked_at_unix: u64) -> String {
+    if checked_at_unix == 0 {
+        return "尚未检查".into();
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let diff = now.saturating_sub(checked_at_unix);
+    if diff < 60 {
+        "刚刚".into()
+    } else if diff < 3600 {
+        format!("{} 分钟前", diff / 60)
+    } else if diff < 86400 {
+        format!("{} 小时前", diff / 3600)
+    } else {
+        format!("{} 天前", diff / 86400)
+    }
 }
 
 pub fn status_badge(ui: &mut Ui, text: &str, tone: BadgeTone) {

@@ -51,7 +51,6 @@ impl Palette {
     pub const HERO_TINT: Color32 = Color32::from_rgb(0xf0, 0xfd, 0xfa);
 
     pub const CLOSE_HOVER: Color32 = Color32::from_rgb(0xdc, 0x26, 0x26);
-    pub const SCRIM: Color32 = Color32::from_rgba_premultiplied(6, 10, 18, 112);
 }
 
 pub struct Metrics;
@@ -60,7 +59,8 @@ impl Metrics {
     pub const CARD_RADIUS: u8 = 10;
     pub const BUTTON_RADIUS: u8 = 7;
     pub const PILL_RADIUS: u8 = 12;
-    pub const HEADER_HEIGHT: f32 = 54.0;
+    pub const HEADER_HEIGHT: f32 = 48.0;
+    pub const SIDEBAR_WIDTH: f32 = 184.0;
     pub const STATUS_BAR_HEIGHT: f32 = 28.0;
 }
 

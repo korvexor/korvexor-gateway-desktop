@@ -3,7 +3,7 @@ use crate::ui::components::{
     pill_chip, primary_button, progress_bar, quiet_button, secondary_button,
 };
 use crate::ui::model::{
-    AccountPanel, AppModel, BIND_PROVIDER_URL, UPGRADE_URL, WorkspaceTab, format_number,
+    AccountPanel, AppModel, BIND_PROVIDER_URL, UPGRADE_URL, WorkspaceRoute, format_number,
     format_percent, format_tier,
 };
 use crate::ui::theme::{Metrics, Palette};
@@ -86,9 +86,10 @@ fn render_plan_summary_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
                     .inner
                     .clicked()
                 {
-                    actions.push(UiAction::OpenAccountDialog {
+                    actions.push(UiAction::OpenAccountView {
                         panel: AccountPanel::Login,
-                        post_login_tab: Some(WorkspaceTab::PlanCdk),
+                        from_welcome: false,
+                        post_login_route: Some(WorkspaceRoute::PlanCdk),
                     });
                 }
             });
@@ -376,7 +377,7 @@ fn render_cdk_redeem_card(ui: &mut Ui, model: &mut AppModel, actions: &mut Vec<U
                                 .clicked()
                             {
                                 actions.push(UiAction::StartOidcLogin {
-                                    post_login_tab: Some(WorkspaceTab::PlanCdk),
+                                    post_login_route: Some(WorkspaceRoute::PlanCdk),
                                 });
                             }
                             if ui
@@ -386,9 +387,10 @@ fn render_cdk_redeem_card(ui: &mut Ui, model: &mut AppModel, actions: &mut Vec<U
                                 .inner
                                 .clicked()
                             {
-                                actions.push(UiAction::OpenAccountDialog {
+                                actions.push(UiAction::OpenAccountView {
                                     panel: AccountPanel::Login,
-                                    post_login_tab: Some(WorkspaceTab::PlanCdk),
+                                    from_welcome: false,
+                                    post_login_route: Some(WorkspaceRoute::PlanCdk),
                                 });
                             }
                         });
@@ -508,7 +510,7 @@ fn render_cdk_redeem_card(ui: &mut Ui, model: &mut AppModel, actions: &mut Vec<U
                                 )
                                 .clicked()
                                 {
-                                    actions.push(UiAction::SwitchTab(WorkspaceTab::Clients));
+                                    actions.push(UiAction::Navigate(WorkspaceRoute::Clients));
                                 }
                                 ui.add_space(8.0);
                                 let left_w = ui.available_width().max(120.0);

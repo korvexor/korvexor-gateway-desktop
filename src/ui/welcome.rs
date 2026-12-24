@@ -4,7 +4,7 @@ use crate::ui::components::{
     primary_button, quiet_button, secondary_button, status_dot,
 };
 use crate::ui::model::{
-    AccountPanel, AppModel, UPGRADE_URL, WorkspaceTab, client_display_name, client_protocol_label,
+    AccountPanel, AppModel, UPGRADE_URL, WorkspaceRoute, client_display_name, client_protocol_label,
 };
 use crate::ui::theme::{Metrics, Palette};
 use crate::ui::view::UiAction;
@@ -401,7 +401,7 @@ fn render_right_onboarding_card(
                     .clicked()
                 {
                     actions.push(UiAction::StartOidcLogin {
-                        post_login_tab: None,
+                        post_login_route: None,
                     });
                 }
             }
@@ -471,9 +471,10 @@ fn render_right_onboarding_card(
                                 .inner
                                 .clicked()
                             {
-                                actions.push(UiAction::OpenAccountDialog {
+                                actions.push(UiAction::OpenAccountView {
                                     panel: AccountPanel::Register,
-                                    post_login_tab: None,
+                                    from_welcome: true,
+                                    post_login_route: None,
                                 });
                             }
                             if ui
@@ -488,9 +489,10 @@ fn render_right_onboarding_card(
                                 .inner
                                 .clicked()
                             {
-                                actions.push(UiAction::OpenAccountDialog {
+                                actions.push(UiAction::OpenAccountView {
                                     panel: AccountPanel::Login,
-                                    post_login_tab: None,
+                                    from_welcome: true,
+                                    post_login_route: None,
                                 });
                             }
                         });
@@ -549,7 +551,7 @@ fn render_right_onboarding_card(
                             .clicked()
                         {
                             actions.push(UiAction::StartOidcLogin {
-                                post_login_tab: Some(WorkspaceTab::PlanCdk),
+                                post_login_route: Some(WorkspaceRoute::PlanCdk),
                             });
                         }
                         if ui
@@ -559,9 +561,10 @@ fn render_right_onboarding_card(
                             .inner
                             .clicked()
                         {
-                            actions.push(UiAction::OpenAccountDialog {
+                            actions.push(UiAction::OpenAccountView {
                                 panel: AccountPanel::Login,
-                                post_login_tab: Some(WorkspaceTab::PlanCdk),
+                                from_welcome: true,
+                                post_login_route: Some(WorkspaceRoute::PlanCdk),
                             });
                         }
                         if let Some(purchase_url) = model.cdk_purchase_url() {

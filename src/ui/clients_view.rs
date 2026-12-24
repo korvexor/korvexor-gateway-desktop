@@ -1,90 +1,1090 @@
 use crate::desktop::Client;
 use crate::ui::components::{
-    accent_soft_button, card_frame, horizontal_divider, link_button, pill_chip, primary_button,
-    quiet_button, quiet_button_colored, secondary_button, status_badge,
+    accent_soft_button, card_frame, copyable_value_box, horizontal_divider, inline_confirm_strip,
+    link_button, pill_chip, primary_button, quiet_button, quiet_button_colored, secondary_button,
+    status_badge, status_dot, step_header,
 };
 use crate::ui::model::{
-    AccountPanel, AppModel, ClientOperation, KeyEditorMode, WorkspaceTab, format_number,
-    format_percent, format_tier,
+    AccountPanel, AppModel, BadgeTone, ClientOperation, InlineConfirm, WorkspaceRoute,
+    client_index, format_number, format_percent, format_tier,
 };
 use crate::ui::theme::{Metrics, Palette};
 use crate::ui::view::UiAction;
-use egui::{Align, CornerRadius, Frame, Label, Layout, Margin, RichText, ScrollArea, Stroke, Ui, vec2};
+use egui::{
+    Align, CornerRadius, Frame, Key, Label, Layout, Margin, RichText, ScrollArea, Sense, Stroke,
+    TextEdit, Ui, pos2, vec2,
+};
 
-pub(super) fn render_clients_tab(
+pub(super) fn render_clients_view(
+    ctx: &egui::Context,
     ui: &mut Ui,
-    model: &AppModel,
+    model: &mut AppModel,
+    clipboard_clear_secs_left: Option<u64>,
     actions: &mut Vec<UiAction>,
 ) {
     render_smart_top_banner(ui, model, actions);
     ui.add_space(12.0);
 
+    let visible = model.visible_clients();
+    if !visible.contains(&model.selected_client) {
+        model.select_client(Client::Codex);
+    }
+
+    let total_w = ui.available_width();
+    let total_h = ui.available_height().max(260.0);
+    let list_w = 236.0_f32.min((total_w * 0.34).max(200.0));
+    let gap = 12.0;
+    let detail_w = (total_w - list_w - gap).max(340.0);
+
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+
+        // Left Master Pane: Client List
+        ui.allocate_ui_with_layout(
+            vec2(list_w, total_h),
+            Layout::top_down(Align::LEFT),
+            |ui| {
+                ui.set_width(list_w);
+                ui.set_min_height(total_h);
+                render_client_master_list(ui, model, &visible, actions);
+            },
+        );
+
+        // Right Detail Pane: Full-Height Scrollable Client Configuration Workspace
+        ui.allocate_ui_with_layout(
+            vec2(detail_w, total_h),
+            Layout::top_down(Align::LEFT),
+            |ui| {
+                ui.set_width(detail_w);
+                ui.set_min_height(total_h);
+                ScrollArea::vertical()
+                    .id_salt("client_detail_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let client = model.selected_client;
+                        render_client_detail_pane(
+                            ctx,
+                            ui,
+                            model,
+                            client,
+                            clipboard_clear_secs_left,
+                            actions,
+                        );
+                        ui.add_space(8.0);
+                    });
+            },
+        );
+    });
+}
+
+fn render_client_master_list(
+    ui: &mut Ui,
+    model: &AppModel,
+    visible: &[Client],
+    actions: &mut Vec<UiAction>,
+) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("客户端列表")
+                .size(13.0)
+                .strong()
+                .color(Palette::INK),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .add_enabled_ui(!model.busy, |ui| quiet_button(ui, "重新扫描", 11.5))
+                .inner
+                .clicked()
+            {
+                actions.push(UiAction::RefreshStatus);
+            }
+        });
+    });
+    ui.add_space(6.0);
+
     ScrollArea::vertical()
+        .id_salt("client_master_list_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            let gap = 12.0;
-            let col_w = ((ui.available_width() - gap) / 2.0).max(340.0);
+            for &client in visible {
+                let card = model.client_card_view(client);
+                let selected = model.selected_client == client;
+                let (bg, border) = if selected {
+                    (
+                        Palette::ACCENT_SOFT,
+                        Stroke::new(1.5_f32, Palette::ACCENT_BORDER_STRONG),
+                    )
+                } else {
+                    (Palette::CARD, Stroke::new(1.0_f32, Palette::BORDER))
+                };
 
-            // Primary 2x2 Coding Tools Grid: Codex, Claude Code, Cursor, OpenCode
-            for row in Client::PRIMARY_CODING.chunks(2) {
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for &client in row {
-                        ui.allocate_ui_with_layout(
-                            vec2(col_w, 0.0),
-                            Layout::top_down(Align::LEFT),
-                            |ui| {
-                                ui.set_width(col_w);
-                                render_client_card(ui, model, client, actions);
-                            },
-                        );
-                    }
-                });
-                ui.add_space(12.0);
+                let frame_resp = Frame::new()
+                    .fill(bg)
+                    .stroke(border)
+                    .corner_radius(CornerRadius::same(9))
+                    .inner_margin(Margin::symmetric(11, 9))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let dot_color = match card.badge_tone {
+                                BadgeTone::Connected => Palette::OK_DOT,
+                                BadgeTone::Attention => Palette::WARN_DOT,
+                                BadgeTone::Neutral => Palette::BORDER_HOVER,
+                            };
+                            status_dot(ui, dot_color, 3.5);
+                            ui.add(
+                                Label::new(
+                                    RichText::new(card.display_name)
+                                        .size(13.0)
+                                        .strong()
+                                        .color(if selected {
+                                            Palette::ACCENT_INK
+                                        } else {
+                                            Palette::INK
+                                        }),
+                                )
+                                .truncate(),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let badge_color = match card.badge_tone {
+                                    BadgeTone::Connected => Palette::OK_INK,
+                                    BadgeTone::Attention => Palette::WARN_INK,
+                                    BadgeTone::Neutral => Palette::MUTED,
+                                };
+                                ui.label(
+                                    RichText::new(card.badge_text)
+                                        .size(11.0)
+                                        .color(badge_color),
+                                );
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let ver_label = if let Some(ver) = &card.version {
+                                if ver.starts_with('v') {
+                                    ver.clone()
+                                } else {
+                                    format!("v{ver}")
+                                }
+                            } else if card.installed {
+                                "已安装".to_owned()
+                            } else {
+                                "未安装".to_owned()
+                            };
+                            ui.label(RichText::new(ver_label).size(11.0).color(Palette::MUTED));
+                            ui.label(RichText::new("·").size(11.0).color(Palette::BORDER_HOVER));
+                            ui.label(
+                                RichText::new(card.protocol_label)
+                                    .size(11.0)
+                                    .color(Palette::MUTED),
+                            );
+                            if let Some(ms) = card.last_latency_ms {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{ms}ms"))
+                                            .size(11.0)
+                                            .color(Palette::OK_INK),
+                                    );
+                                });
+                            }
+                        });
+                    });
+
+                let click_resp = ui.interact(
+                    frame_resp.response.rect,
+                    ui.id().with(("client_row", client.id())),
+                    Sense::click(),
+                );
+                if click_resp.hovered() && !selected {
+                    ui.painter().rect_stroke(
+                        frame_resp.response.rect,
+                        CornerRadius::same(9),
+                        Stroke::new(1.0_f32, Palette::BORDER_HOVER),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if selected {
+                    let r = frame_resp.response.rect;
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(
+                            pos2(r.left() + 2.0, r.top() + 8.0),
+                            vec2(3.0, r.height() - 16.0),
+                        ),
+                        CornerRadius::same(2),
+                        Palette::ACCENT,
+                    );
+                }
+                if click_resp.clicked() {
+                    actions.push(UiAction::SelectClient(client));
+                }
+                ui.add_space(7.0);
             }
 
-            // Secondary Claude Desktop Section (auto-shown when installed/configured or toggled)
-            if model.should_show_claude_desktop_card() {
-                let claude_state = model.client_state(Client::Claude);
-                let manually_expanded = model.show_claude_desktop
-                    && !claude_state.installed
-                    && !claude_state.configured
-                    && claude_state.key_mask.is_none()
-                    && claude_state.profile_path.is_none();
+            if !model.should_show_claude_desktop_card() {
+                ui.add_space(4.0);
+                if quiet_button_colored(ui, "+ 显示 Claude Desktop", 11.5, Palette::MUTED).clicked()
+                {
+                    actions.push(UiAction::ToggleShowClaudeDesktop(true));
+                }
+            }
+        });
+}
 
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("桌面应用")
-                            .size(12.0)
-                            .strong()
-                            .color(Palette::MUTED),
-                    );
-                    if manually_expanded {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if quiet_button_colored(ui, "收起", 11.5, Palette::MUTED).clicked() {
-                                actions.push(UiAction::ToggleShowClaudeDesktop(false));
+fn render_client_detail_pane(
+    ctx: &egui::Context,
+    ui: &mut Ui,
+    model: &mut AppModel,
+    client: Client,
+    clipboard_clear_secs_left: Option<u64>,
+    actions: &mut Vec<UiAction>,
+) {
+    let card = model.client_card_view(client);
+    let state_restart_pending = model.client_state(client).restart_state == "pending";
+    let state_desktop_app_installed = model.client_state(client).desktop_app_installed;
+    let state_automatic = model.client_state(client).automatic;
+    let state_supports_restart = model.client_state(client).supports_restart;
+    let state_config_state = model.client_state(client).configuration_state;
+    let state_profile_path = model.client_state(client).profile_path.clone();
+    let has_key_mask = card.key_mask.is_some();
+
+    // 1. Overview & Action Card
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+
+        // Title + Version + Status Badge
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(7.0, 4.0);
+            ui.label(
+                RichText::new(card.display_name)
+                    .size(17.0)
+                    .strong()
+                    .color(Palette::INK),
+            );
+            let ver_label = if let Some(ver) = &card.version {
+                if ver.starts_with('v') {
+                    ver.clone()
+                } else {
+                    format!("v{ver}")
+                }
+            } else if card.installed {
+                "已安装".to_owned()
+            } else {
+                "未检测到安装".to_owned()
+            };
+            ui.label(RichText::new(ver_label).size(12.0).color(Palette::MUTED));
+            status_badge(ui, card.badge_text, card.badge_tone);
+        });
+
+        ui.add_space(8.0);
+
+        // Metadata Pills
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+            pill_chip(
+                ui,
+                card.protocol_label,
+                Palette::SURFACE_2,
+                Palette::BORDER,
+                Palette::SLATE_600,
+            );
+            pill_chip(
+                ui,
+                card.config_mode_label,
+                Palette::SURFACE_2,
+                Palette::BORDER,
+                Palette::MUTED,
+            );
+            if let Some(model_badge) = card.model_badge {
+                pill_chip(
+                    ui,
+                    model_badge,
+                    Palette::ACCENT_SOFT,
+                    Palette::ACCENT_BORDER,
+                    Palette::ACCENT_INK,
+                )
+                .on_hover_text("Korvexor 智能自动路由");
+            }
+            if let Some(latency_ms) = card.last_latency_ms {
+                pill_chip(
+                    ui,
+                    &format!("✓ {latency_ms}ms"),
+                    Palette::OK_BG,
+                    Palette::OK_BORDER,
+                    Palette::OK_INK,
+                );
+            }
+            if let Some(mask) = &card.key_mask {
+                pill_chip(
+                    ui,
+                    &format!("Key: {mask}"),
+                    Palette::SURFACE,
+                    Palette::BORDER,
+                    Palette::SLATE_600,
+                );
+            }
+        });
+
+        // Config path or install command strip
+        if let Some(path) = &card.config_path {
+            ui.add_space(10.0);
+            Frame::new()
+                .fill(Palette::SURFACE)
+                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(Margin::symmetric(10, 5))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), 24.0),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            if ui
+                                .add_enabled_ui(!model.busy, |ui| {
+                                    quiet_button_colored(ui, "打开目录", 11.5, Palette::ACCENT_INK)
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                actions.push(UiAction::OpenConfigDir(client));
                             }
+                            if quiet_button(ui, "复制路径", 11.5).clicked() {
+                                actions.push(UiAction::CopyText {
+                                    text: path.clone(),
+                                    toast: Some(format!("已复制配置路径：{path}")),
+                                });
+                            }
+                            let left_w = ui.available_width().max(60.0);
+                            ui.allocate_ui_with_layout(
+                                vec2(left_w, 20.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(path)
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(Palette::MUTED),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(path);
+                                },
+                            );
+                        },
+                    );
+                });
+        } else if !card.installed
+            && let Some(hint) = card.install_hint
+        {
+            ui.add_space(10.0);
+            if copyable_value_box(ui, hint, "复制命令", false, true) {
+                actions.push(UiAction::CopyText {
+                    text: hint.to_owned(),
+                    toast: Some(format!("已复制安装命令：{hint}")),
+                });
+            }
+        }
+
+        ui.add_space(12.0);
+
+        // Wrapped Primary Action Bar
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+
+            if card.can_auto_apply {
+                let auto_label = if card.configured || has_key_mask {
+                    "重新自动签发并配置"
+                } else {
+                    "一键自动配置"
+                };
+                if primary_button(ui, auto_label, Some(vec2(0.0, 32.0)), 12.5)
+                    .on_hover_text("使用当前登录账号自动签发专属 Key 并完成配置")
+                    .clicked()
+                {
+                    actions.push(UiAction::AutoApply(Some(client)));
+                }
+            } else if !card.installed {
+                if ui
+                    .add_enabled_ui(!model.busy, |ui| {
+                        primary_button(ui, "前往软件下载 →", Some(vec2(0.0, 32.0)), 12.5)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    actions.push(UiAction::Navigate(WorkspaceRoute::Installers));
+                }
+                if ui
+                    .add_enabled_ui(card.can_official_download, |ui| {
+                        secondary_button(ui, "官网下载 ↗", Some(vec2(0.0, 32.0)), 12.5)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    actions.push(UiAction::OpenOfficialDownload(client));
+                }
+            }
+
+            if ui
+                .add_enabled_ui(card.can_test_inference, |ui| {
+                    secondary_button(ui, "测试连接", Some(vec2(0.0, 32.0)), 12.5)
+                })
+                .inner
+                .clicked()
+            {
+                actions.push(UiAction::OperateClient {
+                    client,
+                    operation: ClientOperation::TestInference,
+                    confirm: false,
+                });
+            }
+
+            if state_restart_pending && card.can_restart {
+                if accent_soft_button(ui, "重启生效", Some(vec2(0.0, 32.0)), 12.5).clicked() {
+                    actions.push(UiAction::OperateClient {
+                        client,
+                        operation: ClientOperation::Restart,
+                        confirm: !model.sandbox,
+                    });
+                }
+            } else if card.installed {
+                let tip = if state_desktop_app_installed {
+                    format!("启动 {}", card.short_name)
+                } else {
+                    format!("打开 {} 终端或应用", card.short_name)
+                };
+                if ui
+                    .add_enabled_ui(!model.busy, |ui| {
+                        secondary_button(ui, "启动", Some(vec2(0.0, 32.0)), 12.5)
+                            .on_hover_text(tip)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    actions.push(UiAction::LaunchClient(client));
+                }
+            }
+
+            if card.can_restore
+                && secondary_button(ui, "恢复原配置", Some(vec2(0.0, 32.0)), 12.5).clicked()
+            {
+                actions.push(UiAction::OperateClient {
+                    client,
+                    operation: ClientOperation::Restore,
+                    confirm: !model.sandbox && state_automatic && state_supports_restart,
+                });
+            }
+
+            if card.installed && card.supports_relay_installer {
+                if quiet_button_colored(ui, "下载 / 更新安装包 →", 12.0, Palette::ACCENT_INK)
+                    .clicked()
+                {
+                    actions.push(UiAction::Navigate(WorkspaceRoute::Installers));
+                }
+            }
+        });
+
+        // Inline 2-step confirmation strip for Restart / Restore (replaces confirm modal!)
+        match &model.pending_confirm {
+            Some(InlineConfirm::Restart(target)) if *target == client => {
+                ui.add_space(10.0);
+                let (confirmed, cancelled) = inline_confirm_strip(
+                    ui,
+                    &format!("确认重启 {}？", card.short_name),
+                    &format!("请先保存 {} 中尚未提交的工作。", card.short_name),
+                    "确认重启",
+                    !model.busy,
+                );
+                if confirmed {
+                    actions.push(UiAction::ExecuteConfirm(InlineConfirm::Restart(client)));
+                } else if cancelled {
+                    actions.push(UiAction::CancelConfirm);
+                }
+            }
+            Some(InlineConfirm::Restore(target)) if *target == client => {
+                ui.add_space(10.0);
+                let (confirmed, cancelled) = inline_confirm_strip(
+                    ui,
+                    &format!("确认恢复 {} 的原始配置？", card.short_name),
+                    &format!("恢复后将还原原配置并重启 {}，请先保存当前工作。", card.short_name),
+                    "确认恢复并重启",
+                    !model.busy,
+                );
+                if confirmed {
+                    actions.push(UiAction::ExecuteConfirm(InlineConfirm::Restore(client)));
+                } else if cancelled {
+                    actions.push(UiAction::CancelConfirm);
+                }
+            }
+            _ => {}
+        }
+
+        // Inline Claude Desktop 3P Import / Restore Guidance Callout (replaces ClientStatusDialog!)
+        if matches!(client, Client::Claude) && state_config_state == "import_pending" {
+            ui.add_space(12.0);
+            Frame::new()
+                .fill(Palette::ACCENT_SOFT)
+                .stroke(Stroke::new(1.0_f32, Palette::ACCENT_BORDER))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("待完成：导入 Claude Desktop 配置文件")
+                            .size(13.0)
+                            .strong()
+                            .color(Palette::ACCENT_INK),
+                    );
+                    ui.add_space(4.0);
+                    ui.add(
+                        Label::new(
+                            RichText::new(
+                                "请在 Claude Desktop 的第三方推理（3P）设置中导入下方生成的 JSON 文件，然后重启应用并点击确认。",
+                            )
+                            .size(12.0)
+                            .color(Palette::INK_SUB),
+                        )
+                        .wrap(),
+                    );
+                    if let Some(path) = &state_profile_path {
+                        ui.add_space(6.0);
+                        if copyable_value_box(
+                            ui,
+                            path,
+                            "复制路径",
+                            model.claude_path_copied,
+                            !model.busy,
+                        ) {
+                            ctx.copy_text(path.clone());
+                            model.claude_path_copied = true;
+                        }
+                    }
+                    ui.add_space(8.0);
+                    if ui
+                        .add_enabled_ui(!model.busy, |ui| {
+                            primary_button(ui, "我已完成导入", Some(vec2(0.0, 30.0)), 12.5)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        actions.push(UiAction::OperateClient {
+                            client: Client::Claude,
+                            operation: ClientOperation::ConfirmImport,
+                            confirm: false,
                         });
                     }
                 });
-                ui.add_space(4.0);
-                render_client_card(ui, model, Client::Claude, actions);
-                ui.add_space(8.0);
-            } else {
-                ui.horizontal(|ui| {
-                    if quiet_button_colored(
-                        ui,
-                        "+ 显示 Claude Desktop",
-                        12.0,
-                        Palette::MUTED,
-                    )
-                    .clicked()
+        } else if state_config_state == "restore_confirmation" {
+            ui.add_space(12.0);
+            Frame::new()
+                .fill(Palette::WARN_BG)
+                .stroke(Stroke::new(1.0_f32, Palette::WARN_BORDER))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("待确认：切回原始配置")
+                            .size(13.0)
+                            .strong()
+                            .color(Palette::WARN_INK),
+                    );
+                    ui.add_space(4.0);
+                    let detail = if matches!(client, Client::Cursor) {
+                        "请先在 Cursor Settings → Models 关闭 Override OpenAI Base URL，再点击确认以清理本机保存的 Key。"
+                    } else {
+                        "请先在 Claude Desktop 切回官方配置并重启应用，再点击确认以完成清理。"
+                    };
+                    ui.add(
+                        Label::new(RichText::new(detail).size(12.0).color(Palette::WARN_SUB))
+                            .wrap(),
+                    );
+                    ui.add_space(8.0);
+                    if ui
+                        .add_enabled_ui(!model.busy, |ui| {
+                            primary_button(ui, "确认已完成恢复", Some(vec2(0.0, 30.0)), 12.5)
+                        })
+                        .inner
+                        .clicked()
                     {
-                        actions.push(UiAction::ToggleShowClaudeDesktop(true));
+                        actions.push(UiAction::OperateClient {
+                            client,
+                            operation: ClientOperation::ConfirmRestore,
+                            confirm: false,
+                        });
                     }
                 });
-                ui.add_space(6.0);
+        } else if let Some(note) = &card.note
+            && (!note.detail.trim().is_empty() || note.error)
+        {
+            ui.add_space(10.0);
+            let (bg, border, title_fg) = if note.error {
+                (Palette::ERR_BG, Palette::ERR_BORDER, Palette::ERR_INK)
+            } else {
+                (Palette::SURFACE, Palette::BORDER, Palette::ACCENT_INK)
+            };
+            Frame::new()
+                .fill(bg)
+                .stroke(Stroke::new(1.0_f32, border))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(11, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(&note.label)
+                            .size(12.5)
+                            .strong()
+                            .color(title_fg),
+                    );
+                    if !note.detail.trim().is_empty() {
+                        ui.add_space(3.0);
+                        ui.add(
+                            Label::new(
+                                RichText::new(&note.detail)
+                                    .size(12.0)
+                                    .color(Palette::INK_SUB),
+                            )
+                            .wrap(),
+                        );
+                    }
+                });
+        }
+    });
+
+    ui.add_space(12.0);
+
+    // 2. Client-specific Inline Configuration Panel (NO MODALS!)
+    if matches!(client, Client::Cursor) {
+        render_inline_cursor_guide(ctx, ui, model, clipboard_clear_secs_left, actions);
+        ui.add_space(12.0);
+        render_inline_key_editor_card(ui, model, client, actions);
+    } else {
+        render_inline_key_editor_card(ui, model, client, actions);
+    }
+}
+
+fn render_inline_key_editor_card(
+    ui: &mut Ui,
+    model: &mut AppModel,
+    client: Client,
+    actions: &mut Vec<UiAction>,
+) {
+    let card = model.client_card_view(client);
+    let idx = client_index(client);
+    let busy = model.busy;
+    let signed_in = model.account.signed_in;
+    let account_loading = model.account_loading;
+    let sandbox = model.sandbox;
+    let has_saved_key = card.key_mask.is_some();
+    let info_automatic = model.client_state(client).automatic;
+    let info_supports_restart = model.client_state(client).supports_restart;
+
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+
+        ui.horizontal_wrapped(|ui| {
+            let heading = if matches!(client, Client::Cursor) {
+                "手动设置 / 更换 Cursor Gateway API Key"
+            } else if has_saved_key {
+                "修改 Gateway API Key 与配置"
+            } else {
+                "手动配置 Gateway API Key"
+            };
+            ui.label(
+                RichText::new(heading)
+                    .size(14.5)
+                    .strong()
+                    .color(Palette::INK),
+            );
+            if has_saved_key {
+                pill_chip(
+                    ui,
+                    "已保存 Key",
+                    Palette::OK_BG,
+                    Palette::OK_BORDER,
+                    Palette::OK_INK,
+                );
             }
+        });
+
+        ui.add_space(4.0);
+        let subtitle = if !card.can_apply {
+            format!("请先在「软件下载」安装 {} 后再写入配置。", card.short_name)
+        } else if info_automatic && info_supports_restart && !sandbox {
+            "输入新的 Gateway API Key（或留空沿用已保存 Key），保存后将自动写入并重启客户端，请先保存工作。".to_owned()
+        } else if matches!(client, Client::Cursor) {
+            "保存后可直接在上方的 4 步配置引导中一键复制，不会修改 Cursor 本地文件。".to_owned()
+        } else {
+            "输入 Gateway API Key（或留空沿用已保存 Key）并写入本地配置。".to_owned()
+        };
+        ui.add(Label::new(RichText::new(subtitle).size(12.0).color(Palette::MUTED)).wrap());
+
+        ui.add_space(10.0);
+
+        let placeholder = if has_saved_key {
+            "留空使用已保存的 Key，或粘贴新 Key (kvx_...)"
+        } else {
+            "粘贴 Gateway API Key (例如 kvx_...)"
+        };
+
+        let form = &mut model.client_key_forms[idx];
+        let mut submitted_via_enter = false;
+        let toggle_w = 56.0;
+        let input_w = (ui.available_width() - toggle_w - 8.0).max(160.0);
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let resp = ui
+                .add_enabled_ui(card.can_apply, |ui| {
+                    ui.add_sized(
+                        vec2(input_w, 34.0),
+                        TextEdit::singleline(&mut form.input)
+                            .password(!form.reveal)
+                            .hint_text(placeholder)
+                            .margin(Margin::symmetric(10, 7)),
+                    )
+                })
+                .inner;
+            if resp.changed() {
+                form.error.clear();
+            }
+            if resp.lost_focus()
+                && ui.input(|i| i.key_pressed(Key::Enter))
+                && card.can_apply
+                && form.can_submit(busy, has_saved_key)
+            {
+                submitted_via_enter = true;
+            }
+
+            let eye_label = if form.reveal { "隐藏" } else { "显示" };
+            if ui
+                .add_enabled_ui(card.can_apply, |ui| {
+                    secondary_button(ui, eye_label, Some(vec2(toggle_w, 34.0)), 12.0)
+                })
+                .inner
+                .clicked()
+            {
+                form.reveal = !form.reveal;
+            }
+        });
+
+        if !form.error.is_empty() {
+            ui.add_space(8.0);
+            Frame::new()
+                .fill(Palette::ERR_BG)
+                .stroke(Stroke::new(1.0_f32, Palette::ERR_BORDER))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        Label::new(RichText::new(&form.error).size(12.0).color(Palette::ERR_INK))
+                            .wrap(),
+                    );
+                });
+        }
+
+        let can_submit = card.can_apply && form.can_submit(busy, has_saved_key);
+        let submitted_key = form.submitted_key();
+
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            if ui
+                .add_enabled_ui(can_submit, |ui| {
+                    primary_button(ui, card.submit_label, Some(vec2(0.0, 32.0)), 12.5)
+                })
+                .inner
+                .clicked()
+                || submitted_via_enter
+            {
+                actions.push(UiAction::ApplyClientKey {
+                    client,
+                    key: submitted_key,
+                });
+            }
+
+            if !model.client_key_forms[idx].input.is_empty()
+                && ui
+                    .add_enabled_ui(!busy, |ui| quiet_button(ui, "清空输入", 12.0))
+                    .inner
+                    .clicked()
+            {
+                model.client_key_forms[idx].clear_secret();
+                model.client_key_forms[idx].error.clear();
+            }
+        });
+
+        ui.add_space(10.0);
+        horizontal_divider(ui);
+        ui.add_space(8.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+            let prompt_enabled = !busy && !account_loading;
+            if signed_in {
+                ui.label(
+                    RichText::new("已登录 Korvexor 账号？")
+                        .size(12.0)
+                        .color(Palette::MUTED),
+                );
+                if ui
+                    .add_enabled_ui(prompt_enabled && card.can_auto_apply, |ui| {
+                        link_button(ui, "自动生成专属 Key 并应用", 12.0)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    actions.push(UiAction::AutoApply(Some(client)));
+                }
+            } else {
+                ui.label(
+                    RichText::new("还没有 API Key？")
+                        .size(12.0)
+                        .color(Palette::MUTED),
+                );
+                if ui
+                    .add_enabled_ui(prompt_enabled, |ui| {
+                        link_button(ui, "登录 / 注册账号并自动获取 →", 12.0)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    actions.push(UiAction::OpenAccountView {
+                        panel: AccountPanel::Register,
+                        from_welcome: false,
+                        post_login_route: Some(WorkspaceRoute::Clients),
+                    });
+                }
+            }
+        });
+    });
+}
+
+fn render_inline_cursor_guide(
+    ctx: &egui::Context,
+    ui: &mut Ui,
+    model: &mut AppModel,
+    clipboard_clear_secs_left: Option<u64>,
+    actions: &mut Vec<UiAction>,
+) {
+    let busy = model.busy;
+    let cursor_installed = model.client_state(Client::Cursor).installed;
+    let cursor_has_key = model.client_state(Client::Cursor).key_mask.is_some();
+    let cursor_key_mask = model.client_state(Client::Cursor).key_mask.clone();
+
+    card_frame()
+        .stroke(Stroke::new(1.0_f32, Palette::ACCENT_BORDER))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                ui.label(
+                    RichText::new("Cursor 4 步配置引导")
+                        .size(15.0)
+                        .strong()
+                        .color(Palette::INK),
+                );
+                pill_chip(
+                    ui,
+                    "安全不改本地文件",
+                    Palette::OK_BG,
+                    Palette::OK_BORDER,
+                    Palette::OK_INK,
+                );
+            });
+            ui.add_space(4.0);
+            ui.add(
+                Label::new(
+                    RichText::new("按下面 4 步依次粘贴到 Cursor Settings → Models 即可完成接入。")
+                        .size(12.0)
+                        .color(Palette::MUTED),
+                )
+                .wrap(),
+            );
+
+            ui.add_space(12.0);
+
+            // Step 1: Base URL
+            step_header(ui, "1", "复制 Base URL", Some("必须以 /v1 结尾"));
+            ui.add_space(5.0);
+            let base_url = model.cursor_setup.guide.base_url.clone();
+            if copyable_value_box(
+                ui,
+                &base_url,
+                "复制地址",
+                model.cursor_setup.copied_field == Some("base_url"),
+                !busy,
+            ) {
+                ctx.copy_text(base_url);
+                model.cursor_setup.copied_field = Some("base_url");
+            }
+
+            ui.add_space(12.0);
+
+            // Step 2: Gateway API Key
+            step_header(
+                ui,
+                "2",
+                "复制 Gateway API Key",
+                Some("复制后 60 秒自动清空剪贴板"),
+            );
+            ui.add_space(5.0);
+            let display_key = cursor_key_mask
+                .as_deref()
+                .map(|m| format!("kvx_{m}"))
+                .unwrap_or_else(|| {
+                    if model.cursor_setup.raw_key.is_some() {
+                        "kvx_••••••••••••".to_owned()
+                    } else if cursor_has_key {
+                        "正在从系统安全凭据库读取…".to_owned()
+                    } else {
+                        "尚未保存 Key（请点上方一键配置或在下方保存）".to_owned()
+                    }
+                });
+            let can_copy_key = !busy && model.cursor_setup.raw_key.is_some();
+            let key_copied = model.cursor_setup.copied_field == Some("api_key");
+            if copyable_value_box(ui, &display_key, "复制 Key", key_copied, can_copy_key)
+                && let Some(secret) = model.cursor_setup.raw_key.clone()
+            {
+                model.cursor_setup.copied_field = Some("api_key");
+                actions.push(UiAction::CopySecretWithAutoClear { text: secret });
+            }
+            if let Some(secs) = clipboard_clear_secs_left {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("API Key 已复制，{secs} 秒后自动清空剪贴板"))
+                        .size(11.5)
+                        .color(Palette::ACCENT_INK),
+                );
+            }
+
+            ui.add_space(12.0);
+
+            // Step 3: Recommended Model
+            step_header(
+                ui,
+                "3",
+                "在 Cursor 中添加模型（+ Add Model → korvexor/auto）",
+                None,
+            );
+            ui.add_space(5.0);
+            let rec_model = model.cursor_setup.guide.recommended_model.clone();
+            if copyable_value_box(
+                ui,
+                &rec_model,
+                "复制模型",
+                model.cursor_setup.copied_field == Some("model"),
+                !busy,
+            ) {
+                ctx.copy_text(rec_model);
+                model.cursor_setup.copied_field = Some("model");
+            }
+            if !model.cursor_setup.guide.virtual_models.is_empty() {
+                ui.add_space(5.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                    ui.label(
+                        RichText::new("常用模型名（点按复制）：")
+                            .size(11.5)
+                            .color(Palette::MUTED),
+                    );
+                    for vm in model.cursor_setup.guide.virtual_models.clone() {
+                        if quiet_button_colored(ui, &vm, 11.5, Palette::ACCENT_INK).clicked() {
+                            ctx.copy_text(vm.clone());
+                            model.cursor_setup.copied_field = Some("virtual_model");
+                            actions.push(UiAction::CopyText {
+                                text: vm.clone(),
+                                toast: Some(format!("已复制模型名：{vm}")),
+                            });
+                        }
+                    }
+                });
+            }
+
+            ui.add_space(12.0);
+
+            // Step 4: Checklist
+            step_header(ui, "4", "在 Cursor Settings → Models 开启并验证", None);
+            ui.add_space(5.0);
+            Frame::new()
+                .fill(Palette::SURFACE)
+                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(12, 9))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for step in &model.cursor_setup.guide.checklist {
+                        ui.add(
+                            Label::new(RichText::new(*step).size(12.0).color(Palette::INK_SUB))
+                                .wrap(),
+                        );
+                    }
+                });
+
+            if !model.cursor_setup.error.is_empty() {
+                ui.add_space(8.0);
+                Frame::new()
+                    .fill(Palette::ERR_BG)
+                    .stroke(Stroke::new(1.0_f32, Palette::ERR_BORDER))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            Label::new(
+                                RichText::new(&model.cursor_setup.error)
+                                    .size(12.0)
+                                    .color(Palette::ERR_INK),
+                            )
+                            .wrap(),
+                        );
+                    });
+            }
+
+            ui.add_space(12.0);
+            horizontal_divider(ui);
+            ui.add_space(10.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                if ui
+                    .add_enabled_ui(!busy && cursor_has_key, |ui| {
+                        primary_button(ui, "我已完成配置", Some(vec2(0.0, 32.0)), 12.5)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    actions.push(UiAction::OperateClient {
+                        client: Client::Cursor,
+                        operation: ClientOperation::ConfirmImport,
+                        confirm: false,
+                    });
+                }
+                if ui
+                    .add_enabled_ui(!busy && cursor_has_key, |ui| {
+                        accent_soft_button(ui, "立即测试连接", Some(vec2(0.0, 32.0)), 12.5)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    actions.push(UiAction::OperateClient {
+                        client: Client::Cursor,
+                        operation: ClientOperation::TestInference,
+                        confirm: false,
+                    });
+                }
+                if ui
+                    .add_enabled_ui(!busy && cursor_installed, |ui| {
+                        secondary_button(ui, "启动 Cursor", Some(vec2(0.0, 32.0)), 12.5)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    actions.push(UiAction::LaunchClient(Client::Cursor));
+                }
+            });
         });
 }
 
@@ -97,7 +1097,6 @@ fn render_smart_top_banner(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAc
     });
 
     if !s.signed_in {
-        // Guest Mode Strip
         Frame::new()
             .fill(Palette::SURFACE_2)
             .stroke(Stroke::new(1.0_f32, Palette::BORDER))
@@ -117,9 +1116,10 @@ fn render_smart_top_banner(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAc
                             .inner
                             .clicked()
                         {
-                            actions.push(UiAction::OpenAccountDialog {
+                            actions.push(UiAction::OpenAccountView {
                                 panel: AccountPanel::Login,
-                                post_login_tab: None,
+                                from_welcome: false,
+                                post_login_route: Some(WorkspaceRoute::Clients),
                             });
                         }
                         let left_w = ui.available_width().max(80.0);
@@ -145,13 +1145,7 @@ fn render_smart_top_banner(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAc
         return;
     }
 
-    // Logged in with 0 quota / expired plan / setup_required -> sleek non-intrusive amber banner
-    let quota_zero_or_expired = !s.degraded
-        && (s.workspace_mode == "setup_required"
-            || (s.trial_exhausted && s.workspace_mode != "byok")
-            || (s.workspace_mode == "trial" && s.trial_remaining_tokens == 0));
-
-    if quota_zero_or_expired {
+    if model.quota_needs_attention() {
         Frame::new()
             .fill(Palette::WARN_BG)
             .stroke(Stroke::new(1.0_f32, Palette::WARN_BORDER))
@@ -173,12 +1167,17 @@ fn render_smart_top_banner(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAc
                         }
                         if ui
                             .add_enabled_ui(enabled, |ui| {
-                                primary_button(ui, "前往套餐与 CDK →", Some(vec2(0.0, 28.0)), 12.0)
+                                primary_button(
+                                    ui,
+                                    "前往套餐与 CDK →",
+                                    Some(vec2(0.0, 28.0)),
+                                    12.0,
+                                )
                             })
                             .inner
                             .clicked()
                         {
-                            actions.push(UiAction::SwitchTab(WorkspaceTab::PlanCdk));
+                            actions.push(UiAction::Navigate(WorkspaceRoute::PlanCdk));
                         }
                         ui.add_space(6.0);
                         let copy_w = ui.available_width().max(80.0);
@@ -217,7 +1216,6 @@ fn render_smart_top_banner(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAc
         return;
     }
 
-    // Active signed-in banner
     let (title, sub) = if !s.degraded && s.workspace_mode == "trial" {
         let title = format!(
             "体验卡 · 剩余 {} / {} Token",
@@ -267,7 +1265,7 @@ fn render_smart_top_banner(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAc
                 format_percent(s.saved_pct_30d)
             )
         } else {
-            "工作区已就绪 · 1 个账号统一管理本机所有 AI 编程工具".into()
+            "工作区已就绪 · 选择左侧客户端即可查看状态或一键配置".into()
         };
         (title, sub)
     };
@@ -297,15 +1295,6 @@ fn render_smart_top_banner(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAc
                     {
                         actions.push(UiAction::RefreshAccount(false));
                     }
-                    if ui
-                        .add_enabled_ui(enabled, |ui| {
-                            secondary_button(ui, "套餐与 CDK", Some(vec2(0.0, 28.0)), 12.0)
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        actions.push(UiAction::SwitchTab(WorkspaceTab::PlanCdk));
-                    }
                     if has_unconfigured_installed
                         && ui
                             .add_enabled_ui(enabled, |ui| {
@@ -334,414 +1323,15 @@ fn render_smart_top_banner(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAc
                             )
                             .on_hover_text(&title);
                             ui.add(
-                                Label::new(RichText::new(&sub).size(12.0).color(Palette::SLATE_600))
-                                    .truncate(),
+                                Label::new(
+                                    RichText::new(&sub).size(12.0).color(Palette::SLATE_600),
+                                )
+                                .truncate(),
                             )
                             .on_hover_text(&sub);
                         },
                     );
                 },
             );
-        });
-}
-
-fn render_client_card(
-    ui: &mut Ui,
-    model: &AppModel,
-    client: Client,
-    actions: &mut Vec<UiAction>,
-) {
-    let card = model.client_card_view(client);
-    let state = model.client_state(client);
-    let has_key_mask = card.key_mask.is_some();
-
-    card_frame()
-        .inner_margin(Margin::symmetric(15, 13))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-
-            // Row 1: Client Title + Install/Version + Status Pill
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(
-                    RichText::new(card.display_name)
-                        .size(15.5)
-                        .strong()
-                        .color(Palette::INK),
-                );
-                let ver_label = if let Some(ver) = &card.version {
-                    if ver.starts_with('v') {
-                        ver.clone()
-                    } else {
-                        format!("v{ver}")
-                    }
-                } else if card.installed {
-                    "已安装".to_owned()
-                } else {
-                    "未检测到".to_owned()
-                };
-                ui.label(RichText::new(ver_label).size(11.5).color(Palette::MUTED));
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    status_badge(ui, card.badge_text, card.badge_tone);
-                });
-            });
-
-            ui.add_space(7.0);
-
-            // Row 2: Protocol + Mode + Model + Key Mask + Latency chips
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
-                pill_chip(
-                    ui,
-                    card.protocol_label,
-                    Palette::SURFACE_2,
-                    Palette::BORDER,
-                    Palette::SLATE_600,
-                );
-                pill_chip(
-                    ui,
-                    card.config_mode_label,
-                    Palette::SURFACE_2,
-                    Palette::BORDER,
-                    Palette::MUTED,
-                );
-                if let Some(model_badge) = card.model_badge {
-                    pill_chip(
-                        ui,
-                        model_badge,
-                        Palette::ACCENT_SOFT,
-                        Palette::ACCENT_BORDER,
-                        Palette::ACCENT_INK,
-                    )
-                    .on_hover_text("Korvexor 智能自动路由");
-                }
-                if let Some(latency_ms) = card.last_latency_ms {
-                    pill_chip(
-                        ui,
-                        &format!("✓ {latency_ms}ms"),
-                        Palette::OK_BG,
-                        Palette::OK_BORDER,
-                        Palette::OK_INK,
-                    )
-                    .on_hover_text("最近一次连接探测延迟");
-                }
-                if let Some(mask) = &card.key_mask {
-                    ui.label(
-                        RichText::new(mask)
-                            .monospace()
-                            .size(11.5)
-                            .color(Palette::MUTED),
-                    )
-                    .on_hover_text("已保存的 Gateway API Key");
-                }
-            });
-
-            ui.add_space(8.0);
-
-            // Row 3: Config path with tooltip + OpenConfigDir button (or install command when missing)
-            if let Some(path) = &card.config_path {
-                Frame::new()
-                    .fill(Palette::SURFACE)
-                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(Margin::symmetric(8, 4))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.allocate_ui_with_layout(
-                            vec2(ui.available_width(), 24.0),
-                            Layout::right_to_left(Align::Center),
-                            |ui| {
-                                if ui
-                                    .add_enabled_ui(!model.busy, |ui| {
-                                        quiet_button_colored(ui, "打开目录", 11.5, Palette::ACCENT_INK)
-                                            .on_hover_text(format!("打开配置目录：{path}"))
-                                    })
-                                    .inner
-                                    .clicked()
-                                {
-                                    actions.push(UiAction::OpenConfigDir(client));
-                                }
-                                let left_w = ui.available_width().max(40.0);
-                                ui.allocate_ui_with_layout(
-                                    vec2(left_w, 20.0),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        ui.add(
-                                            Label::new(
-                                                RichText::new(path)
-                                                    .monospace()
-                                                    .size(11.0)
-                                                    .color(Palette::MUTED),
-                                            )
-                                            .truncate(),
-                                        )
-                                        .on_hover_text(path);
-                                    },
-                                );
-                            },
-                        );
-                    });
-            } else if !card.installed
-                && let Some(hint) = card.install_hint
-            {
-                Frame::new()
-                    .fill(Palette::SURFACE)
-                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(Margin::symmetric(8, 4))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.allocate_ui_with_layout(
-                            vec2(ui.available_width(), 24.0),
-                            Layout::right_to_left(Align::Center),
-                            |ui| {
-                                if quiet_button_colored(ui, "复制命令", 11.5, Palette::ACCENT_INK)
-                                    .clicked()
-                                {
-                                    actions.push(UiAction::CopyText {
-                                        text: hint.to_owned(),
-                                        toast: Some(format!("已复制安装命令：{hint}")),
-                                    });
-                                }
-                                let left_w = ui.available_width().max(40.0);
-                                ui.allocate_ui_with_layout(
-                                    vec2(left_w, 20.0),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        ui.add(
-                                            Label::new(
-                                                RichText::new(hint)
-                                                    .monospace()
-                                                    .size(11.0)
-                                                    .color(Palette::SLATE_600),
-                                            )
-                                            .truncate(),
-                                        )
-                                        .on_hover_text(hint);
-                                    },
-                                );
-                            },
-                        );
-                    });
-            }
-
-            ui.add_space(10.0);
-
-            // Row 4: Contextual Action Bar
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-
-                // Primary 1-click CTA
-                if card.can_apply {
-                    if matches!(client, Client::Cursor) {
-                        if has_key_mask {
-                            if primary_button(ui, "打开配置向导", Some(vec2(104.0, 30.0)), 12.5)
-                                .clicked()
-                            {
-                                actions.push(UiAction::OpenCursorSetup);
-                            }
-                        } else if card.can_auto_apply {
-                            if primary_button(ui, "一键配置", Some(vec2(88.0, 30.0)), 12.5)
-                                .on_hover_text("自动签发 Key 并打开 Cursor 配置向导")
-                                .clicked()
-                            {
-                                actions.push(UiAction::AutoApply(Some(Client::Cursor)));
-                            }
-                        } else if primary_button(
-                            ui,
-                            "打开配置向导",
-                            Some(vec2(104.0, 30.0)),
-                            12.5,
-                        )
-                        .clicked()
-                        {
-                            actions.push(UiAction::OpenKeyEditor {
-                                client: Client::Cursor,
-                                mode: KeyEditorMode::Apply,
-                            });
-                        }
-                    } else if card.can_auto_apply && !card.configured && !has_key_mask {
-                        if primary_button(ui, "一键配置", Some(vec2(88.0, 30.0)), 12.5)
-                            .on_hover_text("自动签发专属 Key 并写入配置")
-                            .clicked()
-                        {
-                            actions.push(UiAction::AutoApply(Some(client)));
-                        }
-                    } else if primary_button(ui, card.apply_label, Some(vec2(88.0, 30.0)), 12.5)
-                        .clicked()
-                    {
-                        actions.push(UiAction::OpenKeyEditor {
-                            client,
-                            mode: KeyEditorMode::Apply,
-                        });
-                    }
-                } else if !card.installed {
-                    if ui
-                        .add_enabled_ui(card.can_official_download, |ui| {
-                            primary_button(ui, "下载安装 ↗", Some(vec2(96.0, 30.0)), 12.5)
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        actions.push(UiAction::OpenOfficialDownload(client));
-                    }
-                } else {
-                    ui.add_enabled_ui(false, |ui| {
-                        primary_button(ui, card.apply_label, Some(vec2(88.0, 30.0)), 12.5)
-                    });
-                }
-
-                // Test connection
-                if ui
-                    .add_enabled_ui(card.can_test_inference, |ui| {
-                        secondary_button(ui, "测试连接", Some(vec2(76.0, 30.0)), 12.0)
-                            .on_hover_text("向 Gateway 发送轻量探针并测量延迟")
-                    })
-                    .inner
-                    .clicked()
-                {
-                    actions.push(UiAction::OperateClient {
-                        client,
-                        operation: ClientOperation::TestInference,
-                        confirm: false,
-                    });
-                }
-
-                // Launch or Restart
-                if state.restart_state == "pending" && card.can_restart {
-                    if accent_soft_button(ui, "重启生效", Some(vec2(72.0, 30.0)), 12.0).clicked() {
-                        actions.push(UiAction::OperateClient {
-                            client,
-                            operation: ClientOperation::Restart,
-                            confirm: !model.sandbox,
-                        });
-                    }
-                } else if card.installed {
-                    let can_launch = !model.busy;
-                    let tip = if state.desktop_app_installed {
-                        format!("启动 {}", card.short_name)
-                    } else {
-                        format!("打开 {} 终端或应用", card.short_name)
-                    };
-                    if ui
-                        .add_enabled_ui(can_launch, |ui| {
-                            secondary_button(ui, "启动", Some(vec2(52.0, 30.0)), 12.0)
-                                .on_hover_text(tip)
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        actions.push(UiAction::LaunchClient(client));
-                    }
-                }
-
-                // Restore original config
-                if ui
-                    .add_enabled_ui(card.can_restore, |ui| {
-                        secondary_button(ui, "恢复原配置", Some(vec2(82.0, 30.0)), 12.0)
-                    })
-                    .inner
-                    .clicked()
-                {
-                    actions.push(UiAction::OperateClient {
-                        client,
-                        operation: ClientOperation::Restore,
-                        confirm: !model.sandbox && state.automatic && state.supports_restart,
-                    });
-                }
-            });
-
-            // Row 5: Footer utilities (Note / Update Key / Official Download / Relay Installer)
-            let has_footer_items = card.note.is_some()
-                || card.can_prepare_installer
-                || card.show_cancel_installer
-                || card.show_open_installer
-                || !card.installed
-                || (matches!(client, Client::Cursor) && has_key_mask);
-
-            if has_footer_items {
-                ui.add_space(9.0);
-                horizontal_divider(ui);
-                ui.add_space(6.0);
-
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-
-                    if matches!(client, Client::Cursor)
-                        && has_key_mask
-                        && card.can_apply
-                        && quiet_button(ui, "更换 Key", 11.5).clicked()
-                    {
-                        actions.push(UiAction::OpenKeyEditor {
-                            client: Client::Cursor,
-                            mode: KeyEditorMode::Apply,
-                        });
-                    }
-
-                    if card.supports_relay_installer
-                        && card.can_prepare_installer
-                        && quiet_button(ui, "镜像下载", 11.5).clicked()
-                    {
-                        actions.push(UiAction::PrepareInstaller(client));
-                    }
-
-                    if card.show_cancel_installer
-                        && ui
-                            .add_enabled_ui(card.can_cancel_installer, |ui| {
-                                quiet_button(ui, "取消下载", 11.5)
-                            })
-                            .inner
-                            .clicked()
-                    {
-                        actions.push(UiAction::CancelInstaller(client));
-                    }
-
-                    if card.show_open_installer
-                        && ui
-                            .add_enabled_ui(card.can_open_installer, |ui| {
-                                quiet_button(ui, "打开文件夹", 11.5)
-                            })
-                            .inner
-                            .clicked()
-                    {
-                        actions.push(UiAction::OpenInstaller(client));
-                    }
-
-                    if !card.installed
-                        && card.can_official_download
-                        && link_button(ui, "官网下载 ↗", 11.5).clicked()
-                    {
-                        actions.push(UiAction::OpenOfficialDownload(client));
-                    }
-
-                    if let Some(note) = &card.note {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let color = if note.error {
-                                Palette::ERR_INK
-                            } else {
-                                Palette::ACCENT_INK
-                            };
-                            let resp = ui
-                                .add_enabled_ui(card.can_show_status, |ui| {
-                                    quiet_button_colored(ui, &note.label, 11.5, color)
-                                })
-                                .inner;
-                            if !note.detail.is_empty() {
-                                let resp = resp.on_hover_text(&note.detail);
-                                if resp.clicked() {
-                                    if matches!(client, Client::Cursor)
-                                        && state.configuration_state == "import_pending"
-                                    {
-                                        actions.push(UiAction::OpenCursorSetup);
-                                    } else {
-                                        actions.push(UiAction::OpenClientStatus(client));
-                                    }
-                                }
-                            }
-                        });
-                    }
-                });
-            }
         });
 }

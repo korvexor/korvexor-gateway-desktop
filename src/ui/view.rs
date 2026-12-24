@@ -1,45 +1,52 @@
 use crate::desktop::installer_jobs::InstallProgress;
-use crate::desktop::updater::{InstallOutcome, UpdateCheckOutcome, UpdateStatus};
-use crate::desktop::worker::{AppEvent, Worker, WorkerCommand};
+use crate::desktop::settings::{AUTO_CHECK_INTERVAL_SECS, AppSettings};
+use crate::desktop::updater::{InstallOutcome, PendingUpdate, UpdateUiState};
+use crate::desktop::worker::{AppEvent, SupportDir, Worker, WorkerCommand};
 use crate::desktop::{Client, Desktop};
 use crate::gateway::GATEWAY_ROOT;
 use crate::ui::components::{
-    accent_soft_button, ellipsize_to_width, nav_tab_button, primary_button, quiet_button,
-    quiet_button_colored,
+    ellipsize_to_width, horizontal_divider, quiet_button, quiet_button_colored, sidebar_nav_item,
 };
 use crate::ui::model::{
-    AccountPanel, ActiveDialog, AppModel, ClientNote, ClientOperation, ConfirmKind, KeyEditorMode,
-    WorkspaceTab, client_index, client_short_name, format_number, format_tier, installer_note,
-    validate_login_inputs, validate_register_inputs, validate_verify_code,
+    AccountPanel, AppModel, ClientNote, ClientOperation, InlineConfirm, WorkspaceRoute,
+    client_index, format_number, format_tier, installer_note, validate_login_inputs,
+    validate_register_inputs, validate_verify_code,
 };
 use crate::ui::theme::{self, Metrics, Palette};
-use crate::ui::{clients_view, diagnostics_view, dialogs, plan_view, welcome};
+use crate::ui::{
+    account_view, clients_view, diagnostics_view, installers_view, plan_view, settings_view,
+    welcome,
+};
 use egui::{
-    Align, Button, CentralPanel, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Image, Key,
-    Label, Layout, Margin, Order, PointerButton, Rect, ResizeDirection, RichText, Sense, Stroke,
-    TextureHandle, TopBottomPanel, ViewportCommand, vec2,
+    Align, Button, CentralPanel, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Image,
+    Label, Layout, Margin, Order, PointerButton, Rect, ResizeDirection, RichText, Sense, SidePanel,
+    Stroke, TextureHandle, TopBottomPanel, ViewportCommand, vec2,
 };
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CLIPBOARD_SECRET_TTL_SECS: u64 = 60;
 const RESIZE_BORDER_THICKNESS: f32 = 6.0;
+const AUTO_CHECK_POLL_SECS: u64 = 60;
 
 pub(super) enum UiAction {
     DismissWelcomeAsGuest,
-    SwitchTab(WorkspaceTab),
+    ReturnToWelcome,
+    Navigate(WorkspaceRoute),
+    SelectClient(Client),
     ToggleShowClaudeDesktop(bool),
     RefreshStatus,
     RefreshAccount(bool),
 
     StartOidcLogin {
-        post_login_tab: Option<WorkspaceTab>,
+        post_login_route: Option<WorkspaceRoute>,
     },
     CancelOidcLogin,
-    OpenAccountDialog {
+    OpenAccountView {
         panel: AccountPanel,
-        post_login_tab: Option<WorkspaceTab>,
+        from_welcome: bool,
+        post_login_route: Option<WorkspaceRoute>,
     },
     SubmitRegister {
         email: String,
@@ -56,23 +63,16 @@ pub(super) enum UiAction {
     SwitchAccountPanel(AccountPanel),
     SwitchRegisterToLogin,
     BackToRegister,
-    Logout,
 
     RedeemCdk,
     OpenExternal(String),
     OpenPurchase(String),
 
     AutoApply(Option<Client>),
-    OpenKeyEditor {
+    ApplyClientKey {
         client: Client,
-        mode: KeyEditorMode,
-    },
-    SubmitKey {
-        client: Client,
-        mode: KeyEditorMode,
         key: Option<String>,
     },
-    OpenCursorSetup,
     OperateClient {
         client: Client,
         operation: ClientOperation,
@@ -80,16 +80,29 @@ pub(super) enum UiAction {
     },
     LaunchClient(Client),
     OpenConfigDir(Client),
-    OpenClientStatus(Client),
-    PrepareInstaller(Client),
+    PrepareInstaller {
+        client: Client,
+        key: Option<String>,
+    },
     CancelInstaller(Client),
     OpenInstaller(Client),
     OpenOfficialDownload(Client),
 
     RunAllDiagnostics,
 
-    CloseDialog,
-    ExecuteConfirm(ConfirmKind),
+    SaveSettings(AppSettings),
+    SetLaunchOnStartup(bool),
+    OpenSupportDir(SupportDir),
+
+    CheckUpdateManual,
+    DownloadUpdate(PendingUpdate),
+    CancelUpdateDownload,
+    SkipUpdateVersion(String),
+
+    RequestConfirm(InlineConfirm),
+    CancelConfirm,
+    ExecuteConfirm(InlineConfirm),
+
     CopyText {
         text: String,
         toast: Option<String>,
@@ -99,6 +112,13 @@ pub(super) enum UiAction {
     },
 }
 
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 pub struct GatewayApp {
     model: AppModel,
     worker: Worker,
@@ -106,6 +126,7 @@ pub struct GatewayApp {
     logo: Option<TextureHandle>,
     welcome_email_expanded: bool,
     last_countdown_tick: Option<Instant>,
+    last_auto_check_poll: Instant,
     clipboard_clear_deadline: Option<Instant>,
     closing_for_update: bool,
     install_outcome: Arc<Mutex<Option<InstallOutcome>>>,
@@ -127,16 +148,16 @@ impl GatewayApp {
 
         let (tx, rx) = mpsc::channel();
         let worker = Worker::new(desktop, installed_executable, tx, cc.egui_ctx.clone());
-        let mut model = AppModel::new();
+        let model = AppModel::new();
         let initial_account_epoch = 1;
 
+        worker.dispatch(WorkerCommand::LoadSettings);
+        worker.dispatch(WorkerCommand::HydrateStagedUpdate);
         worker.dispatch(WorkerCommand::RefreshStatus);
         worker.dispatch(WorkerCommand::RefreshAccount {
             epoch: initial_account_epoch,
         });
         worker.dispatch(WorkerCommand::HydrateInstallers);
-        model.begin_update_check(false);
-        worker.dispatch(WorkerCommand::CheckUpdate { manual: false });
 
         Self {
             model,
@@ -145,6 +166,7 @@ impl GatewayApp {
             logo,
             welcome_email_expanded: false,
             last_countdown_tick: None,
+            last_auto_check_poll: Instant::now(),
             clipboard_clear_deadline: None,
             closing_for_update: false,
             install_outcome,
@@ -161,21 +183,29 @@ impl GatewayApp {
 
     fn apply_post_login_navigation(&mut self) {
         if self.model.account.signed_in
-            && let Some(target_tab) = self.model.post_login_tab.take()
+            && let Some(target_route) = self.model.post_login_route.take()
         {
-            self.model.active_tab = target_tab;
+            self.model.navigate_to(target_route);
         }
     }
 
-    fn open_cursor_setup(&mut self) {
-        self.model.open_cursor_setup_dialog(None);
-        self.worker.dispatch(WorkerCommand::LoadCursorSetupKey);
+    fn maybe_load_cursor_key(&mut self) {
+        if self.model.active_route == WorkspaceRoute::Clients
+            && self.model.selected_client == Client::Cursor
+            && self.model.client_state(Client::Cursor).key_mask.is_some()
+            && self.model.cursor_setup.raw_key.is_none()
+        {
+            self.worker.dispatch(WorkerCommand::LoadCursorSetupKey);
+        }
     }
 
     fn handle_event(&mut self, ctx: &egui::Context, event: AppEvent) {
         match event {
             AppEvent::StatusLoaded(result) => match result {
-                Ok(status) => self.model.apply_status(status),
+                Ok(status) => {
+                    self.model.apply_status(status);
+                    self.maybe_load_cursor_key();
+                }
                 Err(error) => self.model.apply_status_error(error),
             },
 
@@ -188,10 +218,13 @@ impl GatewayApp {
                 self.model.busy = false;
                 match result {
                     Ok((action, status)) => {
-                        let opened_cursor_setup = action.state == "cursor_setup";
+                        let reload_cursor = action.state == "cursor_setup"
+                            || (client == Client::Cursor
+                                && matches!(operation, ClientOperation::Apply));
                         self.model.apply_status(status);
                         self.model.apply_client_action(client, operation, action);
-                        if opened_cursor_setup {
+                        if reload_cursor {
+                            self.model.cursor_setup.clear_secret();
                             self.worker.dispatch(WorkerCommand::LoadCursorSetupKey);
                         }
                     }
@@ -301,14 +334,15 @@ impl GatewayApp {
                 self.model.finish_all_diagnostics(status);
             }
 
-            AppEvent::CursorSetupKeyLoaded { result } => {
-                if let Some(ActiveDialog::CursorSetup(dialog)) = &mut self.model.active_dialog {
-                    match result {
-                        Ok(key) => dialog.raw_key = key,
-                        Err(error) => dialog.error = error,
-                    }
+            AppEvent::CursorSetupKeyLoaded { result } => match result {
+                Ok(key) => {
+                    self.model.cursor_setup.raw_key = key;
+                    self.model.cursor_setup.error.clear();
                 }
-            }
+                Err(error) => {
+                    self.model.cursor_setup.error = error;
+                }
+            },
 
             AppEvent::LoggedOut(result) => match result {
                 Ok(summary) => self.model.apply_logout_success(*summary),
@@ -337,8 +371,8 @@ impl GatewayApp {
                 }
                 match result {
                     Ok(outcome) => {
-                        let should_open_cursor_guide = client == Some(Client::Cursor)
-                            && outcome
+                        let reload_cursor = client == Some(Client::Cursor)
+                            || outcome
                                 .applied
                                 .iter()
                                 .any(|item| item.state == "cursor_setup");
@@ -346,25 +380,22 @@ impl GatewayApp {
                         if let Some(summary) = summary {
                             self.model.apply_account_summary(*summary);
                         }
-                        if should_open_cursor_guide {
-                            self.open_cursor_setup();
+                        if reload_cursor {
+                            self.model.cursor_setup.clear_secret();
+                            self.worker.dispatch(WorkerCommand::LoadCursorSetupKey);
                         }
                     }
                     Err(error) => {
                         if let Some(summary) = summary {
                             self.model.apply_account_summary(*summary);
                         }
-                        if let Some(ActiveDialog::KeyEditor(editor)) = &mut self.model.active_dialog
-                        {
-                            editor.error = error;
-                        } else if let Some(target) = client {
-                            self.model.notes[client_index(target)] =
-                                Some(ClientNote::error("操作未完成", error));
+                        if let Some(target) = client {
+                            let idx = client_index(target);
+                            self.model.client_key_forms[idx].error = error.clone();
+                            self.model.notes[idx] = Some(ClientNote::error("操作未完成", error));
                         } else {
-                            self.model.open_notice_dialog(
-                                None,
-                                ClientNote::error("自动配置未完成", error),
-                            );
+                            self.model.global_status = error;
+                            self.model.global_status_error = true;
                         }
                     }
                 }
@@ -388,49 +419,38 @@ impl GatewayApp {
                 if let Some(status) = status {
                     self.model.apply_status(status);
                 }
-                let editor_for_client = matches!(
-                    &self.model.active_dialog,
-                    Some(ActiveDialog::KeyEditor(editor)) if editor.client == client
-                );
+                let idx = client_index(client);
                 match result {
                     Ok(progress) => {
                         let failed = progress.phase == "failed";
                         self.model
                             .apply_installer_progress(client, Some(progress.clone()));
-                        if editor_for_client {
-                            if failed {
-                                if let Some(ActiveDialog::KeyEditor(editor)) =
-                                    &mut self.model.active_dialog
-                                {
-                                    editor.error = progress.message;
-                                }
-                            } else {
-                                self.model.close_dialog();
+                        if failed {
+                            if self.model.installer_key_drawers[idx].expanded {
+                                self.model.installer_key_drawers[idx].error =
+                                    progress.message.clone();
                             }
-                        } else if failed {
-                            self.model
-                                .open_notice_dialog(Some(client), installer_note(&progress));
+                            self.model.global_status = installer_note(&progress).detail;
+                            self.model.global_status_error = true;
+                        } else {
+                            self.model.installer_key_drawers[idx].close_and_clear();
                         }
                     }
                     Err(error) => {
                         self.model
                             .apply_installer_progress(client, fallback_progress);
-                        if editor_for_client {
-                            if let Some(ActiveDialog::KeyEditor(editor)) =
-                                &mut self.model.active_dialog
-                            {
-                                editor.error = error;
-                            }
-                        } else {
-                            let note = ClientNote {
-                                label: "下载未完成".into(),
-                                detail: error,
-                                error: true,
-                                official_download: true,
-                            };
-                            self.model.notes[client_index(client)] = Some(note.clone());
-                            self.model.open_notice_dialog(Some(client), note);
+                        if self.model.installer_key_drawers[idx].expanded {
+                            self.model.installer_key_drawers[idx].error = error.clone();
                         }
+                        let note = ClientNote {
+                            label: "下载未完成".into(),
+                            detail: error.clone(),
+                            error: true,
+                            official_download: true,
+                        };
+                        self.model.notes[idx] = Some(note);
+                        self.model.global_status = error;
+                        self.model.global_status_error = true;
                     }
                 }
             }
@@ -452,57 +472,76 @@ impl GatewayApp {
                 self.model.busy = false;
                 match result {
                     Ok(progress) => self.model.apply_installer_progress(client, Some(progress)),
-                    Err(error) => self.model.open_notice_dialog(
-                        Some(client),
-                        ClientNote::error("无法打开文件夹", error),
-                    ),
+                    Err(error) => {
+                        self.model.global_status = error;
+                        self.model.global_status_error = true;
+                    }
                 }
             }
 
-            AppEvent::SettingsLoaded { .. }
-            | AppEvent::SettingsSaved(_)
-            | AppEvent::AutostartUpdated { .. }
-            | AppEvent::StagedUpdateHydrated(_)
-            | AppEvent::UpdateDownloadProgress { .. }
-            | AppEvent::UpdateDownloadFinished { .. } => {}
-
-            AppEvent::UpdateChecked { manual, result } => match result {
-                Ok(outcome) => {
-                    let status = match outcome {
-                        UpdateCheckOutcome::Unavailable(reason) => UpdateStatus {
-                            state: "unavailable",
-                            version: self.model.app_version.clone(),
-                            message: reason,
-                        },
-                        UpdateCheckOutcome::UpToDate { .. } => UpdateStatus {
-                            state: "current",
-                            version: self.model.app_version.clone(),
-                            message: "当前暂无可用更新".into(),
-                        },
-                        UpdateCheckOutcome::Available { update, .. } => UpdateStatus {
-                            state: "available",
-                            message: format!("可更新到 {}", update.version),
-                            version: update.version,
-                        },
-                        UpdateCheckOutcome::AlreadyReady { staged, .. } => UpdateStatus {
-                            state: "available",
-                            message: format!("v{} 已下载就绪", staged.version),
-                            version: staged.version,
-                        },
-                    };
-                    self.model.apply_update_status(status, manual);
+            AppEvent::SettingsLoaded {
+                settings,
+                autostart,
+            } => {
+                self.model.apply_settings_loaded(settings, autostart);
+                let now = current_unix_secs();
+                if self
+                    .model
+                    .settings
+                    .should_auto_check(now, AUTO_CHECK_INTERVAL_SECS)
+                    && !matches!(
+                        self.model.update_state,
+                        UpdateUiState::ReadyToInstall { .. } | UpdateUiState::Downloading { .. }
+                    )
+                {
+                    self.start_update_check(false);
                 }
-                Err(error) => self.model.apply_update_check_error(error, manual),
-            },
-
-            AppEvent::UpdateProgress(progress) => {
-                self.model.apply_update_progress(progress);
             }
+
+            AppEvent::SettingsSaved(result) => {
+                self.model.apply_settings_saved(result);
+            }
+
+            AppEvent::AutostartUpdated { result, settings } => {
+                self.model.apply_autostart_updated(result, settings);
+            }
+
+            AppEvent::StagedUpdateHydrated(staged) => {
+                self.model.apply_staged_update_hydrated(staged);
+            }
+
+            AppEvent::UpdateChecked { manual, result } => {
+                let prev_check_unix = self.model.settings.last_update_check_unix;
+                let prev_skipped = self.model.settings.skipped_version.clone();
+                let auto_download = self.model.apply_update_checked(manual, result);
+                if self.model.settings.last_update_check_unix != prev_check_unix
+                    || self.model.settings.skipped_version != prev_skipped
+                {
+                    self.worker
+                        .dispatch(WorkerCommand::SaveSettings(self.model.settings.clone()));
+                }
+                if let Some(update) = auto_download {
+                    self.start_update_download(update);
+                }
+            }
+
+            AppEvent::UpdateDownloadProgress {
+                version,
+                downloaded,
+                total,
+            } => {
+                self.model
+                    .apply_update_download_progress(version, downloaded, total);
+            }
+
+            AppEvent::UpdateDownloadFinished { version, result } => {
+                self.model.apply_update_download_finished(version, result);
+            }
+
+            AppEvent::UpdateProgress(_) => {}
 
             AppEvent::UpdateInstalled(outcome) => {
-                let _ = self.model.finish_update_install(Ok(()));
                 self.model.busy = true;
-                self.model.updating = true;
                 if let Ok(mut slot) = self.install_outcome.lock() {
                     *slot = Some(outcome);
                 }
@@ -511,41 +550,26 @@ impl GatewayApp {
             }
 
             AppEvent::UpdateInstallFailed(error) => {
-                let recheck = self.model.finish_update_install(Err(error));
+                let recheck = self.model.apply_update_install_failed(error);
                 if recheck {
-                    self.model.begin_update_check(false);
-                    self.worker
-                        .dispatch(WorkerCommand::CheckUpdate { manual: false });
+                    self.start_update_check(false);
                 }
             }
 
             AppEvent::ExternalLinkOpened { client, result } => match result {
                 Ok(()) => {
-                    if client.is_some() {
-                        let close_dialog = match &self.model.active_dialog {
-                            Some(ActiveDialog::KeyEditor(editor)) => {
-                                editor.mode == KeyEditorMode::PrepareInstaller
-                            }
-                            Some(ActiveDialog::ClientStatus(dialog)) => {
-                                dialog.show_official_download
-                            }
-                            _ => false,
-                        };
-                        if close_dialog {
-                            self.model.close_dialog();
-                        }
+                    if let Some(target) = client {
+                        self.model.installer_key_drawers[client_index(target)].close_and_clear();
                     }
                 }
-                Err(error) => match &mut self.model.active_dialog {
-                    Some(ActiveDialog::Account(dialog)) => dialog.error = error,
-                    Some(ActiveDialog::KeyEditor(editor)) => editor.error = error,
-                    Some(ActiveDialog::ClientStatus(dialog)) => dialog.detail = error,
-                    Some(ActiveDialog::CursorSetup(dialog)) => dialog.error = error,
-                    None => {
+                Err(error) => {
+                    if self.model.active_route == WorkspaceRoute::Account {
+                        self.model.account_form.error = error;
+                    } else {
                         self.model.global_status = error;
                         self.model.global_status_error = true;
                     }
-                },
+                }
             },
         }
     }
@@ -560,12 +584,27 @@ impl GatewayApp {
         match action {
             UiAction::DismissWelcomeAsGuest => {
                 self.model.dismiss_welcome_as_guest();
+                self.maybe_load_cursor_key();
             }
-            UiAction::SwitchTab(tab) => {
-                self.model.active_tab = tab;
+            UiAction::ReturnToWelcome => {
+                self.model.return_to_welcome_if_eligible();
+            }
+            UiAction::Navigate(route) => {
+                self.model.navigate_to(route);
+                if route == WorkspaceRoute::Account && self.model.account.signed_in {
+                    self.model.account_form.panel = AccountPanel::Profile;
+                }
+                self.maybe_load_cursor_key();
+            }
+            UiAction::SelectClient(client) => {
+                self.model.select_client(client);
+                self.maybe_load_cursor_key();
             }
             UiAction::ToggleShowClaudeDesktop(show) => {
-                self.model.show_claude_desktop = show;
+                let mut next = self.model.settings.clone();
+                next.show_claude_desktop = show;
+                self.model.settings = next.clone();
+                self.worker.dispatch(WorkerCommand::SaveSettings(next));
             }
             UiAction::RefreshStatus => {
                 self.worker.dispatch(WorkerCommand::RefreshStatus);
@@ -574,12 +613,12 @@ impl GatewayApp {
                 self.start_account_refresh(report_errors);
             }
 
-            UiAction::StartOidcLogin { post_login_tab } => {
+            UiAction::StartOidcLogin { post_login_route } => {
                 if self.model.oidc_pending || self.model.busy || self.model.account_loading {
                     return;
                 }
-                if post_login_tab.is_some() {
-                    self.model.post_login_tab = post_login_tab;
+                if post_login_route.is_some() {
+                    self.model.post_login_route = post_login_route;
                 }
                 self.model.begin_oidc_login();
                 self.worker.dispatch(WorkerCommand::StartOidcLogin);
@@ -588,24 +627,19 @@ impl GatewayApp {
                 self.model.cancel_oidc_login();
                 self.worker.dispatch(WorkerCommand::CancelOidcLogin);
             }
-            UiAction::OpenAccountDialog {
+            UiAction::OpenAccountView {
                 panel,
-                post_login_tab,
+                from_welcome,
+                post_login_route,
             } => {
-                if post_login_tab.is_some() {
-                    self.model.post_login_tab = post_login_tab;
-                }
-                self.model.open_account_dialog(panel);
+                self.model
+                    .open_account_view(panel, from_welcome, post_login_route);
             }
             UiAction::SwitchAccountPanel(panel) => {
-                if let Some(ActiveDialog::Account(dialog)) = &mut self.model.active_dialog {
-                    dialog.switch_panel(panel);
-                }
+                self.model.account_form.switch_panel(panel);
             }
             UiAction::SwitchRegisterToLogin => {
-                if let Some(ActiveDialog::Account(dialog)) = &mut self.model.active_dialog {
-                    dialog.switch_register_to_login();
-                }
+                self.model.account_form.switch_register_to_login();
             }
             UiAction::BackToRegister => {
                 self.model.account_back_to_register();
@@ -617,18 +651,14 @@ impl GatewayApp {
                 match validate_register_inputs(&email, &password) {
                     Ok((email, password)) => {
                         let _ = self.next_account_epoch();
-                        if let Some(ActiveDialog::Account(dialog)) = &mut self.model.active_dialog {
-                            dialog.clear_notices();
-                        }
+                        self.model.account_form.clear_notices();
                         self.model.account_loading = true;
                         self.worker
                             .dispatch(WorkerCommand::Register { email, password });
                     }
                     Err(error) => {
-                        if let Some(ActiveDialog::Account(dialog)) = &mut self.model.active_dialog {
-                            dialog.clear_notices();
-                            dialog.error = error;
-                        }
+                        self.model.account_form.clear_notices();
+                        self.model.account_form.error = error;
                     }
                 }
             }
@@ -640,26 +670,18 @@ impl GatewayApp {
                     Ok(code) => {
                         let email = self.model.pending_verify_email.trim().to_owned();
                         if email.is_empty() {
-                            if let Some(ActiveDialog::Account(dialog)) =
-                                &mut self.model.active_dialog
-                            {
-                                dialog.error = "缺少待验证邮箱，请返回重试".into();
-                            }
+                            self.model.account_form.error = "缺少待验证邮箱，请返回重试".into();
                             return;
                         }
                         let _ = self.next_account_epoch();
-                        if let Some(ActiveDialog::Account(dialog)) = &mut self.model.active_dialog {
-                            dialog.clear_notices();
-                        }
+                        self.model.account_form.clear_notices();
                         self.model.account_loading = true;
                         self.worker
                             .dispatch(WorkerCommand::VerifyEmail { email, code });
                     }
                     Err(error) => {
-                        if let Some(ActiveDialog::Account(dialog)) = &mut self.model.active_dialog {
-                            dialog.clear_notices();
-                            dialog.error = error;
-                        }
+                        self.model.account_form.clear_notices();
+                        self.model.account_form.error = error;
                     }
                 }
             }
@@ -669,9 +691,7 @@ impl GatewayApp {
                 }
                 let _ = self.next_account_epoch();
                 let email = self.model.pending_verify_email.trim().to_owned();
-                if let Some(ActiveDialog::Account(dialog)) = &mut self.model.active_dialog {
-                    dialog.error.clear();
-                }
+                self.model.account_form.error.clear();
                 self.model.account_loading = true;
                 self.worker.dispatch(WorkerCommand::ResendCode { email });
             }
@@ -682,23 +702,16 @@ impl GatewayApp {
                 match validate_login_inputs(&email, &password) {
                     Ok((email, password)) => {
                         let _ = self.next_account_epoch();
-                        if let Some(ActiveDialog::Account(dialog)) = &mut self.model.active_dialog {
-                            dialog.clear_notices();
-                        }
+                        self.model.account_form.clear_notices();
                         self.model.account_loading = true;
                         self.worker
                             .dispatch(WorkerCommand::Login { email, password });
                     }
                     Err(error) => {
-                        if let Some(ActiveDialog::Account(dialog)) = &mut self.model.active_dialog {
-                            dialog.clear_notices();
-                            dialog.error = error;
-                        }
+                        self.model.account_form.clear_notices();
+                        self.model.account_form.error = error;
                     }
                 }
-            }
-            UiAction::Logout => {
-                self.start_logout();
             }
 
             UiAction::RedeemCdk => {
@@ -726,19 +739,8 @@ impl GatewayApp {
             UiAction::AutoApply(client) => {
                 self.start_auto_apply(client);
             }
-            UiAction::OpenKeyEditor { client, mode } => {
-                self.model.open_key_editor(client, mode);
-            }
-            UiAction::SubmitKey { client, mode, key } => match mode {
-                KeyEditorMode::Apply => {
-                    self.start_client_operation(client, ClientOperation::Apply, key);
-                }
-                KeyEditorMode::PrepareInstaller => {
-                    self.start_prepare_installer(client, key);
-                }
-            },
-            UiAction::OpenCursorSetup => {
-                self.open_cursor_setup();
+            UiAction::ApplyClientKey { client, key } => {
+                self.start_client_operation(client, ClientOperation::Apply, key);
             }
             UiAction::OperateClient {
                 client,
@@ -748,18 +750,10 @@ impl GatewayApp {
                 if confirm {
                     match operation {
                         ClientOperation::Restart => {
-                            self.model.open_confirm_dialog(
-                                "重启应用",
-                                format!("请先保存 {} 中的工作。", client_short_name(client)),
-                                ConfirmKind::Restart(client),
-                            );
+                            self.model.pending_confirm = Some(InlineConfirm::Restart(client));
                         }
                         ClientOperation::Restore => {
-                            self.model.open_confirm_dialog(
-                                "恢复并重启",
-                                format!("请先保存 {} 中的工作。", client_short_name(client)),
-                                ConfirmKind::Restore(client),
-                            );
+                            self.model.pending_confirm = Some(InlineConfirm::Restore(client));
                         }
                         _ => self.start_client_operation(client, operation, None),
                     }
@@ -774,16 +768,8 @@ impl GatewayApp {
                 self.worker
                     .dispatch(WorkerCommand::OpenConfigDir { client });
             }
-            UiAction::OpenClientStatus(client) => {
-                self.model.open_client_status(client);
-            }
-            UiAction::PrepareInstaller(client) => {
-                if self.model.should_prompt_key_for_installer(client) {
-                    self.model
-                        .open_key_editor(client, KeyEditorMode::PrepareInstaller);
-                } else {
-                    self.start_prepare_installer(client, None);
-                }
+            UiAction::PrepareInstaller { client, key } => {
+                self.start_prepare_installer(client, key);
             }
             UiAction::CancelInstaller(client) => {
                 self.worker
@@ -806,22 +792,56 @@ impl GatewayApp {
                 self.worker.dispatch(WorkerCommand::RunAllDiagnostics);
             }
 
-            UiAction::CloseDialog => {
-                self.model.close_dialog();
+            UiAction::SaveSettings(next) => {
+                self.model.settings = next.normalized();
+                self.worker
+                    .dispatch(WorkerCommand::SaveSettings(self.model.settings.clone()));
+            }
+            UiAction::SetLaunchOnStartup(enabled) => {
+                self.worker
+                    .dispatch(WorkerCommand::SetLaunchOnStartup(enabled));
+            }
+            UiAction::OpenSupportDir(dir) => {
+                self.worker.dispatch(WorkerCommand::OpenSupportDir(dir));
+            }
+
+            UiAction::CheckUpdateManual => {
+                self.start_update_check(true);
+            }
+            UiAction::DownloadUpdate(update) => {
+                self.start_update_download(update);
+            }
+            UiAction::CancelUpdateDownload => {
+                self.model.update_status = "正在取消下载…".into();
+                self.model.update_status_error = false;
+                self.worker.dispatch(WorkerCommand::CancelUpdateDownload);
+            }
+            UiAction::SkipUpdateVersion(version) => {
+                self.model.skip_update_version(version.clone());
+                self.worker
+                    .dispatch(WorkerCommand::SkipUpdateVersion(version));
+            }
+
+            UiAction::RequestConfirm(kind) => {
+                self.model.pending_confirm = Some(kind);
+            }
+            UiAction::CancelConfirm => {
+                self.model.pending_confirm = None;
             }
             UiAction::ExecuteConfirm(kind) => {
-                self.model.close_dialog();
+                self.model.pending_confirm = None;
                 match kind {
-                    ConfirmKind::Restore(client) => {
-                        self.start_client_operation(client, ClientOperation::Restore, None);
-                    }
-                    ConfirmKind::Restart(client) => {
+                    InlineConfirm::Restart(client) => {
                         self.start_client_operation(client, ClientOperation::Restart, None);
                     }
-                    ConfirmKind::Logout => self.start_logout(),
-                    ConfirmKind::InstallUpdate(version) => self.start_install_update(version),
+                    InlineConfirm::Restore(client) => {
+                        self.start_client_operation(client, ClientOperation::Restore, None);
+                    }
+                    InlineConfirm::Logout => self.start_logout(),
+                    InlineConfirm::InstallUpdate(version) => self.start_apply_staged_update(version),
                 }
             }
+
             UiAction::CopyText { text, toast } => {
                 ctx.copy_text(text);
                 if let Some(msg) = toast {
@@ -843,7 +863,7 @@ impl GatewayApp {
     }
 
     fn tick_timers(&mut self, ctx: &egui::Context) {
-        // Resend verification code countdown
+        // 1. Verification code resend countdown
         if self.model.resend_seconds > 0 {
             let now = Instant::now();
             match self.last_countdown_tick {
@@ -874,7 +894,7 @@ impl GatewayApp {
             self.last_countdown_tick = None;
         }
 
-        // Clipboard 60s secret auto-clear
+        // 2. Clipboard 60s secret auto-clear
         if let Some(deadline) = self.clipboard_clear_deadline {
             let now = Instant::now();
             if now >= deadline {
@@ -885,6 +905,27 @@ impl GatewayApp {
             } else {
                 let left = deadline.saturating_duration_since(now);
                 ctx.request_repaint_after(left.min(Duration::from_secs(1)));
+            }
+        }
+
+        // 3. Periodic 4-hour background update check
+        if self.model.settings_loaded
+            && self.model.settings.auto_check_updates
+            && self.last_auto_check_poll.elapsed() >= Duration::from_secs(AUTO_CHECK_POLL_SECS)
+        {
+            self.last_auto_check_poll = Instant::now();
+            let now_unix = current_unix_secs();
+            let eligible_state = matches!(
+                self.model.update_state,
+                UpdateUiState::Idle { .. } | UpdateUiState::UpToDate { .. }
+            );
+            if eligible_state
+                && self
+                    .model
+                    .settings
+                    .should_auto_check(now_unix, AUTO_CHECK_INTERVAL_SECS)
+            {
+                self.start_update_check(false);
             }
         }
     }
@@ -921,11 +962,9 @@ impl GatewayApp {
             return;
         }
         self.model.busy = true;
-        if let Some(ActiveDialog::KeyEditor(editor)) = &mut self.model.active_dialog
-            && editor.client == client
-        {
-            editor.error.clear();
-        }
+        self.model.installer_key_drawers[client_index(client)]
+            .error
+            .clear();
         self.model.apply_installer_progress(
             client,
             Some(InstallProgress {
@@ -945,9 +984,6 @@ impl GatewayApp {
         }
         let _ = self.next_account_epoch();
         self.model.busy = true;
-        if let Some(ActiveDialog::KeyEditor(editor)) = &mut self.model.active_dialog {
-            editor.error.clear();
-        }
         let targets: Vec<Client> = match client {
             Some(target) => vec![target],
             None => self
@@ -959,7 +995,9 @@ impl GatewayApp {
                 .collect(),
         };
         for &target in &targets {
-            self.model.notes[client_index(target)] = Some(ClientNote::info("正在处理", ""));
+            let idx = client_index(target);
+            self.model.client_key_forms[idx].error.clear();
+            self.model.notes[idx] = Some(ClientNote::info("正在处理", ""));
         }
         self.pending_auto_apply_clients = targets;
         self.worker.dispatch(WorkerCommand::AutoApply { client });
@@ -972,9 +1010,7 @@ impl GatewayApp {
         let epoch = self.next_account_epoch();
         self.model.account_loading = true;
         self.report_account_errors = report_errors;
-        if let Some(ActiveDialog::Account(dialog)) = &mut self.model.active_dialog {
-            dialog.error.clear();
-        }
+        self.model.account_form.error.clear();
         self.worker.dispatch(WorkerCommand::RefreshAccount { epoch });
         self.worker.dispatch(WorkerCommand::RefreshStatus);
     }
@@ -985,26 +1021,38 @@ impl GatewayApp {
         }
         let _ = self.next_account_epoch();
         self.model.account_loading = true;
-        if let Some(ActiveDialog::Account(dialog)) = &mut self.model.active_dialog {
-            dialog.error.clear();
-        }
+        self.model.account_form.error.clear();
         self.worker.dispatch(WorkerCommand::Logout);
     }
 
     fn start_update_check(&mut self, manual: bool) {
-        if self.model.busy || self.model.checking_update {
+        if matches!(
+            self.model.update_state,
+            UpdateUiState::Checking { .. } | UpdateUiState::Installing { .. }
+        ) || self.worker.is_update_downloading()
+        {
             return;
         }
         self.model.begin_update_check(manual);
         self.worker.dispatch(WorkerCommand::CheckUpdate { manual });
     }
 
-    fn start_install_update(&mut self, version: String) {
-        if self.model.busy || self.model.checking_update {
+    fn start_update_download(&mut self, update: PendingUpdate) {
+        if self.worker.is_update_downloading() {
             return;
         }
-        self.model.begin_update_install();
-        self.worker.dispatch(WorkerCommand::InstallUpdate { version });
+        self.model.begin_update_download(&update);
+        self.worker
+            .dispatch(WorkerCommand::DownloadUpdate { update });
+    }
+
+    fn start_apply_staged_update(&mut self, version: String) {
+        if self.model.busy {
+            return;
+        }
+        self.model.begin_apply_staged_update(version.clone());
+        self.worker
+            .dispatch(WorkerCommand::ApplyStagedUpdate { version });
     }
 
     fn quota_badge_text(&self) -> Option<(String, bool)> {
@@ -1034,10 +1082,11 @@ impl GatewayApp {
     }
 
     fn render_top_bar(&mut self, ctx: &egui::Context) {
-        let header = self.model.header_view();
         let in_welcome = self.model.show_welcome_stage();
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-        let mut control_rects: Vec<Rect> = Vec::with_capacity(14);
+        let ready_version = self.model.ready_update_version().map(str::to_owned);
+        let can_close = !self.model.busy;
+        let mut control_rects: Vec<Rect> = Vec::with_capacity(12);
 
         let top_panel_resp = TopBottomPanel::top("top_bar")
             .exact_height(Metrics::HEADER_HEIGHT)
@@ -1045,7 +1094,7 @@ impl GatewayApp {
                 Frame::new()
                     .fill(Palette::CARD)
                     .inner_margin(Margin {
-                        left: 18,
+                        left: 16,
                         right: 10,
                         top: 0,
                         bottom: 0,
@@ -1063,55 +1112,24 @@ impl GatewayApp {
                 );
 
                 ui.horizontal_centered(|ui| {
-                    // Left: Brand Logo + Title
+                    // Left: Brand Logo + Unified Name ("Korvexor Gateway")
                     if let Some(tex) = &self.logo {
                         ui.add(Image::new((tex.id(), vec2(26.0, 26.0))));
                     }
                     ui.label(
                         RichText::new("Korvexor Gateway")
-                            .size(15.5)
+                            .size(15.0)
                             .strong()
                             .color(Palette::INK),
                     );
 
-                    // Segmented Navigation Tabs (Mode B only)
-                    if !in_welcome {
-                        ui.add_space(12.0);
-                        let nav_frame = Frame::new()
-                            .fill(Palette::SURFACE_2)
-                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::same(2))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 2.0;
-                                    for (tab, label) in [
-                                        (WorkspaceTab::Clients, "客户端"),
-                                        (WorkspaceTab::PlanCdk, "套餐与 CDK"),
-                                        (WorkspaceTab::Diagnostics, "诊断"),
-                                    ] {
-                                        let resp = nav_tab_button(
-                                            ui,
-                                            label,
-                                            self.model.active_tab == tab,
-                                        );
-                                        control_rects.push(resp.rect);
-                                        if resp.clicked() {
-                                            self.model.active_tab = tab;
-                                        }
-                                    }
-                                });
-                            });
-                        control_rects.push(nav_frame.response.rect);
-                    }
-
                     // Right Controls (right-to-left)
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.spacing_mut().item_spacing.x = 5.0;
 
                         // Close
                         let close_resp = ui
-                            .add_enabled_ui(header.can_close, |ui| {
+                            .add_enabled_ui(can_close, |ui| {
                                 ui.scope(|ui| {
                                     let w = &mut ui.visuals_mut().widgets;
                                     w.inactive.weak_bg_fill = Color32::TRANSPARENT;
@@ -1144,7 +1162,6 @@ impl GatewayApp {
                         }
 
                         // Maximize / Restore
-                        let max_icon = "□";
                         let max_tip = if is_maximized { "还原" } else { "最大化" };
                         let max_resp = ui
                             .scope(|ui| {
@@ -1159,7 +1176,7 @@ impl GatewayApp {
                                 w.hovered.fg_stroke = Stroke::new(1.0_f32, Palette::INK);
                                 ui.add_sized(
                                     vec2(28.0, 26.0),
-                                    Button::new(RichText::new(max_icon).size(12.5))
+                                    Button::new(RichText::new("□").size(12.5))
                                         .corner_radius(CornerRadius::same(6)),
                                 )
                             })
@@ -1202,74 +1219,44 @@ impl GatewayApp {
                             Stroke::new(1.0_f32, Palette::BORDER),
                         );
 
-                        // Update controls
-                        if header.show_cancel_update {
-                            let resp = ui
-                                .add_enabled_ui(header.can_cancel_update, |ui| {
-                                    quiet_button(ui, "取消更新", 12.0)
-                                })
-                                .inner;
-                            control_rects.push(resp.rect);
-                            if resp.clicked() {
-                                self.model.update_status = "正在取消更新…".into();
-                                self.model.update_status_error = false;
-                                self.worker.dispatch(WorkerCommand::CancelUpdate);
-                            }
-                        }
-
-                        if header.show_install_update {
-                            let mut resp = ui
-                                .add_enabled_ui(header.can_install_update, |ui| {
-                                    primary_button(ui, "更新", Some(vec2(0.0, 26.0)), 12.0)
-                                })
-                                .inner;
-                            if let Some(tip) = &header.install_update_tooltip {
-                                resp = resp.on_hover_text(tip);
-                            }
-                            control_rects.push(resp.rect);
-                            if resp.clicked()
-                                && let Some(version) = self.model.update_version.clone()
-                            {
-                                let next_step = if cfg!(windows) {
-                                    "工具将退出，安装完成后请从快捷方式重新打开。"
-                                } else {
-                                    "安装完成后工具会自动重新打开。"
-                                };
-                                self.model.open_confirm_dialog(
-                                    format!("安装 v{version}"),
-                                    next_step,
-                                    ConfirmKind::InstallUpdate(version),
-                                );
-                            }
-                        }
-
-                        if !header.version_label.is_empty() {
-                            let resp = ui
-                                .add_enabled_ui(header.can_check_update, |ui| {
-                                    quiet_button_colored(
-                                        ui,
-                                        &header.version_label,
-                                        12.0,
-                                        Palette::MUTED,
+                        // Non-intrusive Ready-to-Install Update Pill (jumps straight to Settings)
+                        if let Some(ver) = &ready_version {
+                            let pill_resp = ui
+                                .scope(|ui| {
+                                    let w = &mut ui.visuals_mut().widgets;
+                                    w.inactive.weak_bg_fill = Palette::OK_BG;
+                                    w.inactive.bg_fill = Palette::OK_BG;
+                                    w.inactive.bg_stroke = Stroke::new(1.0_f32, Palette::OK_BORDER);
+                                    w.hovered.weak_bg_fill = Palette::OK_BG;
+                                    w.hovered.bg_fill = Palette::OK_BG;
+                                    w.hovered.bg_stroke = Stroke::new(1.0_f32, Palette::OK_INK);
+                                    ui.add(
+                                        Button::new(
+                                            RichText::new(format!("● v{ver} 已就绪 · 安装"))
+                                                .size(11.5)
+                                                .strong()
+                                                .color(Palette::OK_INK),
+                                        )
+                                        .corner_radius(CornerRadius::same(12))
+                                        .min_size(vec2(0.0, 25.0)),
                                     )
                                 })
                                 .inner
-                                .on_hover_text("检查更新");
-                            control_rects.push(resp.rect);
-                            if resp.clicked() {
-                                self.start_update_check(true);
+                                .on_hover_text("更新包已在后台校验完成，点击前往「软件设置」立即安装");
+                            control_rects.push(pill_resp.rect);
+                            if pill_resp.clicked() {
+                                self.model.guest_welcome_dismissed = true;
+                                self.model.navigate_to(WorkspaceRoute::Settings);
                             }
                         }
 
                         if in_welcome {
-                            // Keep Welcome header distraction-free (no duplicate login button)
                             let web_resp = quiet_button(ui, "官网 ↗", 12.0);
                             control_rects.push(web_resp.rect);
                             if web_resp.clicked() {
                                 self.worker.dispatch(WorkerCommand::OpenWebsite);
                             }
                         } else {
-                            // Mode B: Console link, Account Pill, Quota Badge, Quick CDK CTA
                             let console_resp = quiet_button(ui, "控制台 ↗", 12.0);
                             control_rects.push(console_resp.rect);
                             if console_resp.clicked() {
@@ -1277,70 +1264,6 @@ impl GatewayApp {
                                 self.worker.dispatch(WorkerCommand::OpenAccountLink { url });
                             }
 
-                            // Account pill (single entry point; never duplicated)
-                            let display_label = ellipsize_to_width(
-                                ui,
-                                &header.account_label,
-                                FontId::proportional(12.0),
-                                102.0,
-                            );
-                            let account_resp = ui
-                                .add_enabled_ui(header.can_open_account, |ui| {
-                                    ui.scope(|ui| {
-                                        let (bg, bg_hover, border, border_hover, fg) =
-                                            if header.account_signed_in {
-                                                (
-                                                    Palette::ACCENT_SOFT,
-                                                    Palette::ACCENT_SOFT_HOVER,
-                                                    Palette::ACCENT_BORDER,
-                                                    Palette::ACCENT_BORDER_STRONG,
-                                                    Palette::ACCENT_INK,
-                                                )
-                                            } else {
-                                                (
-                                                    Palette::SURFACE_2,
-                                                    Palette::SURFACE_HOVER,
-                                                    Palette::BORDER,
-                                                    Palette::BORDER_HOVER,
-                                                    Palette::INK,
-                                                )
-                                            };
-                                        let w = &mut ui.visuals_mut().widgets;
-                                        w.inactive.weak_bg_fill = bg;
-                                        w.inactive.bg_fill = bg;
-                                        w.inactive.bg_stroke = Stroke::new(1.0_f32, border);
-                                        w.inactive.fg_stroke = Stroke::new(1.0_f32, fg);
-                                        w.hovered.weak_bg_fill = bg_hover;
-                                        w.hovered.bg_fill = bg_hover;
-                                        w.hovered.bg_stroke = Stroke::new(1.0_f32, border_hover);
-                                        w.hovered.fg_stroke = Stroke::new(1.0_f32, fg);
-                                        w.active.weak_bg_fill = bg_hover;
-                                        w.active.bg_fill = bg_hover;
-                                        w.active.bg_stroke = Stroke::new(1.0_f32, border_hover);
-                                        w.active.fg_stroke = Stroke::new(1.0_f32, fg);
-                                        ui.add(
-                                            Button::new(
-                                                RichText::new(display_label).size(12.0).color(fg),
-                                            )
-                                            .corner_radius(CornerRadius::same(13))
-                                            .min_size(vec2(0.0, 26.0)),
-                                        )
-                                    })
-                                    .inner
-                                })
-                                .inner
-                                .on_hover_text(&header.account_tooltip);
-                            control_rects.push(account_resp.rect);
-                            if account_resp.clicked() {
-                                let panel = if self.model.account.signed_in {
-                                    AccountPanel::Profile
-                                } else {
-                                    AccountPanel::Login
-                                };
-                                self.model.open_account_dialog(panel);
-                            }
-
-                            // Remaining Quota / Tier Badge (clickable -> Plan & CDK)
                             if let Some((quota_text, warn)) = self.quota_badge_text() {
                                 let resp = ui
                                     .scope(|ui| {
@@ -1371,22 +1294,7 @@ impl GatewayApp {
                                     .on_hover_text("查看当前套餐、剩余额度或兑换 CDK");
                                 control_rects.push(resp.rect);
                                 if resp.clicked() {
-                                    self.model.active_tab = WorkspaceTab::PlanCdk;
-                                }
-                            }
-
-                            // Quick CDK CTA when on Clients / Diagnostics tab
-                            if self.model.active_tab != WorkspaceTab::PlanCdk {
-                                let cdk_resp = accent_soft_button(
-                                    ui,
-                                    "兑换 CDK",
-                                    Some(vec2(0.0, 25.0)),
-                                    11.5,
-                                )
-                                .on_hover_text("使用 CDK 激活码升级或续期套餐");
-                                control_rects.push(cdk_resp.rect);
-                                if cdk_resp.clicked() {
-                                    self.model.active_tab = WorkspaceTab::PlanCdk;
+                                    self.model.navigate_to(WorkspaceRoute::PlanCdk);
                                 }
                             }
                         }
@@ -1395,39 +1303,222 @@ impl GatewayApp {
             });
 
         let header_rect = top_panel_resp.response.rect;
-
-        // Window drag / double-click maximize only when interacting with empty top-bar area
-        if self.model.active_dialog.is_none() {
-            let (double_clicked_bar, start_drag, pointer_pos) = ctx.input(|i| {
-                let double_clicked = i.pointer.button_double_clicked(PointerButton::Primary);
-                let dragging =
-                    i.pointer.primary_down() && i.pointer.is_decidedly_dragging();
-                let pos = i
-                    .pointer
-                    .press_origin()
-                    .or_else(|| i.pointer.interact_pos());
-                (double_clicked, dragging, pos)
-            });
-            let in_empty_bar = pointer_pos.is_some_and(|pos| {
-                header_rect.contains(pos) && !control_rects.iter().any(|rect| rect.contains(pos))
-            });
-            if in_empty_bar {
-                if double_clicked_bar {
-                    ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_maximized));
-                } else if start_drag {
-                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-                }
+        let (double_clicked_bar, start_drag, pointer_pos) = ctx.input(|i| {
+            let double_clicked = i.pointer.button_double_clicked(PointerButton::Primary);
+            let dragging = i.pointer.primary_down() && i.pointer.is_decidedly_dragging();
+            let pos = i
+                .pointer
+                .press_origin()
+                .or_else(|| i.pointer.interact_pos());
+            (double_clicked, dragging, pos)
+        });
+        let in_empty_bar = pointer_pos.is_some_and(|pos| {
+            header_rect.contains(pos) && !control_rects.iter().any(|rect| rect.contains(pos))
+        });
+        if in_empty_bar {
+            if double_clicked_bar {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_maximized));
+            } else if start_drag {
+                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
             }
         }
     }
 
-    fn render_status_bar(&self, ctx: &egui::Context) {
+    fn render_sidebar(&mut self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
+        let configured_cnt = self.model.configured_primary_count();
+        let clients_badge = format!("{configured_cnt}/4");
+        let active_dl = self.model.active_installer_download_count();
+        let quota_warn = self.model.quota_needs_attention();
+        let update_notice = self.model.has_unskipped_update_notice();
+        let active_route = self.model.active_route;
+
+        SidePanel::left("sidebar")
+            .exact_width(Metrics::SIDEBAR_WIDTH)
+            .resizable(false)
+            .frame(
+                Frame::new()
+                    .fill(Palette::CARD)
+                    .inner_margin(Margin {
+                        left: 10,
+                        right: 10,
+                        top: 12,
+                        bottom: 12,
+                    })
+                    .stroke(Stroke::NONE),
+            )
+            .show(ctx, |ui| {
+                let right_x = ui.max_rect().right() + 10.0;
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(right_x, ui.min_rect().top() - 12.0),
+                        egui::pos2(right_x, ui.max_rect().bottom() + 12.0),
+                    ],
+                    Stroke::new(1.0_f32, Palette::BORDER),
+                );
+
+                // Top Navigation Items
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+
+                    if sidebar_nav_item(
+                        ui,
+                        "客户端配置",
+                        active_route == WorkspaceRoute::Clients,
+                        Some((&clients_badge, false)),
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::Navigate(WorkspaceRoute::Clients));
+                    }
+
+                    let dl_badge = if active_dl > 0 {
+                        Some(("下载中", false))
+                    } else {
+                        None
+                    };
+                    if sidebar_nav_item(
+                        ui,
+                        "软件下载",
+                        active_route == WorkspaceRoute::Installers,
+                        dl_badge,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::Navigate(WorkspaceRoute::Installers));
+                    }
+
+                    let plan_badge = quota_warn.then_some(("需续费", true));
+                    if sidebar_nav_item(
+                        ui,
+                        "套餐与 CDK",
+                        active_route == WorkspaceRoute::PlanCdk,
+                        plan_badge,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::Navigate(WorkspaceRoute::PlanCdk));
+                    }
+
+                    if sidebar_nav_item(
+                        ui,
+                        "连接诊断",
+                        active_route == WorkspaceRoute::Diagnostics,
+                        None,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::Navigate(WorkspaceRoute::Diagnostics));
+                    }
+
+                    ui.add_space(6.0);
+                    horizontal_divider(ui);
+                    ui.add_space(6.0);
+
+                    let settings_badge = if self.model.ready_update_version().is_some() {
+                        Some(("新版本", false))
+                    } else if update_notice {
+                        Some(("可更新", false))
+                    } else {
+                        None
+                    };
+                    if sidebar_nav_item(
+                        ui,
+                        "软件设置",
+                        active_route == WorkspaceRoute::Settings,
+                        settings_badge,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::Navigate(WorkspaceRoute::Settings));
+                    }
+                });
+
+                // Bottom Pinned Account Block
+                ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                    let selected = active_route == WorkspaceRoute::Account;
+                    let (bg, border) = if selected {
+                        (
+                            Palette::ACCENT_SOFT,
+                            Stroke::new(1.5_f32, Palette::ACCENT_BORDER_STRONG),
+                        )
+                    } else {
+                        (Palette::SURFACE, Stroke::new(1.0_f32, Palette::BORDER))
+                    };
+                    let resp = Frame::new()
+                        .fill(bg)
+                        .stroke(border)
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let s = &self.model.account;
+                            if s.signed_in {
+                                let label = s
+                                    .email
+                                    .as_deref()
+                                    .filter(|v| !v.trim().is_empty())
+                                    .or(s.tenant_name.as_deref())
+                                    .unwrap_or("已登录账号");
+                                let display = ellipsize_to_width(
+                                    ui,
+                                    label,
+                                    FontId::proportional(12.0),
+                                    ui.available_width(),
+                                );
+                                ui.label(
+                                    RichText::new(display)
+                                        .size(12.0)
+                                        .strong()
+                                        .color(Palette::INK),
+                                );
+                                let sub = if s.degraded {
+                                    "基础模式 · 账号管理".to_owned()
+                                } else {
+                                    format!("{} · 账号管理", format_tier(s.tier.as_deref()))
+                                };
+                                ui.label(RichText::new(sub).size(11.0).color(Palette::MUTED));
+                            } else {
+                                ui.label(
+                                    RichText::new("登录 / 注册")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(Palette::ACCENT_INK),
+                                );
+                                ui.label(
+                                    RichText::new("解锁一键配置与 CDK")
+                                        .size(11.0)
+                                        .color(Palette::MUTED),
+                                );
+                            }
+                        });
+                    let click = ui.interact(
+                        resp.response.rect,
+                        ui.id().with("sidebar_account_card"),
+                        Sense::click(),
+                    );
+                    if click.clicked() {
+                        let panel = if self.model.account.signed_in {
+                            AccountPanel::Profile
+                        } else {
+                            AccountPanel::Login
+                        };
+                        actions.push(UiAction::OpenAccountView {
+                            panel,
+                            from_welcome: false,
+                            post_login_route: None,
+                        });
+                    }
+                });
+            });
+    }
+
+    fn render_status_bar(&self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
         TopBottomPanel::bottom("status_bar")
             .exact_height(Metrics::STATUS_BAR_HEIGHT)
             .frame(
                 Frame::new()
                     .fill(Palette::SURFACE)
-                    .inner_margin(Margin::symmetric(18, 3)),
+                    .inner_margin(Margin::symmetric(16, 3)),
             )
             .show(ctx, |ui| {
                 ui.painter().line_segment(
@@ -1435,9 +1526,25 @@ impl GatewayApp {
                     Stroke::new(1.0_f32, Palette::BORDER),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if !self.model.app_version.is_empty() {
+                        let ver_resp = quiet_button_colored(
+                            ui,
+                            &format!("v{}", self.model.app_version),
+                            11.5,
+                            Palette::MUTED,
+                        )
+                        .on_hover_text("前往软件设置查看更新");
+                        if ver_resp.clicked() && !self.model.show_welcome_stage() {
+                            actions.push(UiAction::Navigate(WorkspaceRoute::Settings));
+                        }
+                    }
+
                     if !self.model.update_status.is_empty() {
                         let color = if self.model.update_status_error {
                             Palette::ERR_INK
+                        } else if self.model.ready_update_version().is_some() {
+                            Palette::OK_INK
                         } else {
                             Palette::MUTED
                         };
@@ -1508,9 +1615,6 @@ impl GatewayApp {
     }
 
     fn handle_frameless_resize(&self, ctx: &egui::Context) {
-        if self.model.active_dialog.is_some() {
-            return;
-        }
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         if is_maximized {
             return;
@@ -1552,37 +1656,34 @@ impl eframe::App for GatewayApp {
             self.handle_event(ctx, event);
         }
 
-        if ctx.input(|i| i.viewport().close_requested()) {
-            if !self.closing_for_update && (self.worker.in_progress() || self.model.busy) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.closing_for_update {
+            if self.worker.in_progress() || self.model.busy {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.model.global_status = "请等待当前操作完成".into();
                 self.model.global_status_error = true;
-            } else {
-                // Gracefully cancel any non-blocking background update download without blocking close.
+            } else if self.worker.is_update_downloading() {
                 self.worker.cancel_background_update_download();
             }
         }
 
         self.tick_timers(ctx);
 
-        if self.model.active_dialog.is_some()
-            && !self.model.busy
-            && !self.model.account_loading
-            && ctx.input(|i| i.key_pressed(Key::Escape))
-        {
-            self.model.close_dialog();
-        }
-
-        self.render_top_bar(ctx);
-        self.render_status_bar(ctx);
-
         let mut actions: Vec<UiAction> = Vec::new();
         let in_welcome = self.model.show_welcome_stage();
+        let show_sidebar = !in_welcome && !self.model.account_opened_from_welcome;
+
+        self.render_top_bar(ctx);
+        self.render_status_bar(ctx, &mut actions);
+        if show_sidebar {
+            self.render_sidebar(ctx, &mut actions);
+        }
+
+        let clipboard_secs = self.clipboard_clear_secs_left();
 
         CentralPanel::default()
             .frame(Frame::new().fill(Palette::SURFACE).inner_margin(Margin {
-                left: 18,
-                right: 18,
+                left: 16,
+                right: 16,
                 top: 14,
                 bottom: 8,
             }))
@@ -1595,22 +1696,38 @@ impl eframe::App for GatewayApp {
                         &mut actions,
                     );
                 } else {
-                    match self.model.active_tab {
-                        WorkspaceTab::Clients => {
-                            clients_view::render_clients_tab(ui, &self.model, &mut actions);
+                    match self.model.active_route {
+                        WorkspaceRoute::Clients => {
+                            clients_view::render_clients_view(
+                                ctx,
+                                ui,
+                                &mut self.model,
+                                clipboard_secs,
+                                &mut actions,
+                            );
                         }
-                        WorkspaceTab::PlanCdk => {
+                        WorkspaceRoute::Installers => {
+                            installers_view::render_installers_view(
+                                ui,
+                                &mut self.model,
+                                &mut actions,
+                            );
+                        }
+                        WorkspaceRoute::PlanCdk => {
                             plan_view::render_plan_tab(ui, &mut self.model, &mut actions);
                         }
-                        WorkspaceTab::Diagnostics => {
+                        WorkspaceRoute::Diagnostics => {
                             diagnostics_view::render_diagnostics_tab(ui, &self.model, &mut actions);
+                        }
+                        WorkspaceRoute::Settings => {
+                            settings_view::render_settings_view(ui, &self.model, &mut actions);
+                        }
+                        WorkspaceRoute::Account => {
+                            account_view::render_account_view(ui, &mut self.model, &mut actions);
                         }
                     }
                 }
             });
-
-        let clipboard_secs = self.clipboard_clear_secs_left();
-        dialogs::render_modal_dialog(ctx, &mut self.model, clipboard_secs, &mut actions);
 
         self.execute_actions(ctx, actions);
         self.handle_frameless_resize(ctx);

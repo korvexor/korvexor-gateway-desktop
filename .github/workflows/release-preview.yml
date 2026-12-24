@@ -265,30 +265,30 @@ jobs:
           # Support all 3 pubkey formats accepted by updater.rs::parse_public_key:
           # (1) raw 2-line minisign .pub box, (2) Tauri base64-encoded .pub box, (3) single-line RW... key.
           pubkey_mode=$(python3 - "$key_dir/updater.pub" <<'PY'
-import base64, os, sys
-raw = os.environ["KORVEXOR_UPDATE_PUBKEY"].strip()
-out = sys.argv[1]
-if "\n" in raw:
-    with open(out, "w", encoding="utf-8") as fh:
-        fh.write(raw + "\n")
-    print("file")
-else:
-    decoded = None
-    try:
-        cand = base64.b64decode(raw, validate=True).decode("utf-8")
-        if "\n" in cand and "untrusted comment:" in cand:
-            decoded = cand.strip() + "\n"
-    except Exception:
-        decoded = None
-    if decoded is not None:
-        with open(out, "w", encoding="utf-8") as fh:
-            fh.write(decoded)
-        print("file")
-    else:
-        with open(out, "w", encoding="utf-8") as fh:
-            fh.write(raw)
-        print("inline")
-PY
+          import base64, os, sys
+          raw = os.environ["KORVEXOR_UPDATE_PUBKEY"].strip()
+          out = sys.argv[1]
+          if "\n" in raw:
+              with open(out, "w", encoding="utf-8") as fh:
+                  fh.write(raw + "\n")
+              print("file")
+          else:
+              decoded = None
+              try:
+                  cand = base64.b64decode(raw, validate=True).decode("utf-8")
+                  if "\n" in cand and "untrusted comment:" in cand:
+                      decoded = cand.strip() + "\n"
+              except Exception:
+                  decoded = None
+              if decoded is not None:
+                  with open(out, "w", encoding="utf-8") as fh:
+                      fh.write(decoded)
+                  print("file")
+              else:
+                  with open(out, "w", encoding="utf-8") as fh:
+                      fh.write(raw)
+                  print("inline")
+          PY
           )
           ts=$(date -u +%s)
           for artifact in \

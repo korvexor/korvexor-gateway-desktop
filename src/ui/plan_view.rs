@@ -1,3 +1,4 @@
+use crate::account::{CdkStoreItem, extract_cdk_code_from_text, validate_purchase_url};
 use crate::ui::components::{
     accent_soft_button, card_frame, extract_url_host, format_date_short, horizontal_divider,
     pill_chip, primary_button, progress_bar, quiet_button, secondary_button,
@@ -218,17 +219,33 @@ fn render_plan_summary_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
                                     .color(Palette::SLATE_600),
                             );
                         } else {
-                            ui.label(
-                                RichText::new("需要兑换或绑定 Key")
-                                    .size(13.5)
-                                    .strong()
-                                    .color(Palette::WARN_INK),
-                            );
-                            ui.label(
-                                RichText::new("兑换 CDK 后立即恢复可用")
-                                    .size(11.5)
-                                    .color(Palette::WARN_SUB),
-                            );
+                            let exhausted = s.trial_exhausted
+                                || (s.trial_provisioned && s.trial_remaining_tokens == 0);
+                            if exhausted {
+                                ui.label(
+                                    RichText::new("体验额度已用完或套餐已到期")
+                                        .size(13.5)
+                                        .strong()
+                                        .color(Palette::WARN_INK),
+                                );
+                                ui.label(
+                                    RichText::new("兑换 CDK 后立即恢复可用")
+                                        .size(11.5)
+                                        .color(Palette::WARN_SUB),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("待激活 · 暂无托管额度")
+                                        .size(13.5)
+                                        .strong()
+                                        .color(Palette::WARN_INK),
+                                );
+                                ui.label(
+                                    RichText::new("购买体验卡/月卡或绑定自有 Key")
+                                        .size(11.5)
+                                        .color(Palette::WARN_SUB),
+                                );
+                            }
                         }
                     });
                 });
@@ -398,7 +415,7 @@ fn render_cdk_redeem_card(ui: &mut Ui, model: &mut AppModel, actions: &mut Vec<U
                 return;
             }
 
-            // Input Row + Primary Redeem CTA
+            // Input Row + Paste Button + Primary Redeem CTA
             let validation = model.validate_cdk_input();
             let input_non_empty = !model.cdk_redeem.code_input.trim().is_empty();
             let can_submit = !locked && validation.is_ok();
@@ -410,8 +427,9 @@ fn render_cdk_redeem_card(ui: &mut Ui, model: &mut AppModel, actions: &mut Vec<U
 
             let mut submit_now = false;
             let row_w = ui.available_width();
-            let btn_w = 92.0;
-            let input_w = (row_w - btn_w - 10.0).max(180.0);
+            let paste_btn_w = 96.0;
+            let btn_w = 88.0;
+            let input_w = (row_w - paste_btn_w - btn_w - 20.0).max(160.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 let resp = ui
@@ -440,6 +458,25 @@ fn render_cdk_redeem_card(ui: &mut Ui, model: &mut AppModel, actions: &mut Vec<U
                 }
                 if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && can_submit {
                     submit_now = true;
+                }
+
+                if ui
+                    .add_enabled_ui(!locked, |ui| {
+                        secondary_button(ui, "粘贴兑换码", Some(vec2(paste_btn_w, 36.0)), 12.5)
+                            .on_hover_text("从剪贴板自动识别并填入 KXV- 兑换码")
+                    })
+                    .inner
+                    .clicked()
+                {
+                    if let Some(raw) = read_clipboard_text()
+                        && let Some(extracted) = extract_cdk_code_from_text(&raw)
+                    {
+                        model.cdk_redeem.code_input = extracted;
+                        model.cdk_redeem.feedback_err = None;
+                    } else {
+                        model.cdk_redeem.feedback_err =
+                            Some("剪贴板中未检测到有效文本或兑换码，请先复制后再试".into());
+                    }
                 }
 
                 if ui
@@ -540,6 +577,27 @@ fn render_cdk_redeem_card(ui: &mut Ui, model: &mut AppModel, actions: &mut Vec<U
                     });
             }
 
+            // Repeat-trial / skipped-grant warning banner
+            if let Some(warn_msg) = &model.cdk_redeem.feedback_warn {
+                ui.add_space(8.0);
+                Frame::new()
+                    .fill(Palette::WARN_BG)
+                    .stroke(Stroke::new(1.0_f32, Palette::WARN_BORDER))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(12, 9))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            Label::new(
+                                RichText::new(warn_msg)
+                                    .size(12.5)
+                                    .color(Palette::WARN_INK),
+                            )
+                            .wrap(),
+                        );
+                    });
+            }
+
             // Friendly Error Banner (403 / invalid / used)
             if let Some(err_msg) = &model.cdk_redeem.feedback_err {
                 ui.add_space(10.0);
@@ -565,13 +623,189 @@ fn render_cdk_redeem_card(ui: &mut Ui, model: &mut AppModel, actions: &mut Vec<U
 
 fn render_buy_cdk_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction>) {
     let locked = model.busy;
-    let purchase_url = model.cdk_purchase_url().map(str::to_owned);
+    let purchase_url = model
+        .cdk_purchase_url()
+        .and_then(|u| validate_purchase_url(u).ok());
+    let store_items: Vec<CdkStoreItem> = model
+        .cdk_store_items()
+        .iter()
+        .filter_map(|item| {
+            let valid_url = validate_purchase_url(&item.url).ok()?;
+            let mut sanitized = item.clone();
+            sanitized.url = valid_url;
+            Some(sanitized)
+        })
+        .collect();
     let redeem_url = model.redeem_url();
 
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
 
-        if let Some(url) = purchase_url {
+        if !store_items.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("微店官方套餐 · 自动发货 CDK")
+                        .size(15.0)
+                        .strong()
+                        .color(Palette::INK),
+                );
+                pill_chip(
+                    ui,
+                    "官方商店",
+                    Palette::ACCENT_SOFT,
+                    Palette::ACCENT_BORDER,
+                    Palette::ACCENT_INK,
+                );
+            });
+            ui.add_space(4.0);
+            ui.add(
+                Label::new(
+                    RichText::new(
+                        "选择适合你的体验卡或月卡，微店付款后自动发码，复制到上方即可一键激活。也可绑定自有 API Key（BYOK）。",
+                    )
+                    .size(12.5)
+                    .color(Palette::SLATE_600),
+                )
+                .wrap(),
+            );
+            ui.add_space(12.0);
+
+            let cols = store_items.len().min(3).max(1);
+            let gap = 10.0;
+            let card_w = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32)
+                .floor()
+                .max(185.0);
+            let inner_w = (card_w - 24.0).max(140.0);
+
+            for chunk in store_items.chunks(cols) {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for item in chunk {
+                        let highlighted = !item.badge.is_empty();
+                        let stroke = if highlighted {
+                            Stroke::new(1.2_f32, Palette::ACCENT_BORDER)
+                        } else {
+                            Stroke::new(1.0_f32, Palette::BORDER)
+                        };
+                        Frame::new()
+                            .fill(Palette::SURFACE)
+                            .stroke(stroke)
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(12, 11))
+                            .show(ui, |ui| {
+                                ui.set_width(inner_w);
+                                ui.set_max_width(inner_w);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 5.0;
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(&item.title)
+                                                    .size(13.5)
+                                                    .strong()
+                                                    .color(Palette::INK),
+                                            )
+                                            .truncate(),
+                                        );
+                                        if !item.badge.is_empty() {
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    pill_chip(
+                                                        ui,
+                                                        &item.badge,
+                                                        Palette::ACCENT_SOFT,
+                                                        Palette::ACCENT_BORDER,
+                                                        Palette::ACCENT_INK,
+                                                    );
+                                                },
+                                            );
+                                        }
+                                    });
+                                    if !item.price_label.is_empty() {
+                                        ui.label(
+                                            RichText::new(&item.price_label)
+                                                .size(19.0)
+                                                .strong()
+                                                .color(Palette::ACCENT_INK),
+                                        );
+                                    }
+                                    if !item.quota_label.is_empty() {
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(&item.quota_label)
+                                                    .size(11.5)
+                                                    .color(Palette::SLATE_600),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    ui.add_space(4.0);
+                                    let host = extract_url_host(&item.url);
+                                    if ui
+                                        .add_enabled_ui(!locked, |ui| {
+                                            primary_button(
+                                                ui,
+                                                "前往微店购买 ↗",
+                                                Some(vec2(inner_w, 30.0)),
+                                                12.5,
+                                            )
+                                            .on_hover_text(format!("将在默认浏览器中打开：{host}"))
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        actions.push(UiAction::OpenPurchase(item.url.clone()));
+                                    }
+                                });
+                            });
+                    }
+                });
+                ui.add_space(8.0);
+            }
+
+            horizontal_divider(ui);
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                if let Some(url) = purchase_url {
+                    let host = extract_url_host(&url);
+                    if ui
+                        .add_enabled_ui(!locked, |ui| {
+                            secondary_button(ui, "微店全部商品 ↗", Some(vec2(0.0, 28.0)), 12.0)
+                                .on_hover_text(format!("将在默认浏览器中打开：{host}"))
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        actions.push(UiAction::OpenPurchase(url));
+                    }
+                }
+                if ui
+                    .add_enabled_ui(!locked, |ui| {
+                        quiet_button(ui, "绑定自有 Key (BYOK) ↗", 12.0)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    actions.push(UiAction::OpenExternal(BIND_PROVIDER_URL.to_owned()));
+                }
+                if ui
+                    .add_enabled_ui(!locked, |ui| quiet_button(ui, "控制台 ↗", 12.0))
+                    .inner
+                    .clicked()
+                {
+                    actions.push(UiAction::OpenExternal(UPGRADE_URL.to_owned()));
+                }
+                if ui
+                    .add_enabled_ui(!locked, |ui| quiet_button(ui, "网页兑换 ↗", 12.0))
+                    .inner
+                    .clicked()
+                {
+                    actions.push(UiAction::OpenExternal(redeem_url));
+                }
+            });
+        } else if let Some(url) = purchase_url {
             let host = extract_url_host(&url);
             ui.horizontal(|ui| {
                 ui.label(
@@ -592,7 +826,7 @@ fn render_buy_cdk_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction
             ui.add(
                 Label::new(
                     RichText::new(
-                        "前往官方商店购买低价体验卡或月卡 CDK，复制后在上方兑换。",
+                        "前往官方微店购买体验卡或月卡 CDK，复制后在上方兑换；也可绑定自有 API Key（BYOK）。",
                     )
                     .size(12.5)
                     .color(Palette::SLATE_600),
@@ -604,7 +838,7 @@ fn render_buy_cdk_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction
                 ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                 if ui
                     .add_enabled_ui(!locked, |ui| {
-                        primary_button(ui, "购买 CDK", Some(vec2(0.0, 32.0)), 13.0)
+                        primary_button(ui, "购买 CDK ↗", Some(vec2(0.0, 32.0)), 13.0)
                             .on_hover_text(format!("将在默认浏览器中打开：{host}"))
                     })
                     .inner
@@ -614,7 +848,16 @@ fn render_buy_cdk_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction
                 }
                 if ui
                     .add_enabled_ui(!locked, |ui| {
-                        secondary_button(ui, "控制台 ↗", Some(vec2(0.0, 32.0)), 12.5)
+                        secondary_button(ui, "绑定自有 Key (BYOK) ↗", Some(vec2(0.0, 32.0)), 12.5)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    actions.push(UiAction::OpenExternal(BIND_PROVIDER_URL.to_owned()));
+                }
+                if ui
+                    .add_enabled_ui(!locked, |ui| {
+                        quiet_button(ui, "控制台 ↗", 12.5)
                     })
                     .inner
                     .clicked()
@@ -652,7 +895,7 @@ fn render_buy_cdk_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction
             ui.add(
                 Label::new(
                     RichText::new(
-                        "可购买低价 7 天体验卡或月卡 CDK，也可在控制台绑定自己的上游模型 Key（BYOK）。",
+                        "当前暂无托管额度，可前往微店购买体验卡/月卡或配置自有 API Key (BYOK)。",
                     )
                     .size(12.5)
                     .color(Palette::SLATE_600),
@@ -669,8 +912,8 @@ fn render_buy_cdk_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction
                 ui.spacing_mut().item_spacing.x = gap;
                 for (num, title, desc) in [
                     ("1", "选体验卡或月卡", "在控制台浏览体验卡、标准版与企业版方案"),
-                    ("2", "获取官方 CDK", "通过官方商店或团队管理员获取兑换码"),
-                    ("3", "粘贴立即开通", "粘贴到上方兑换框点击「立即兑换」即可使用"),
+                    ("2", "获取官方 CDK", "通过微店官方商店或团队管理员获取兑换码"),
+                    ("3", "粘贴立即开通", "点击「粘贴兑换码」并兑换，额度立即生效"),
                 ] {
                     Frame::new()
                         .fill(Palette::SURFACE)
@@ -734,7 +977,7 @@ fn render_buy_cdk_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction
                 }
                 if ui
                     .add_enabled_ui(!locked, |ui| {
-                        quiet_button(ui, "绑定自有 Key ↗", 12.5)
+                        quiet_button(ui, "绑定自有 Key (BYOK) ↗", 12.5)
                     })
                     .inner
                     .clicked()
@@ -744,4 +987,65 @@ fn render_buy_cdk_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction
             });
         }
     });
+}
+
+fn read_clipboard_text() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+
+        const CF_UNICODETEXT: u32 = 13;
+
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn OpenClipboard(hwnd_new_owner: isize) -> i32;
+            fn GetClipboardData(format: u32) -> *mut c_void;
+            fn CloseClipboard() -> i32;
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GlobalLock(mem: *mut c_void) -> *const u16;
+            fn GlobalUnlock(mem: *mut c_void) -> i32;
+        }
+
+        unsafe {
+            if OpenClipboard(0) == 0 {
+                return None;
+            }
+            let result = (|| {
+                let handle = GetClipboardData(CF_UNICODETEXT);
+                if handle.is_null() {
+                    return None;
+                }
+                let ptr = GlobalLock(handle);
+                if ptr.is_null() {
+                    return None;
+                }
+                let mut len = 0usize;
+                while len < 4096 && *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                let text = String::from_utf16_lossy(slice);
+                let _ = GlobalUnlock(handle);
+                Some(text)
+            })();
+            let _ = CloseClipboard();
+            result
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("/usr/bin/pbpaste")
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8(out.stdout).ok()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        None
+    }
 }

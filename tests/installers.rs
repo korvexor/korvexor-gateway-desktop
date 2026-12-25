@@ -3,7 +3,7 @@ use std::io::Cursor;
 
 fn grant() -> InstallerGrant {
     InstallerGrant {
-        download_url: "https://downloads.example.test/v1/installers/claude/windows/x64/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+        download_url: "https://dl.korvexor.com/v1/installers/claude/windows/x64/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
         download_token: "test-ticket-not-a-secret".into(),
         filename: "Claude.msix".into(),
         sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
@@ -43,9 +43,12 @@ fn renewed_tickets_must_still_describe_the_identical_installer() {
 #[test]
 fn grants_reject_unsupported_routes_and_local_paths() {
     for url in [
-        "http://downloads.example.test/v1/installers",
-        "https://downloads.example.test@elsewhere.test/v1/installers",
-        "https://downloads.example.test/other",
+        "http://dl.korvexor.com/v1/installers/claude/windows/x64/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "https://downloads.example.test/v1/installers/claude/windows/x64/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "https://korvexor.com.evil.test/v1/installers/claude/windows/x64/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "https://dl.korvexor.com:8443/v1/installers/claude/windows/x64/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "https://dl.korvexor.com@elsewhere.test/v1/installers",
+        "https://dl.korvexor.com/other",
     ] {
         let mut suspect = grant();
         suspect.download_url = url.into();
@@ -73,6 +76,37 @@ fn grants_require_a_valid_platform_identity_and_matching_file_type() {
     let mut suspect = grant();
     suspect.filename = "Claude.exe".into();
     assert!(suspect.validate("claude", "windows", "x64").is_err());
+
+    // macOS grants must match pinned official TeamID and CFBundleIdentifier.
+    let mut mac_claude = grant();
+    mac_claude.download_url = mac_claude
+        .download_url
+        .replace("/windows/x64/", "/macos/arm64/");
+    mac_claude.filename = "Claude.dmg".into();
+    mac_claude.installer_type = "dmg".into();
+    mac_claude.signer = "Q6L2SF6YDW".into();
+    mac_claude.bundle_id = Some("com.anthropic.claudefordesktop".into());
+    assert!(mac_claude.validate("claude", "macos", "arm64").is_ok());
+
+    mac_claude.signer = "AAAAAAAAAA".into();
+    assert!(mac_claude.validate("claude", "macos", "arm64").is_err());
+    mac_claude.signer = "Q6L2SF6YDW".into();
+    mac_claude.bundle_id = Some("com.evil.fake".into());
+    assert!(mac_claude.validate("claude", "macos", "arm64").is_err());
+
+    let mut mac_codex = grant();
+    mac_codex.download_url = mac_codex
+        .download_url
+        .replace("/claude/windows/x64/", "/codex/macos/arm64/");
+    mac_codex.filename = "Codex.dmg".into();
+    mac_codex.installer_type = "dmg".into();
+    mac_codex.signer = "2DC432GLL2".into();
+    mac_codex.bundle_id = Some("com.openai.codex".into());
+    assert!(mac_codex.validate("codex", "macos", "arm64").is_ok());
+    mac_codex.bundle_id = Some("com.openai.chat".into());
+    assert!(mac_codex.validate("codex", "macos", "arm64").is_ok());
+    mac_codex.signer = "Q6L2SF6YDW".into();
+    assert!(mac_codex.validate("codex", "macos", "arm64").is_err());
 }
 
 #[test]

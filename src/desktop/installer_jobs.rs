@@ -305,7 +305,7 @@ mod tests {
 
     fn sample_grant(version: &str) -> InstallerGrant {
         InstallerGrant {
-            download_url: "https://downloads.example.test/v1/installers/claude/windows/x64/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+            download_url: "https://dl.korvexor.com/v1/installers/claude/windows/x64/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
             download_token: "test-ticket".into(),
             filename: "Claude.msix".into(),
             sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),

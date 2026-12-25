@@ -1186,10 +1186,18 @@ fn render_smart_top_banner(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAc
                             Layout::top_down(Align::LEFT),
                             |ui| {
                                 ui.spacing_mut().item_spacing.y = 1.0;
-                                let title = if s.trial_exhausted || s.trial_remaining_tokens == 0 {
-                                    "体验额度已用完或套餐已到期"
+                                let exhausted = s.trial_exhausted
+                                    || (s.trial_provisioned && s.trial_remaining_tokens == 0);
+                                let (title, subtitle) = if exhausted {
+                                    (
+                                        "体验额度已用完或套餐已到期",
+                                        "前往「套餐与 CDK」兑换激活码或购买套餐，立即恢复全部客户端调用。",
+                                    )
                                 } else {
-                                    "工作区尚未启用可用额度"
+                                    (
+                                        "当前暂无托管额度",
+                                        "当前暂无托管额度，可前往微店购买体验卡/月卡或配置自有 API Key (BYOK)。",
+                                    )
                                 };
                                 ui.add(
                                     Label::new(
@@ -1202,7 +1210,7 @@ fn render_smart_top_banner(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAc
                                 );
                                 ui.add(
                                     Label::new(
-                                        RichText::new("前往「套餐与 CDK」兑换激活码或购买套餐，立即恢复全部客户端调用。")
+                                        RichText::new(subtitle)
                                             .size(12.0)
                                             .color(Palette::WARN_SUB),
                                     )

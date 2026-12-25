@@ -40,6 +40,21 @@ const ALLOWED_EXTERNAL_HOSTS: &[&str] = &[
     "console.korvexor.cn",
     "accounts.korvexor.cn",
 ];
+const ALLOWED_PURCHASE_HOST_SUFFIXES: &[&str] = &["weidian.com", "korvexor.cn", "korvexor.com"];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CdkStoreItem {
+    pub sku: String,
+    pub title: String,
+    #[serde(default)]
+    pub price_label: String,
+    #[serde(default)]
+    pub quota_label: String,
+    #[serde(default)]
+    pub badge: String,
+    pub url: String,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -112,6 +127,8 @@ pub struct AccountSummary {
     #[serde(default)]
     pub cdk_purchase_url: Option<String>,
     #[serde(default)]
+    pub cdk_store_items: Vec<CdkStoreItem>,
+    #[serde(default)]
     pub subscription_plan_name: Option<String>,
     #[serde(default)]
     pub subscription_ends_at: Option<String>,
@@ -149,6 +166,7 @@ impl AccountSummary {
             upgrade_url: UPGRADE_URL.into(),
             redeem_url: REDEEM_URL.into(),
             cdk_purchase_url: resolve_cdk_purchase_url(None),
+            cdk_store_items: Vec::new(),
             subscription_plan_name: None,
             subscription_ends_at: None,
             bind_provider_url: BIND_PROVIDER_URL.into(),
@@ -176,6 +194,10 @@ pub struct ParsedRedeem {
     pub plan_display_name: Option<String>,
     pub code_prefix: Option<String>,
     pub target_tier: Option<String>,
+    #[serde(default)]
+    pub trial_tokens_granted: Option<u64>,
+    #[serde(default)]
+    pub trial_grant_skipped_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -185,6 +207,10 @@ pub struct RedeemOutcome {
     pub current_period_end: Option<String>,
     pub plan_display_name: Option<String>,
     pub code_prefix: Option<String>,
+    #[serde(default)]
+    pub trial_tokens_granted: Option<u64>,
+    #[serde(default)]
+    pub trial_grant_skipped_reason: Option<String>,
     pub summary: AccountSummary,
     pub message: String,
 }
@@ -414,8 +440,40 @@ pub fn validate_external_url(raw: &str) -> Result<String, String> {
     Ok(parsed.into())
 }
 
-/// Validates a runtime-configurable CDK purchase URL (supports future external store domains
-/// while keeping `validate_external_url` strictly locked to first-party Korvexor hosts).
+/// Extracts a CDK code (preferring `KXV-...` / `KVX-...` tokens when pasted from an order SMS
+/// or store message) and normalizes it for the redeem input field.
+pub fn extract_cdk_code_from_text(raw: &str) -> Option<String> {
+    let normalized = normalize_cdk_code(raw);
+    if normalized.is_empty() {
+        return None;
+    }
+    for token in normalized.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
+        let candidate = token.trim_matches('-');
+        if (candidate.starts_with("KXV-") || candidate.starts_with("KVX-"))
+            && candidate.len() >= 8
+            && candidate.len() <= 128
+        {
+            return Some(candidate.to_owned());
+        }
+    }
+    if normalized.len() <= 128 && normalized.bytes().all(|b| b.is_ascii_graphic()) {
+        return Some(normalized);
+    }
+    None
+}
+
+fn is_allowed_purchase_host(domain: &str) -> bool {
+    let lower = domain.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.starts_with('.') || lower.ends_with('.') || lower.contains("..") {
+        return false;
+    }
+    ALLOWED_PURCHASE_HOST_SUFFIXES
+        .iter()
+        .any(|suffix| lower == *suffix || lower.ends_with(&format!(".{suffix}")))
+}
+
+/// Validates a CDK purchase URL against the pinned store domain allowlist
+/// (`weidian.com`, `*.weidian.com`, `korvexor.cn`, `*.korvexor.cn`, `korvexor.com`, `*.korvexor.com`).
 pub fn validate_purchase_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -434,18 +492,8 @@ pub fn validate_purchase_url(raw: &str) -> Result<String, String> {
         return Err("购买链接仅支持标准 HTTPS 地址".into());
     }
     match parsed.host() {
-        Some(url::Host::Domain(domain)) => {
-            let lower = domain.to_ascii_lowercase();
-            if lower == "localhost"
-                || lower.ends_with(".localhost")
-                || lower.ends_with(".local")
-                || !lower.contains('.')
-            {
-                return Err("购买链接必须是公网 HTTPS 域名".into());
-            }
-            Ok(parsed.into())
-        }
-        _ => Err("购买链接必须是公网 HTTPS 域名".into()),
+        Some(url::Host::Domain(domain)) if is_allowed_purchase_host(domain) => Ok(parsed.into()),
+        _ => Err("购买链接仅允许受信任的官方商店域名".into()),
     }
 }
 
@@ -453,13 +501,55 @@ pub fn resolve_cdk_purchase_url(server_link: Option<&str>) -> Option<String> {
     if let Some(url) = server_link.and_then(|raw| validate_purchase_url(raw).ok()) {
         return Some(url);
     }
-    if let Ok(env_val) = std::env::var("KORVEXOR_CDK_PURCHASE_URL")
+    // Never honor runtime env override in release builds to prevent local phishing redirection.
+    if cfg!(debug_assertions)
+        && let Ok(env_val) = std::env::var("KORVEXOR_CDK_PURCHASE_URL")
         && let Ok(url) = validate_purchase_url(&env_val)
     {
         return Some(url);
     }
     option_env!("KORVEXOR_CDK_PURCHASE_URL")
         .and_then(|raw| validate_purchase_url(raw).ok())
+}
+
+fn parse_cdk_store_items(links: Option<&Value>) -> Vec<CdkStoreItem> {
+    let Some(items) = links.and_then(|l| {
+        l.get("cdkStoreItems")
+            .or_else(|| l.get("cdk_store_items"))
+            .and_then(Value::as_array)
+    }) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in items.iter().take(12) {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let get_str = |keys: &[&str]| -> String {
+            keys.iter()
+                .find_map(|k| obj.get(*k).and_then(Value::as_str))
+                .map(str::trim)
+                .unwrap_or("")
+                .to_owned()
+        };
+        let title = get_str(&["title"]);
+        let raw_url = get_str(&["url"]);
+        let Ok(url) = validate_purchase_url(&raw_url) else {
+            continue;
+        };
+        if title.is_empty() {
+            continue;
+        }
+        out.push(CdkStoreItem {
+            sku: get_str(&["sku"]),
+            title,
+            price_label: get_str(&["priceLabel", "price_label"]),
+            quota_label: get_str(&["quotaLabel", "quota_label"]),
+            badge: get_str(&["badge"]),
+            url,
+        });
+    }
+    out
 }
 
 #[derive(Default)]
@@ -1082,6 +1172,7 @@ pub fn parse_summary_response(
         cdk_purchase_url: resolve_cdk_purchase_url(
             links.and_then(|l| non_empty_str(l, &["cdkPurchaseUrl", "cdk_purchase_url"])),
         ),
+        cdk_store_items: parse_cdk_store_items(links),
         subscription_plan_name: None,
         subscription_ends_at: None,
         bind_provider_url: sanitize_link(
@@ -1143,6 +1234,22 @@ pub fn parse_redeem_response(status: u16, body: &[u8]) -> Result<RedeemFetch, St
             .and_then(|s| s.get("entitlements"))
             .and_then(|e| non_empty_str(e, &["targetTier", "target_tier"]))
             .map(str::to_owned);
+        let trial_tokens_granted = u64_field(
+            redeem,
+            &["trialTokensGranted", "trial_tokens_granted"],
+        )
+        .or_else(|| u64_field(data, &["trialTokensGranted", "trial_tokens_granted"]));
+        let trial_grant_skipped_reason = non_empty_str(
+            redeem,
+            &["trialGrantSkippedReason", "trial_grant_skipped_reason"],
+        )
+        .or_else(|| {
+            non_empty_str(
+                data,
+                &["trialGrantSkippedReason", "trial_grant_skipped_reason"],
+            )
+        })
+        .map(str::to_owned);
         return Ok(RedeemFetch::Redeemed(ParsedRedeem {
             effect,
             duration_days,
@@ -1150,6 +1257,8 @@ pub fn parse_redeem_response(status: u16, body: &[u8]) -> Result<RedeemFetch, St
             plan_display_name,
             code_prefix,
             target_tier,
+            trial_tokens_granted,
+            trial_grant_skipped_reason,
         }));
     }
 
@@ -1241,6 +1350,18 @@ pub fn parse_userinfo_email(status: u16, body: &[u8]) -> Result<Option<String>, 
     Ok(non_empty_str(payload, &["email"]).map(str::to_owned))
 }
 
+pub fn format_redeem_warning(skipped_reason: Option<&str>) -> Option<String> {
+    let reason = skipped_reason?.trim();
+    if reason.is_empty() {
+        return None;
+    }
+    if reason.eq_ignore_ascii_case("TRIAL_CDK_GRANT_LIMIT_REACHED") {
+        Some("提示：该账号已领取过体验卡托管额度，本次兑换未重复发放体验 Token（套餐时长已正常生效）。".into())
+    } else {
+        Some(format!("提示：本次兑换未额外发放体验托管额度（{reason}）。"))
+    }
+}
+
 pub fn format_redeem_message(redeem: &ParsedRedeem) -> String {
     let plan = redeem
         .plan_display_name
@@ -1253,6 +1374,9 @@ pub fn format_redeem_message(redeem: &ParsedRedeem) -> String {
         _ => "已激活",
     };
     let mut parts = vec![format!("CDK {verb}：{plan}")];
+    if let Some(tokens) = redeem.trial_tokens_granted.filter(|&t| t > 0) {
+        parts.push(format!("已发放 {tokens} Token 托管额度"));
+    }
     if redeem.duration_days > 0 {
         parts.push(format!("有效期 +{} 天", redeem.duration_days));
     }
@@ -2030,16 +2154,33 @@ mod tests {
         assert!(validate_cdk_code("KVX 1234").is_err());
 
         assert_eq!(
-            validate_purchase_url("https://shop.partner.example.com/cdk?ref=desktop").unwrap(),
-            "https://shop.partner.example.com/cdk?ref=desktop"
+            extract_cdk_code_from_text("您的激活码是 KXV-1234-ABCD-5678，请复制兑换"),
+            Some("KXV-1234-ABCD-5678".into())
         );
+        assert_eq!(
+            extract_cdk_code_from_text("  kvx－sandbox－pro  "),
+            Some("KVX-SANDBOX-PRO".into())
+        );
+
+        for good in [
+            "https://weidian.com/item.html?itemID=12345",
+            "https://k.weidian.com/abcdef",
+            "https://shop123.weidian.com/item.html?itemID=99",
+            "https://console.korvexor.cn/plan",
+            "https://www.korvexor.com/pricing",
+        ] {
+            assert_eq!(validate_purchase_url(good).unwrap(), good);
+        }
         for bad in [
             "",
-            "http://shop.partner.example.com/cdk",
+            "http://weidian.com/item.html?itemID=12345",
+            "https://shop.partner.example.com/cdk?ref=desktop",
+            "https://weidian.com.evil.example/item.html",
+            "https://notweidian.com/item.html",
             "https://localhost/cdk",
             "https://127.0.0.1/cdk",
-            "https://shop.partner.example.com:8443/cdk",
-            "https://user:pass@shop.partner.example.com/cdk",
+            "https://weidian.com:8443/cdk",
+            "https://user:pass@weidian.com/cdk",
             "https://intranet/cdk",
         ] {
             assert!(
@@ -2047,6 +2188,52 @@ mod tests {
                 "expected purchase URL to be rejected: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn parses_summary_cdk_store_items_and_filters_untrusted_urls() {
+        let payload = r#"{
+            "code": 0,
+            "data": {
+                "account": { "email": "new@korvexor.cn", "tier": "free" },
+                "workspace": { "mode": "setup_required", "callReady": false },
+                "trial": { "enabled": true, "provisioned": false, "totalTokens": 0, "remainingTokens": 0, "exhausted": false },
+                "links": {
+                    "cdkPurchaseUrl": "https://weidian.com/?userid=123",
+                    "cdkStoreItems": [
+                        {
+                            "sku": "gateway_trial_7d",
+                            "title": "7天新手体验卡",
+                            "priceLabel": "¥9.9",
+                            "quotaLabel": "50万托管额度 · 开箱即用",
+                            "badge": "推荐试水",
+                            "url": "https://weidian.com/item.html?itemID=1001"
+                        },
+                        {
+                            "sku": "evil_phish",
+                            "title": "钓鱼商品",
+                            "priceLabel": "¥1",
+                            "quotaLabel": "假额度",
+                            "badge": "",
+                            "url": "https://evil.example.com/pay"
+                        }
+                    ]
+                }
+            }
+        }"#
+        .as_bytes();
+        let SummaryFetch::Ok(summary) = parse_summary_response("new@korvexor.cn", 200, payload).unwrap() else {
+            panic!("expected Ok summary");
+        };
+        assert_eq!(
+            summary.cdk_purchase_url.as_deref(),
+            Some("https://weidian.com/?userid=123")
+        );
+        assert_eq!(summary.cdk_store_items.len(), 1);
+        assert_eq!(summary.cdk_store_items[0].sku, "gateway_trial_7d");
+        assert_eq!(summary.cdk_store_items[0].title, "7天新手体验卡");
+        assert_eq!(summary.cdk_store_items[0].price_label, "¥9.9");
+        assert_eq!(summary.cdk_store_items[0].badge, "推荐试水");
     }
 
     #[test]
@@ -2064,7 +2251,9 @@ mod tests {
                     "durationDays": 30,
                     "currentPeriodEnd": "2027-02-01T00:00:00Z",
                     "planDisplayName": "Pro 专业版",
-                    "codePrefix": "KVX-PRO"
+                    "codePrefix": "KVX-PRO",
+                    "trialTokensGranted": 500000,
+                    "trialGrantSkippedReason": "TRIAL_CDK_GRANT_LIMIT_REACHED"
                 }
             }
         }"#
@@ -2076,7 +2265,18 @@ mod tests {
         assert_eq!(parsed.duration_days, 30);
         assert_eq!(parsed.plan_display_name.as_deref(), Some("Pro 专业版"));
         assert_eq!(parsed.target_tier.as_deref(), Some("pro"));
+        assert_eq!(parsed.trial_tokens_granted, Some(500_000));
+        assert_eq!(
+            parsed.trial_grant_skipped_reason.as_deref(),
+            Some("TRIAL_CDK_GRANT_LIMIT_REACHED")
+        );
         assert!(format_redeem_message(&parsed).contains("已升级"));
+        assert!(format_redeem_message(&parsed).contains("500000"));
+        assert!(
+            format_redeem_warning(parsed.trial_grant_skipped_reason.as_deref())
+                .unwrap()
+                .contains("未重复发放")
+        );
 
         assert_eq!(
             parse_redeem_response(401, b"").unwrap(),

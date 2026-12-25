@@ -4,6 +4,25 @@ use std::io::Read;
 use url::Url;
 
 const MAX_INSTALLER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const ALLOWED_INSTALLER_HOST_SUFFIXES: &[&str] = &["korvexor.cn", "korvexor.com"];
+
+pub(crate) fn is_allowed_installer_host(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.ends_with('.') || lower.starts_with('.') || lower.contains("..") {
+        return false;
+    }
+    ALLOWED_INSTALLER_HOST_SUFFIXES
+        .iter()
+        .any(|suffix| lower == *suffix || lower.ends_with(&format!(".{suffix}")))
+}
+
+pub(crate) fn macos_vendor_pin(product: &str) -> Option<(&'static str, &'static [&'static str])> {
+    match product {
+        "codex" => Some(("2DC432GLL2", &["com.openai.codex", "com.openai.chat"])),
+        "claude" => Some(("Q6L2SF6YDW", &["com.anthropic.claudefordesktop"])),
+        _ => None,
+    }
+}
 mod bundle;
 pub use bundle::extract_codex_bundle;
 mod downloads;
@@ -52,7 +71,7 @@ impl InstallerGrant {
         if !matches!(product, "codex" | "claude") || !matches!(arch, "x64" | "arm64") {
             return Err("不支持该客户端或架构".into());
         }
-        self.validate_metadata(platform)?;
+        self.validate_metadata(product, platform)?;
         if self.installer_type == "zip"
             && (product != "codex"
                 || platform != "windows"
@@ -62,9 +81,10 @@ impl InstallerGrant {
         }
         let url = Url::parse(&self.download_url).map_err(|_| "下载地址格式不正确")?;
         let path = format!("/v1/installers/{product}/{platform}/{arch}/{}", self.sha256);
+        let host_ok = matches!(url.host(), Some(url::Host::Domain(domain)) if is_allowed_installer_host(domain));
         if url.scheme() != "https"
-            || url.host_str().is_none()
-            || url.port_or_known_default() != Some(443)
+            || !host_ok
+            || url.port().is_some()
             || !url.username().is_empty()
             || url.password().is_some()
             || url.query().is_some()
@@ -76,7 +96,7 @@ impl InstallerGrant {
         Ok(())
     }
 
-    fn validate_metadata(&self, platform: &str) -> Result<(), String> {
+    fn validate_metadata(&self, product: &str, platform: &str) -> Result<(), String> {
         let valid_type = match platform {
             "windows" => matches!(
                 self.installer_type.as_str(),
@@ -123,10 +143,22 @@ impl InstallerGrant {
                         .bytes()
                         .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit()) =>
             {
-                if self.installer_type == "dmg"
-                    && !self.bundle_id.as_deref().is_some_and(valid_bundle_id)
+                let (pinned_team, allowed_bundles) =
+                    macos_vendor_pin(product).ok_or("安装包缺少受信任的厂商签名标识")?;
+                if self.signer != pinned_team {
+                    return Err("macOS 安装包的厂商签名标识不受信任".into());
+                }
+                if self.installer_type == "dmg" {
+                    let Some(bundle) = self.bundle_id.as_deref() else {
+                        return Err("DMG 缺少受信任的应用标识".into());
+                    };
+                    if !valid_bundle_id(bundle) || !allowed_bundles.contains(&bundle) {
+                        return Err("DMG 应用标识与官方厂商不匹配".into());
+                    }
+                } else if let Some(bundle) = self.bundle_id.as_deref()
+                    && (!valid_bundle_id(bundle) || !allowed_bundles.contains(&bundle))
                 {
-                    return Err("DMG 缺少受信任的应用标识".into());
+                    return Err("安装包应用标识与官方厂商不匹配".into());
                 }
             }
             _ => return Err("安装包缺少受信任的厂商签名标识".into()),

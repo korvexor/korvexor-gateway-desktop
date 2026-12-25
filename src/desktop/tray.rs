@@ -64,17 +64,34 @@ mod win32_wake {
 
     #[link(name = "user32")]
     unsafe extern "system" {
+        fn IsWindow(hwnd: isize) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, process_id: *mut u32) -> u32;
         fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
         fn IsIconic(hwnd: isize) -> i32;
         fn IsWindowVisible(hwnd: isize) -> i32;
         fn SetForegroundWindow(hwnd: isize) -> i32;
     }
 
-    pub fn reveal_and_focus(hwnd: isize) {
+    fn is_current_process_window(hwnd: isize) -> bool {
         if hwnd == 0 {
+            return false;
+        }
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return false;
+            }
+            let mut pid = 0u32;
+            let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+            pid == std::process::id()
+        }
+    }
+
+    pub fn reveal_and_focus(hwnd: isize) {
+        if !is_current_process_window(hwnd) {
             return;
         }
-        // SAFETY: `hwnd` comes from the current process's root viewport window handle.
+        // SAFETY: `hwnd` was just verified via `IsWindow` and `GetWindowThreadProcessId`
+        // to belong to the current process.
         unsafe {
             if IsIconic(hwnd) != 0 {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
@@ -86,7 +103,7 @@ mod win32_wake {
     }
 
     pub fn wake_hidden_for_update(hwnd: isize) {
-        if hwnd == 0 {
+        if !is_current_process_window(hwnd) {
             return;
         }
         // SAFETY: On Windows, `RedrawWindow` / `WM_PAINT` is suppressed while a window is

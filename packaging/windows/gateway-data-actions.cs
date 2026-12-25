@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
@@ -8,6 +9,7 @@ using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
 using Microsoft.Deployment.WindowsInstaller;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 using FileAttributes = System.IO.FileAttributes;
 
 public static class GatewayDataActions
@@ -44,7 +46,7 @@ public static class GatewayDataActions
                 : null;
             using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
             {
-                if (identity.User == null || string.IsNullOrEmpty(userSid) || identity.User.Value != userSid)
+                if (identity.User == null || identity.IsSystem || string.IsNullOrEmpty(userSid) || identity.User.Value != userSid)
                     return ActionResult.Success;
                 RemoveAutostartRegistration(userSid);
             }
@@ -72,20 +74,23 @@ public static class GatewayDataActions
 
     private static bool Run(Session session, bool remove, string userSid)
     {
+        var ancestorPins = new List<SafeFileHandle>();
+        var rootPins = new List<SafeFileHandle>();
         using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
         try
         {
-            if (identity.User == null || identity.User.Value != userSid)
+            if (identity.User == null || identity.IsSystem || string.IsNullOrEmpty(userSid) || identity.User.Value != userSid)
                 throw new IOException("Windows Installer user differs from the cleanup user");
-            string unified = AppFolder(Environment.SpecialFolder.LocalApplicationData, UnifiedDirName, identity.Token);
-            string legacyRoaming = AppFolder(Environment.SpecialFolder.ApplicationData, AppId, identity.Token);
-            string legacyLocal = AppFolder(Environment.SpecialFolder.LocalApplicationData, AppId, identity.Token);
+            string unified = AppFolder(Environment.SpecialFolder.LocalApplicationData, UnifiedDirName, identity.Token, ancestorPins, rootPins);
+            string legacyRoaming = AppFolder(Environment.SpecialFolder.ApplicationData, AppId, identity.Token, ancestorPins, rootPins);
+            string legacyLocal = AppFolder(Environment.SpecialFolder.LocalApplicationData, AppId, identity.Token, ancestorPins, rootPins);
             string userProfile = KnownFolder(Environment.SpecialFolder.UserProfile, identity.Token);
             string codex = Path.Combine(userProfile, ".codex");
             string claudeCode = Path.Combine(userProfile, ".claude");
             string openCode = Path.Combine(userProfile, ".config", "opencode");
 
-            // Deny concurrent lifecycle changes using the same Windows file lock as Desktop.
+            // Deny concurrent lifecycle changes using the same Windows file lock as Desktop
+            // while directory handles stay pinned against renames/junction swaps.
             using (FileStream unifiedLock = LockDesktopOperation(unified))
             using (FileStream legacyLock = LockDesktopOperation(legacyRoaming))
             {
@@ -98,13 +103,20 @@ public static class GatewayDataActions
 
                 RemoveGatewayCredentials(DeleteCredential);
                 RemoveAutostartRegistration(userSid);
-                RemoveData(unified, legacyRoaming, legacyLocal, unifiedLock != null, legacyLock != null);
+                RemoveDataContents(unified, legacyRoaming, legacyLocal);
             }
+
+            // Delete operation locks while unified/legacyRoaming roots are still pinned.
             if (OperationFileIsPresent(unified))
                 File.Delete(Path.Combine(unified, OperationLock));
-            RemoveEmptyFolder(unified);
             if (OperationFileIsPresent(legacyRoaming))
                 File.Delete(Path.Combine(legacyRoaming, OperationLock));
+
+            // Release pins on the target folders themselves (keeping all ancestors pinned)
+            // so RemoveDirectoryW can remove the now-empty directories non-recursively.
+            DisposeHandles(rootPins);
+            RemoveEmptyFolder(unified);
+            RemoveEmptyFolder(legacyLocal);
             RemoveEmptyFolder(legacyRoaming);
             session.Log("Gateway Desktop removed its local data and saved Gateway keys.");
             return true;
@@ -114,6 +126,11 @@ public static class GatewayDataActions
             // Path details or credentials should never enter Windows Installer logs.
             session.Log("Gateway Desktop local data cleanup stopped: {0}.", error.GetType().Name);
             return false;
+        }
+        finally
+        {
+            DisposeHandles(rootPins);
+            DisposeHandles(ancestorPins);
         }
     }
 
@@ -125,12 +142,83 @@ public static class GatewayDataActions
         return path.ToString();
     }
 
-    private static string AppFolder(Environment.SpecialFolder folder, string childName, IntPtr token)
+    private static string AppFolder(
+        Environment.SpecialFolder folder,
+        string childName,
+        IntPtr token,
+        List<SafeFileHandle> ancestorPins,
+        List<SafeFileHandle> rootPins)
     {
-        string path = Path.Combine(KnownFolder(folder, token), childName);
-        for (DirectoryInfo part = new DirectoryInfo(path); part != null; part = part.Parent)
-            Attributes(part.FullName);
+        string parent = KnownFolder(folder, token);
+        PinExistingAncestors(new DirectoryInfo(parent), ancestorPins);
+        string path = Path.Combine(parent, childName);
+        SafeFileHandle leaf = TryPinDirectory(path);
+        if (leaf != null) rootPins.Add(leaf);
         return path;
+    }
+
+    private static void DisposeHandles(List<SafeFileHandle> handles)
+    {
+        for (int i = handles.Count - 1; i >= 0; --i)
+        {
+            if (handles[i] != null && !handles[i].IsClosed)
+                handles[i].Dispose();
+        }
+        handles.Clear();
+    }
+
+    private static void PinExistingAncestors(DirectoryInfo directory, List<SafeFileHandle> pins)
+    {
+        if (directory.Root.FullName.Length != 3 || new DriveInfo(directory.Root.FullName).DriveType != DriveType.Fixed)
+            throw new IOException("A local fixed directory is required");
+        var chain = new Stack<DirectoryInfo>();
+        for (DirectoryInfo part = directory; part != null; part = part.Parent)
+            chain.Push(part);
+        while (chain.Count > 0)
+        {
+            DirectoryInfo current = chain.Pop();
+            SafeFileHandle handle = TryPinDirectory(current.FullName);
+            if (handle == null) break;
+            pins.Add(handle);
+        }
+    }
+
+    private static SafeFileHandle TryPinDirectory(string path)
+    {
+        // FILE_SHARE_READ | FILE_SHARE_WRITE (denying FILE_SHARE_DELETE) blocks renames
+        // and junction swaps while FILE_FLAG_OPEN_REPARSE_POINT inspects the entry itself.
+        SafeFileHandle handle = CreateFile(
+            path,
+            0x80,
+            FileShare.ReadWrite,
+            IntPtr.Zero,
+            FileMode.Open,
+            0x02000000 | 0x00200000,
+            IntPtr.Zero);
+        if (handle.IsInvalid)
+        {
+            int error = Marshal.GetLastWin32Error();
+            handle.Dispose();
+            if (error == 2 || error == 3) return null; // ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND
+            throw new IOException("Cannot lock cleanup directory", new Win32Exception(error));
+        }
+        try
+        {
+            FileAttributeTag info;
+            if (!GetFileInformationByHandleEx(handle, 9, out info, 8))
+                throw new IOException("Cannot inspect cleanup directory");
+            const uint DirectoryAttribute = 0x10, ReparsePointAttribute = 0x400;
+            if ((info.Attributes & ReparsePointAttribute) != 0)
+                throw new IOException("Reparse points are outside the cleanup scope");
+            if ((info.Attributes & DirectoryAttribute) == 0)
+                throw new IOException("Expected a directory");
+            return handle;
+        }
+        catch
+        {
+            handle.Dispose();
+            throw;
+        }
     }
 
     private static FileAttributes? Attributes(string path)
@@ -333,21 +421,46 @@ public static class GatewayDataActions
         bool haveUnifiedLock,
         bool haveLegacyLock)
     {
+        var ancestorPins = new List<SafeFileHandle>();
+        var rootPins = new List<SafeFileHandle>();
+        try
+        {
+            foreach (string root in new[] { unified, legacyRoaming, legacyLocal })
+            {
+                if (string.IsNullOrEmpty(root)) continue;
+                string parent = Path.GetDirectoryName(root);
+                if (!string.IsNullOrEmpty(parent))
+                    PinExistingAncestors(new DirectoryInfo(parent), ancestorPins);
+                SafeFileHandle leaf = TryPinDirectory(root);
+                if (leaf != null) rootPins.Add(leaf);
+            }
+            RemoveDataContents(unified, legacyRoaming, legacyLocal);
+            DisposeHandles(rootPins);
+            if (!string.IsNullOrEmpty(unified) && !haveUnifiedLock) RemoveEmptyFolder(unified);
+            if (!string.IsNullOrEmpty(legacyLocal)) RemoveEmptyFolder(legacyLocal);
+            if (!string.IsNullOrEmpty(legacyRoaming) && !haveLegacyLock) RemoveEmptyFolder(legacyRoaming);
+        }
+        finally
+        {
+            DisposeHandles(rootPins);
+            DisposeHandles(ancestorPins);
+        }
+    }
+
+    private static void RemoveDataContents(string unified, string legacyRoaming, string legacyLocal)
+    {
         if (!string.IsNullOrEmpty(unified))
         {
             RemoveWhitelistedSubdirs(unified);
             RemoveWhitelistedStateFiles(unified);
-            if (!haveUnifiedLock) RemoveEmptyFolder(unified);
         }
         if (!string.IsNullOrEmpty(legacyLocal))
         {
             RemoveWhitelistedSubdirs(legacyLocal);
-            RemoveEmptyFolder(legacyLocal);
         }
         if (!string.IsNullOrEmpty(legacyRoaming))
         {
             RemoveWhitelistedStateFiles(legacyRoaming);
-            if (!haveLegacyLock) RemoveEmptyFolder(legacyRoaming);
         }
     }
 
@@ -356,8 +469,32 @@ public static class GatewayDataActions
         foreach (string subdir in WhitelistedSubdirs)
         {
             string path = Path.Combine(root, subdir);
-            if (IsDirectory(path)) Directory.Delete(path, true);
+            DeleteDirectoryTreeSafely(path);
         }
+    }
+
+    private static void DeleteDirectoryTreeSafely(string directory)
+    {
+        SafeFileHandle pin = TryPinDirectory(directory);
+        if (pin == null) return;
+        try
+        {
+            foreach (string item in Directory.EnumerateFileSystemEntries(directory))
+            {
+                FileAttributes? attributes = Attributes(item);
+                if (!attributes.HasValue) continue;
+                if ((attributes.Value & FileAttributes.Directory) != 0)
+                    DeleteDirectoryTreeSafely(item);
+                else
+                    File.Delete(item);
+            }
+        }
+        finally
+        {
+            pin.Dispose();
+        }
+        // Non-recursive RemoveDirectoryW only removes an empty folder (or a link itself), never a target.
+        Directory.Delete(directory, false);
     }
 
     private static void RemoveWhitelistedStateFiles(string root)
@@ -449,6 +586,17 @@ public static class GatewayDataActions
         if (!CredDelete(target, 1, 0) && Marshal.GetLastWin32Error() != 1168) // ERROR_NOT_FOUND
             throw new IOException("Windows Credential Manager could not remove a Gateway key");
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FileAttributeTag { public uint Attributes; public uint ReparseTag; }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "CreateFileW")]
+    private static extern SafeFileHandle CreateFile(string path, uint access, FileShare share,
+        IntPtr security, FileMode creation, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int informationClass,
+        out FileAttributeTag information, uint size);
 
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true, EntryPoint = "CredDeleteW")]
     private static extern bool CredDelete(string target, uint type, uint flags);

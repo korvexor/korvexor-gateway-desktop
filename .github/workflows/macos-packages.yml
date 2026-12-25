@@ -2,11 +2,6 @@ name: macOS package validation
 
 on:
   workflow_dispatch:
-    inputs:
-      deliver_preview:
-        description: Transfer the verified preview DMGs to the external release intake
-        type: boolean
-        default: false
 
 concurrency:
   group: macos-packages-${{ github.ref }}
@@ -35,15 +30,9 @@ jobs:
       ARCH: ${{ matrix.arch }}
       APPLE_SIGNING_IDENTITY: "-"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Verify external preview intake
-        if: inputs.deliver_preview
-        shell: bash
-        env:
-          DESKTOP_PREVIEW_UPLOAD: ${{ secrets.DESKTOP_PREVIEW_UPLOAD }}
-        run: python3 -B scripts/desktop-preview-upload.py
       - name: Install Rust
         run: |
           rustup update stable --no-self-update
@@ -82,13 +71,3 @@ jobs:
           set -e
           test "$rc" -eq 2
           shasum -a 256 "$image"
-      - name: Transfer preview DMG directly to release intake
-        if: inputs.deliver_preview
-        shell: bash
-        env:
-          DESKTOP_PREVIEW_UPLOAD: ${{ secrets.DESKTOP_PREVIEW_UPLOAD }}
-        run: |
-          set -euo pipefail
-          set -- "target/$TARGET/release/bundle/dmg"/*.dmg
-          test "$#" -eq 1
-          python3 -B scripts/desktop-preview-upload.py "$ARCH" "$1"

@@ -1531,7 +1531,14 @@ impl GatewayApp {
                         actions.push(UiAction::Navigate(WorkspaceRoute::Installers));
                     }
 
-                    let plan_badge = quota_warn.then_some(("需续费", true));
+                    let plan_badge = if quota_warn {
+                        let s = &self.model.account;
+                        let exhausted = s.trial_exhausted
+                            || (s.trial_provisioned && s.trial_remaining_tokens == 0);
+                        Some((if exhausted { "需续费" } else { "待激活" }, true))
+                    } else {
+                        None
+                    };
                     if sidebar_nav_item(
                         ui,
                         "套餐",

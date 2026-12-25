@@ -1,5 +1,6 @@
 use super::{
-    atomic_write, atomic_write_secret, checked_path, durable_remove, operation_lock, read,
+    atomic_write_secret_when, atomic_write_when, checked_path, durable_remove, operation_lock,
+    read,
 };
 use crate::gateway::AUTO_MODEL;
 use serde::{Deserialize, Serialize};
@@ -56,9 +57,12 @@ fn read_journal(path: &Path) -> Result<Option<Journal>, String> {
         .transpose()
 }
 
-fn write_journal(path: &Path, journal: &Journal) -> Result<(), String> {
+fn write_journal(dir: &Path, path: &Path, journal: &Journal) -> Result<(), String> {
     let bytes = serde_json::to_vec(journal).map_err(|_| "无法记录 OpenCode 配置事务")?;
-    atomic_write_secret(path, &bytes)
+    atomic_write_secret_when(path, &bytes, || {
+        checked_path(dir, JOURNAL_FILE)?;
+        Ok(())
+    })
 }
 
 fn korvexor_provider_object(base_url: &str) -> Value {
@@ -194,17 +198,23 @@ pub fn apply_opencode(
 
     auth_root.insert(PROVIDER_KEY.into(), auth_entry_object(key));
 
-    write_journal(&journal_path, &journal)?;
+    write_journal(config_dir, &journal_path, &journal)?;
 
     let rendered_auth = serde_json::to_string_pretty(&Value::Object(auth_root))
         .map_err(|_| "无法序列化 OpenCode auth.json")?
         + "\n";
-    atomic_write_secret(&auth_path, rendered_auth.as_bytes())?;
+    atomic_write_secret_when(&auth_path, rendered_auth.as_bytes(), || {
+        checked_path(data_dir, AUTH_FILE)?;
+        Ok(())
+    })?;
 
     let rendered_config = serde_json::to_string_pretty(&Value::Object(config_root))
         .map_err(|_| "无法序列化 OpenCode opencode.json")?
         + "\n";
-    atomic_write(&config_path, rendered_config.as_bytes())?;
+    atomic_write_when(&config_path, rendered_config.as_bytes(), || {
+        checked_path(config_dir, CONFIG_FILE)?;
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -260,7 +270,10 @@ pub fn restore_opencode(config_dir: &Path, data_dir: &Path) -> Result<(), String
         let rendered = serde_json::to_string_pretty(&Value::Object(config_root))
             .map_err(|_| "无法序列化 OpenCode opencode.json")?
             + "\n";
-        atomic_write(&config_path, rendered.as_bytes())?;
+        atomic_write_when(&config_path, rendered.as_bytes(), || {
+            checked_path(config_dir, CONFIG_FILE)?;
+            Ok(())
+        })?;
     } else if config_source.is_some() {
         durable_remove(&config_path)?;
     }
@@ -283,7 +296,10 @@ pub fn restore_opencode(config_dir: &Path, data_dir: &Path) -> Result<(), String
             let rendered = serde_json::to_string_pretty(&Value::Object(auth_root))
                 .map_err(|_| "无法序列化 OpenCode auth.json")?
                 + "\n";
-            atomic_write_secret(&auth_path, rendered.as_bytes())?;
+            atomic_write_secret_when(&auth_path, rendered.as_bytes(), || {
+                checked_path(data_dir, AUTH_FILE)?;
+                Ok(())
+            })?;
         } else {
             durable_remove(&auth_path)?;
         }

@@ -1,3 +1,17 @@
 /target/
 /gen/
 /releases/
+
+# Local secrets & keys
+.env
+.env.*
+*.key
+*.pem
+*.pfx
+*.p12
+
+# Local working scratch notes
+findings.md
+progress.md
+task_plan.md
+

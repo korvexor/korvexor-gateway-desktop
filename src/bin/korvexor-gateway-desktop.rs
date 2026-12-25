@@ -260,20 +260,7 @@ fn bundled_executable() -> Option<std::path::PathBuf> {
         return None;
     }
     let directory = resolved.parent()?;
-    if machine_msi_directory().as_deref() == Some(directory) {
-        return Some(executable);
-    }
-
-    let root = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-    let allowed = [
-        root.join("Programs").join("Korvexor Gateway"),
-        root.join("Korvexor Gateway"),
-    ];
-    allowed
-        .into_iter()
-        .filter_map(|path| path.canonicalize().ok())
-        .any(|path| path == directory)
-        .then_some(executable)
+    (machine_msi_directory().as_deref() == Some(directory)).then_some(executable)
 }
 
 #[cfg(all(feature = "live", windows, not(debug_assertions)))]

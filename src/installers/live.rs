@@ -12,7 +12,7 @@ use reqwest::blocking::{Client as Http, Response};
 use reqwest::header::{CONTENT_RANGE, RANGE};
 use serde::Deserialize;
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -251,21 +251,34 @@ pub fn download_installer(
         use std::os::windows::fs::OpenOptionsExt;
         options.share_mode(1);
     }
-    let verify_file = options
+    let mut verify_file = options
         .open(&staged_download)
         .map_err(|_| "无法锁定已下载文件")?;
-    verify_installer_bytes(verify_file, &grant)?;
+    verify_installer_bytes(&mut verify_file, &grant)?;
 
     if is_zip {
-        let (msix_path, license_path) = extract_codex_bundle(
-            File::open(&staged_download).map_err(|_| "无法读取离线包")?,
-            staging.path(),
-        )?;
+        verify_file
+            .seek(SeekFrom::Start(0))
+            .map_err(|_| "无法读取离线包")?;
+        let (msix_path, license_path) = extract_codex_bundle(&mut verify_file, staging.path())?;
+        drop(verify_file);
         let _ = fs::remove_file(&staged_download);
+        let mut msix_options = File::options();
+        msix_options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            msix_options.share_mode(1);
+        }
+        let _msix_lock = msix_options
+            .open(&msix_path)
+            .map_err(|_| "无法锁定已解压的安装包")?;
         platform::verify_staged(&msix_path, Some(&license_path), product, arch, &grant)?;
+        drop(_msix_lock);
         write_codex_instructions(staging.path())?;
     } else {
         platform::verify_staged(&staged_download, None, product, arch, &grant)?;
+        drop(verify_file);
     }
     publish_staging(staging, &root, product, platform_name, arch, &grant)
 }

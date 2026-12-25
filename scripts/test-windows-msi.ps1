@@ -293,6 +293,13 @@ static class GatewayDataFixtures
         GatewayDataActions.RemoveData(unified, roaming, local, false, false);
         Check(!Directory.Exists(unified) && !Directory.Exists(roaming) && !Directory.Exists(local), "app-owned unified and legacy directories removed");
         Check(File.ReadAllText(config) == "# Previously tried Korvexor\nmodel = 'unrelated'", "Codex config unchanged");
+
+        string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        Check(GatewayInstallDirectory.IsSafe(Path.Combine(programFiles, "Korvexor Gateway")), "Program Files install dir allowed");
+        Check(GatewayInstallDirectory.IsSafe(Path.Combine(programFiles, "Korvexor Nested", "Sub", "Korvexor Gateway")), "nested Program Files install dir allowed");
+        Check(!GatewayInstallDirectory.IsSafe(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)), "user-writable LocalAppData rejected");
+        Check(!GatewayInstallDirectory.IsSafe(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Korvexor Gateway")), "child of user-writable LocalAppData rejected");
+        Check(!GatewayInstallDirectory.IsSafe(Path.Combine(Path.GetPathRoot(programFiles), "Korvexor Gateway")), "bare drive root child rejected");
         return 0;
     }
 
@@ -302,7 +309,7 @@ static class GatewayDataFixtures
     }
 }
 '@ | Set-Content -LiteralPath $runnerSource -Encoding utf8
-    & $csc /nologo "/out:$runner" "/reference:$dtf" /reference:System.Web.Extensions.dll $runnerSource (Join-Path $repo 'packaging/windows/gateway-data-actions.cs')
+    & $csc /nologo "/out:$runner" "/reference:$dtf" /reference:System.Web.Extensions.dll $runnerSource (Join-Path $repo 'packaging/windows/gateway-data-actions.cs') (Join-Path $repo 'packaging/windows/gateway-install-directory.cs')
     if ($LASTEXITCODE -ne 0) { throw 'Unable to compile isolated cleanup fixture.' }
     & $runner $testRoot
     if ($LASTEXITCODE -ne 0) { throw 'Isolated cleanup fixture failed.' }
@@ -351,15 +358,13 @@ try {
     $writableProfile = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) "Korvexor MSI unsafe $([Guid]::NewGuid())"
     $unsafeLog = Join-Path $testRoot 'writable-path.log'
     $result = Invoke-TestInstaller '/i' $unsafeLog $writableProfile
-    if ($result -ne 0) { throw "A user-selected local directory failed with $result. Log is in $unsafeLog." }
-    $null = Test-InstalledLinksAndRegistration $writableProfile
-    $result = Invoke-TestInstaller '/x' (Join-Path $testRoot 'user-path-uninstall.log')
-    if ($result -ne 0) { throw 'User-selected directory cleanup failed.' }
+    if ($result -ne 1603 -or (Test-Path -LiteralPath $markerKey) -or (Test-Path -LiteralPath $writableProfile)) {
+        throw "Expected user-writable profile directory to be rejected with 1603, got $result. Log is in $unsafeLog."
+    }
     $result = Invoke-TestInstaller '/i' (Join-Path $testRoot 'new-drive-directory.log') $secondaryDirectory
-    if ($result -ne 0) { throw "Creating missing directories on the selected local drive failed with $result." }
-    $null = Test-InstalledLinksAndRegistration $secondaryDirectory
-    $result = Invoke-TestInstaller '/x' (Join-Path $testRoot 'new-drive-directory-uninstall.log')
-    if ($result -ne 0) { throw 'Selected drive directory cleanup failed.' }
+    if ($result -ne 1603 -or (Test-Path -LiteralPath $markerKey) -or (Test-Path -LiteralPath $secondaryRoot)) {
+        throw "Expected non-admin-protected drive-root directory to be rejected with 1603, got $result."
+    }
     $junction = Join-Path $env:ProgramFiles "Korvexor MSI junction $([Guid]::NewGuid())"
     $junctionTarget = Join-Path $testRoot 'junction-target'
     New-Item -ItemType Directory -Path $junctionTarget | Out-Null

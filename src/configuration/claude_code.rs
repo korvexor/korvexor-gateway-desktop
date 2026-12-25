@@ -1,5 +1,5 @@
 use super::{
-    atomic_write, atomic_write_secret, checked_path, durable_remove, operation_lock, read,
+    atomic_write_secret_when, checked_path, durable_remove, operation_lock, read,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -58,9 +58,12 @@ fn read_journal(path: &Path) -> Result<Option<Journal>, String> {
         .transpose()
 }
 
-fn write_journal(path: &Path, journal: &Journal) -> Result<(), String> {
+fn write_journal(dir: &Path, path: &Path, journal: &Journal) -> Result<(), String> {
     let bytes = serde_json::to_vec(journal).map_err(|_| "无法记录 Claude Code 配置事务")?;
-    atomic_write_secret(path, &bytes)
+    atomic_write_secret_when(path, &bytes, || {
+        checked_path(dir, JOURNAL_FILE)?;
+        Ok(())
+    })
 }
 
 fn env_str<'a>(root: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, String> {
@@ -139,11 +142,14 @@ pub fn apply_claude_code(dir: &Path, gateway_root: &str, key: &str) -> Result<()
         Value::String(DEFAULT_API_TIMEOUT_MS.into()),
     );
 
-    write_journal(&journal_path, &journal)?;
+    write_journal(dir, &journal_path, &journal)?;
     let rendered =
         serde_json::to_string_pretty(&Value::Object(root)).map_err(|_| "无法序列化 Claude Code 配置")?
             + "\n";
-    atomic_write_secret(&config_path, rendered.as_bytes())?;
+    atomic_write_secret_when(&config_path, rendered.as_bytes(), || {
+        checked_path(dir, SETTINGS_FILE)?;
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -195,7 +201,10 @@ pub fn restore_claude_code(dir: &Path) -> Result<(), String> {
         let rendered = serde_json::to_string_pretty(&Value::Object(root))
             .map_err(|_| "无法序列化 Claude Code 配置")?
             + "\n";
-        atomic_write(&config_path, rendered.as_bytes())?;
+        atomic_write_secret_when(&config_path, rendered.as_bytes(), || {
+            checked_path(dir, SETTINGS_FILE)?;
+            Ok(())
+        })?;
     } else if source.is_some() {
         durable_remove(&config_path)?;
     }

@@ -13,7 +13,8 @@ use crate::desktop::updater::{
 };
 use crate::desktop::{Action, Client, Desktop, Status};
 use crate::ui::model::{ClientOperation, WEBSITE_URL};
-use std::path::PathBuf;
+use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, TryLockError, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -66,7 +67,6 @@ impl AppActivity {
     }
 }
 
-#[derive(Debug)]
 pub enum WorkerCommand {
     RefreshStatus,
     AutoRefresh {
@@ -154,6 +154,180 @@ pub enum WorkerCommand {
         client: Client,
     },
     OpenWebsite,
+}
+
+impl fmt::Debug for WorkerCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RefreshStatus => write!(f, "RefreshStatus"),
+            Self::AutoRefresh {
+                include_account,
+                account_epoch,
+            } => f
+                .debug_struct("AutoRefresh")
+                .field("include_account", include_account)
+                .field("account_epoch", account_epoch)
+                .finish(),
+            Self::OperateClient {
+                client,
+                operation,
+                key,
+            } => f
+                .debug_struct("OperateClient")
+                .field("client", client)
+                .field("operation", operation)
+                .field("key", &key.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+            Self::RefreshAccount { epoch } => f
+                .debug_struct("RefreshAccount")
+                .field("epoch", epoch)
+                .finish(),
+            Self::Register { email, .. } => f
+                .debug_struct("Register")
+                .field("email", email)
+                .field("password", &"[REDACTED]")
+                .finish(),
+            Self::VerifyEmail { email, .. } => f
+                .debug_struct("VerifyEmail")
+                .field("email", email)
+                .field("code", &"[REDACTED]")
+                .finish(),
+            Self::ResendCode { email } => {
+                f.debug_struct("ResendCode").field("email", email).finish()
+            }
+            Self::Login { email, .. } => f
+                .debug_struct("Login")
+                .field("email", email)
+                .field("password", &"[REDACTED]")
+                .finish(),
+            Self::StartOidcLogin => write!(f, "StartOidcLogin"),
+            Self::CancelOidcLogin => write!(f, "CancelOidcLogin"),
+            Self::RedeemCdk { .. } => f
+                .debug_struct("RedeemCdk")
+                .field("code", &"[REDACTED]")
+                .finish(),
+            Self::Logout => write!(f, "Logout"),
+            Self::AutoApply { client } => {
+                f.debug_struct("AutoApply").field("client", client).finish()
+            }
+            Self::RunAllDiagnostics => write!(f, "RunAllDiagnostics"),
+            Self::LoadCursorSetupKey => write!(f, "LoadCursorSetupKey"),
+            Self::OpenConfigDir { client } => f
+                .debug_struct("OpenConfigDir")
+                .field("client", client)
+                .finish(),
+            Self::LaunchClient { client } => f
+                .debug_struct("LaunchClient")
+                .field("client", client)
+                .finish(),
+            Self::HydrateInstallers => write!(f, "HydrateInstallers"),
+            Self::PrepareInstaller { client, key } => f
+                .debug_struct("PrepareInstaller")
+                .field("client", client)
+                .field("key", &key.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+            Self::CancelInstaller { client } => f
+                .debug_struct("CancelInstaller")
+                .field("client", client)
+                .finish(),
+            Self::OpenInstaller { client } => f
+                .debug_struct("OpenInstaller")
+                .field("client", client)
+                .finish(),
+            Self::LoadSettings => write!(f, "LoadSettings"),
+            Self::SaveSettings(settings) => {
+                f.debug_tuple("SaveSettings").field(settings).finish()
+            }
+            Self::SetLaunchOnStartup(enabled) => {
+                f.debug_tuple("SetLaunchOnStartup").field(enabled).finish()
+            }
+            Self::OpenSupportDir(dir) => f.debug_tuple("OpenSupportDir").field(dir).finish(),
+            Self::HydrateStagedUpdate => write!(f, "HydrateStagedUpdate"),
+            Self::CheckUpdate { manual } => f
+                .debug_struct("CheckUpdate")
+                .field("manual", manual)
+                .finish(),
+            Self::DownloadUpdate { update } => f
+                .debug_struct("DownloadUpdate")
+                .field("version", &update.version)
+                .finish(),
+            Self::CancelUpdateDownload => write!(f, "CancelUpdateDownload"),
+            Self::ApplyStagedUpdate { version } => f
+                .debug_struct("ApplyStagedUpdate")
+                .field("version", version)
+                .finish(),
+            Self::SkipUpdateVersion(version) => {
+                f.debug_tuple("SkipUpdateVersion").field(version).finish()
+            }
+            Self::InstallUpdate { version } => f
+                .debug_struct("InstallUpdate")
+                .field("version", version)
+                .finish(),
+            Self::CancelUpdate => write!(f, "CancelUpdate"),
+            Self::OpenAccountLink { url } => {
+                f.debug_struct("OpenAccountLink").field("url", url).finish()
+            }
+            Self::OpenPurchaseLink { url } => f
+                .debug_struct("OpenPurchaseLink")
+                .field("url", url)
+                .finish(),
+            Self::OpenDownload { client } => f
+                .debug_struct("OpenDownload")
+                .field("client", client)
+                .finish(),
+            Self::OpenWebsite => write!(f, "OpenWebsite"),
+        }
+    }
+}
+
+fn is_plain_real_dir(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn open_verified_directory(target: &Path, err_msg: &str) -> Result<(), String> {
+    if !is_plain_real_dir(target) {
+        return Err(err_msg.to_string());
+    }
+    #[cfg(windows)]
+    {
+        let explorer = paths::system_windows_dir()
+            .map_err(|_| err_msg.to_string())?
+            .join("explorer.exe");
+        std::process::Command::new(explorer)
+            .arg(target)
+            .spawn()
+            .map(|_| ())
+            .map_err(|_| err_msg.to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if target.extension().and_then(|e| e.to_str()) == Some("app") {
+            return Err(err_msg.to_string());
+        }
+        std::process::Command::new("/usr/bin/open")
+            .args(["-a", "Finder"])
+            .arg(target)
+            .spawn()
+            .map(|_| ())
+            .map_err(|_| err_msg.to_string())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        open::that_detached(target).map_err(|_| err_msg.to_string())
+    }
 }
 
 pub enum AppEvent {
@@ -719,13 +893,12 @@ impl Worker {
                         .map_err(|_| "桌面服务不可用".to_string())
                         .and_then(|d| d.config_dir_for_client(client))
                         .and_then(|dir| {
-                            let target = if dir.exists() {
+                            let target = if is_plain_real_dir(&dir) {
                                 dir
                             } else {
                                 dir.parent().unwrap_or(&dir).to_path_buf()
                             };
-                            open::that_detached(&target)
-                                .map_err(|_| "无法打开配置目录".to_string())
+                            open_verified_directory(&target, "无法打开配置目录")
                         });
                     Self::emit(
                         &tx,
@@ -958,14 +1131,14 @@ impl Worker {
                     let open_dir = |subdir: Result<PathBuf, String>, err_msg: &str| {
                         let root = paths::data_root_dir().ok();
                         subdir.and_then(|path| {
-                            let target = if path.exists() {
+                            let target = if is_plain_real_dir(&path) {
                                 path
-                            } else if let Some(root) = root.filter(|r| r.exists()) {
+                            } else if let Some(root) = root.filter(|r| is_plain_real_dir(r)) {
                                 root
                             } else {
                                 path.parent().unwrap_or(&path).to_path_buf()
                             };
-                            open::that_detached(&target).map_err(|_| err_msg.to_string())
+                            open_verified_directory(&target, err_msg)
                         })
                     };
                     let result = match dir {
@@ -1284,5 +1457,40 @@ mod tests {
             _ => panic!("expected AutoRefreshCompleted event"),
         }
         assert!(!worker.in_progress());
+    }
+
+    #[test]
+    fn worker_command_debug_redacts_secrets_and_open_verified_dir_rejects_files() {
+        let login = WorkerCommand::Login {
+            email: "alice@example.com".into(),
+            password: "SuperSecretPassword!".into(),
+        };
+        let login_dbg = format!("{login:?}");
+        assert!(login_dbg.contains("alice@example.com"));
+        assert!(!login_dbg.contains("SuperSecretPassword!"));
+        assert!(login_dbg.contains("[REDACTED]"));
+
+        let redeem = WorkerCommand::RedeemCdk {
+            code: "KXV-SECRET-CODE-9999".into(),
+        };
+        let redeem_dbg = format!("{redeem:?}");
+        assert!(!redeem_dbg.contains("KXV-SECRET-CODE-9999"));
+        assert!(redeem_dbg.contains("[REDACTED]"));
+
+        let operate = WorkerCommand::OperateClient {
+            client: Client::Codex,
+            operation: ClientOperation::Apply,
+            key: Some("kvx_secret_key_12345".into()),
+        };
+        let op_dbg = format!("{operate:?}");
+        assert!(!op_dbg.contains("kvx_secret_key_12345"));
+        assert!(op_dbg.contains("[REDACTED]"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("evil.exe");
+        std::fs::write(&file_path, b"not-a-dir").unwrap();
+        assert!(!is_plain_real_dir(&file_path));
+        assert!(open_verified_directory(&file_path, "denied").is_err());
+        assert!(is_plain_real_dir(dir.path()));
     }
 }

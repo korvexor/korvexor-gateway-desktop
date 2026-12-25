@@ -1,4 +1,5 @@
 use super::Client;
+use super::paths;
 use crate::process_output::bounded_output;
 use std::ffi::OsStr;
 use std::fs;
@@ -248,21 +249,51 @@ fn extract_semver(raw: &str) -> Option<String> {
     None
 }
 
-fn run_cli_version(executable: &Path) -> Option<String> {
+fn has_unsafe_cmd_metacharacters(path: &Path) -> bool {
+    let Some(text) = path.to_str() else {
+        return true;
+    };
+    text.chars().any(|c| {
+        matches!(
+            c,
+            '&' | '|' | '^' | '%' | '!' | '<' | '>' | ';' | '"' | '\r' | '\n'
+        )
+    })
+}
+
+fn read_npm_shim_package_version(executable: &Path, package_rel_paths: &[&str]) -> Option<String> {
+    let dir = executable.parent()?;
+    for rel in package_rel_paths {
+        let candidate = dir.join("node_modules").join(rel).join("package.json");
+        if let Some(version) = read_package_json_version(&candidate) {
+            return Some(version);
+        }
+    }
+    None
+}
+
+fn run_cli_version(executable: &Path, npm_package_rel_paths: &[&str]) -> Option<String> {
     let ext = executable
         .extension()
         .and_then(OsStr::to_str)
         .unwrap_or("")
         .to_ascii_lowercase();
+    if ext == "ps1" {
+        // Never invoke `.ps1` scripts (especially with `-ExecutionPolicy Bypass`) during polling.
+        return None;
+    }
+    if (ext == "cmd" || ext == "bat")
+        && let Some(version) = read_npm_shim_package_version(executable, npm_package_rel_paths)
+    {
+        return Some(version);
+    }
     let mut cmd = if ext == "cmd" || ext == "bat" {
-        let mut c = Command::new("cmd.exe");
-        c.args(["/C"]).arg(executable).arg("--version");
-        c
-    } else if ext == "ps1" {
-        let mut c = Command::new("powershell.exe");
-        c.args(["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-            .arg(executable)
-            .arg("--version");
+        if has_unsafe_cmd_metacharacters(executable) {
+            return None;
+        }
+        let cmd_exe = paths::system_windows_dir().ok()?.join(r"System32\cmd.exe");
+        let mut c = Command::new(cmd_exe);
+        c.args(["/D", "/C"]).arg(executable).arg("--version");
         c
     } else {
         let mut c = Command::new(executable);
@@ -330,7 +361,7 @@ fn find_opencode_desktop_exe(home: &Path) -> Option<PathBuf> {
 }
 
 fn find_opencode_cli(home: &Path) -> Option<PathBuf> {
-    if let Some(found) = find_on_path(&["opencode.exe", "opencode.cmd", "opencode.ps1"]) {
+    if let Some(found) = find_on_path(&["opencode.exe", "opencode.cmd"]) {
         return Some(found);
     }
     let roaming = env_dir("APPDATA").unwrap_or_else(|| home.join("AppData").join("Roaming"));
@@ -356,8 +387,8 @@ fn find_claude_code_cli(home: &Path) -> Option<PathBuf> {
 }
 
 fn run_restart(client: Client) -> Result<(), String> {
-    let windows = std::env::var_os("SystemRoot").ok_or("无法定位 Windows 系统目录")?;
-    let powershell = PathBuf::from(windows).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let windows = paths::system_windows_dir()?;
+    let powershell = windows.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     let mut command = Command::new(powershell);
     command
         .args([
@@ -433,7 +464,7 @@ pub(super) fn detect(home: &Path, client: Client) -> Result<Detection, String> {
                     npm.is_file().then_some(npm)
                 });
             if let Some(bin) = cli {
-                let version = run_cli_version(&bin).unwrap_or_else(|| "CLI".into());
+                let version = run_cli_version(&bin, &["@openai/codex"]).unwrap_or_else(|| "CLI".into());
                 return Ok(Detection {
                     version,
                     desktop_app_installed: false,
@@ -450,7 +481,8 @@ pub(super) fn detect(home: &Path, client: Client) -> Result<Detection, String> {
         }
         Client::ClaudeCode => {
             let bin = find_claude_code_cli(home).ok_or_else(|| "未检测到 Claude Code CLI".to_string())?;
-            let version = run_cli_version(&bin).unwrap_or_else(|| "CLI".into());
+            let version =
+                run_cli_version(&bin, &["@anthropic-ai/claude-code"]).unwrap_or_else(|| "CLI".into());
             Ok(Detection {
                 version,
                 desktop_app_installed: false,
@@ -471,7 +503,8 @@ pub(super) fn detect(home: &Path, client: Client) -> Result<Detection, String> {
             let cli = find_opencode_cli(home);
             let desktop = find_opencode_desktop_exe(home);
             if let Some(bin) = cli {
-                let version = run_cli_version(&bin).unwrap_or_else(|| "CLI".into());
+                let version = run_cli_version(&bin, &["opencode-ai", "opencode"])
+                    .unwrap_or_else(|| "CLI".into());
                 return Ok(Detection {
                     version,
                     desktop_app_installed: desktop.is_some(),
@@ -591,5 +624,50 @@ mod tests {
         assert_eq!(extract_semver("2.1.354 (Claude Code)"), Some("2.1.354".into()));
         assert_eq!(extract_semver("v1.15.13"), Some("1.15.13".into()));
         assert_eq!(extract_semver("no version here"), None);
+    }
+
+    #[test]
+    fn rejects_cmd_metacharacters_and_ps1_execution_and_reads_npm_package_json() {
+        assert!(!has_unsafe_cmd_metacharacters(Path::new(
+            r"C:\Users\Alice\AppData\Roaming\npm\codex.cmd"
+        )));
+        assert!(!has_unsafe_cmd_metacharacters(Path::new(
+            r"C:\Program Files (x86)\Tool\codex.cmd"
+        )));
+        for bad in [
+            r"C:\tmp\a&calc\codex.cmd",
+            r"C:\tmp\a|calc\codex.cmd",
+            r"C:\tmp\a^b\codex.cmd",
+            r"C:\tmp\%TEMP%\codex.cmd",
+            r"C:\tmp\a!b!\codex.cmd",
+            r"C:\tmp\a<b\codex.cmd",
+            r"C:\tmp\a>b\codex.cmd",
+            r"C:\tmp\a;b\codex.cmd",
+            "C:\\tmp\\a\nb\\codex.cmd",
+        ] {
+            assert!(
+                has_unsafe_cmd_metacharacters(Path::new(bad)),
+                "must reject unsafe cmd path: {bad}"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ps1 = dir.path().join("opencode.ps1");
+        fs::write(&ps1, "Write-Output '1.2.3'").unwrap();
+        assert_eq!(run_cli_version(&ps1, &[]), None);
+
+        let pkg_dir = dir
+            .path()
+            .join("node_modules")
+            .join("@anthropic-ai")
+            .join("claude-code");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(pkg_dir.join("package.json"), r#"{"version":"2.1.99"}"#).unwrap();
+        let shim = dir.path().join("claude.cmd");
+        fs::write(&shim, "@echo off\r\nexit /b 1\r\n").unwrap();
+        assert_eq!(
+            run_cli_version(&shim, &["@anthropic-ai/claude-code"]).as_deref(),
+            Some("2.1.99")
+        );
     }
 }

@@ -898,6 +898,8 @@ fn oidc_session_resolves_email_via_userinfo_and_refreshes_via_oauth_token_not_v1
                 plan_display_name: Some("Pro 专业版".into()),
                 code_prefix: Some("KVX-TEST".into()),
                 target_tier: Some("pro".into()),
+                trial_tokens_granted: None,
+                trial_grant_skipped_reason: None,
             })));
         s.summary_responses.push_back(Ok(SummaryFetch::Ok(
             trial_summary("oidc-user@korvexor.cn", false),

@@ -1,13 +1,12 @@
 use crate::configuration::atomic_write;
 use crate::desktop::Desktop;
 use crate::desktop::installer_jobs::InstallerJobs;
-use crate::desktop::update_policy;
-#[cfg(all(
-    feature = "live",
-    any(windows, target_os = "macos"),
-    not(debug_assertions)
+#[cfg(any(
+    windows,
+    all(feature = "live", target_os = "macos", not(debug_assertions))
 ))]
 use crate::desktop::paths;
+use crate::desktop::update_policy;
 #[cfg(all(feature = "live", any(windows, target_os = "macos")))]
 use crate::installers::transfer::{CANCELLED_ERROR, sleep_interruptible};
 #[cfg(all(feature = "live", any(windows, target_os = "macos")))]
@@ -165,6 +164,7 @@ pub struct WindowsHandoff {
     pub staging_dir: PathBuf,
     pub log_path: Option<PathBuf>,
     pub executable: PathBuf,
+    pub sha256: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -223,6 +223,28 @@ pub fn extract_signed_version(trusted_comment: &str) -> Option<&str> {
         }
     }
     found
+}
+
+/// Extract the signed filename token (`file:<filename>`) from a minisign trusted comment.
+///
+/// Splits strictly on `'\t'` and rejects empty or duplicate `file:` tokens so signed artifacts
+/// for another architecture or platform cannot be substituted.
+pub fn extract_signed_file(trusted_comment: &str) -> Option<&str> {
+    let mut found = None;
+    for token in trusted_comment.split('\t') {
+        if let Some(file) = token.strip_prefix("file:") {
+            if file.is_empty() || found.is_some() {
+                return None;
+            }
+            found = Some(file);
+        }
+    }
+    found
+}
+
+pub fn expected_artifact_filename(version: &str, os: &str, arch: &str) -> Option<String> {
+    let suffix = update_policy::platform_artifact(os, arch)?;
+    Some(format!("korvexor-gateway-desktop-{version}-{suffix}"))
 }
 
 #[derive(Deserialize)]
@@ -320,9 +342,14 @@ pub fn parse_manifest_for_platform(
     let notes = manifest
         .notes
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+        .map(|raw| {
+            raw.chars()
+                .filter(|&c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+                .take(4096)
+                .collect::<String>()
+        })
+        .map(|cleaned| cleaned.trim().to_owned())
+        .filter(|s| !s.is_empty());
     let pub_date = manifest
         .pub_date
         .as_deref()
@@ -569,8 +596,33 @@ impl UpdateChannel {
         payload: &[u8],
         signature_raw: &str,
         expected_version: &str,
+        expected_file: &str,
     ) -> Result<(), String> {
-        verify_signature_with_key(&self.pubkey, payload, signature_raw, expected_version)
+        verify_signature_with_key(
+            &self.pubkey,
+            payload,
+            signature_raw,
+            expected_version,
+            expected_file,
+        )
+    }
+
+    pub fn verify_bytes_signature(
+        &self,
+        payload: &[u8],
+        signature_raw: &str,
+        expected_version: &str,
+        expected_file: &str,
+        expected_sha256: Option<&str>,
+    ) -> Result<(String, u64), String> {
+        verify_bytes_with_key(
+            &self.pubkey,
+            payload,
+            signature_raw,
+            expected_version,
+            expected_file,
+            expected_sha256,
+        )
     }
 
     pub fn verify_file_signature(
@@ -578,6 +630,7 @@ impl UpdateChannel {
         path: &Path,
         signature_raw: &str,
         expected_version: &str,
+        expected_file: &str,
         expected_sha256: Option<&str>,
     ) -> Result<(String, u64), String> {
         verify_file_streaming_with_key(
@@ -585,6 +638,7 @@ impl UpdateChannel {
             path,
             signature_raw,
             expected_version,
+            expected_file,
             expected_sha256,
         )
     }
@@ -623,22 +677,68 @@ pub fn parse_signature(raw: &str) -> Result<Signature, String> {
 }
 
 #[cfg(all(feature = "live", any(windows, target_os = "macos")))]
+fn verify_trusted_comment(
+    signature: &Signature,
+    expected_version: &str,
+    expected_file: &str,
+) -> Result<(), String> {
+    let comment = signature.trusted_comment();
+    let signed_version = extract_signed_version(comment).ok_or(SIGNATURE_VERIFY_ERROR)?;
+    if signed_version != expected_version {
+        return Err(SIGNATURE_VERIFY_ERROR.into());
+    }
+    let signed_file = extract_signed_file(comment).ok_or(SIGNATURE_VERIFY_ERROR)?;
+    if signed_file != expected_file {
+        return Err(SIGNATURE_VERIFY_ERROR.into());
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "live", any(windows, target_os = "macos")))]
 fn verify_signature_with_key(
     pubkey: &PublicKey,
     payload: &[u8],
     signature_raw: &str,
     expected_version: &str,
+    expected_file: &str,
 ) -> Result<(), String> {
     let signature = parse_signature(signature_raw)?;
     pubkey
         .verify(payload, &signature, false)
         .map_err(|_| SIGNATURE_VERIFY_ERROR)?;
-    let signed_version =
-        extract_signed_version(signature.trusted_comment()).ok_or(SIGNATURE_VERIFY_ERROR)?;
-    if signed_version != expected_version {
+    verify_trusted_comment(&signature, expected_version, expected_file)
+}
+
+#[cfg(all(feature = "live", any(windows, target_os = "macos")))]
+fn verify_bytes_with_key(
+    pubkey: &PublicKey,
+    payload: &[u8],
+    signature_raw: &str,
+    expected_version: &str,
+    expected_file: &str,
+    expected_sha256: Option<&str>,
+) -> Result<(String, u64), String> {
+    let len = payload.len() as u64;
+    if len == 0 {
         return Err(SIGNATURE_VERIFY_ERROR.into());
     }
-    Ok(())
+    if len > MAX_UPDATE_BYTES {
+        return Err("更新包长度超出安全上限".into());
+    }
+    verify_signature_with_key(
+        pubkey,
+        payload,
+        signature_raw,
+        expected_version,
+        expected_file,
+    )?;
+    let digest = format_hex_lower(&Sha256::digest(payload));
+    if let Some(expected) = expected_sha256
+        && digest != expected.trim().to_ascii_lowercase()
+    {
+        return Err("更新包 SHA-256 校验失败，已停止更新".into());
+    }
+    Ok((digest, len))
 }
 
 #[cfg(all(feature = "live", any(windows, target_os = "macos")))]
@@ -647,9 +747,10 @@ pub fn verify_update_signature(
     payload: &[u8],
     signature_raw: &str,
     expected_version: &str,
+    expected_file: &str,
 ) -> Result<(), String> {
     let pubkey = parse_public_key(pubkey_raw)?;
-    verify_signature_with_key(&pubkey, payload, signature_raw, expected_version)
+    verify_signature_with_key(&pubkey, payload, signature_raw, expected_version, expected_file)
 }
 
 fn format_hex_lower(bytes: &[u8]) -> String {
@@ -695,32 +796,25 @@ pub fn compute_file_sha256_streaming(path: &Path) -> Result<(String, u64), Strin
 }
 
 #[cfg(all(feature = "live", any(windows, target_os = "macos")))]
-fn verify_file_streaming_with_key(
+fn verify_reader_streaming_with_key<R: Read, W: io::Write>(
     pubkey: &PublicKey,
-    path: &Path,
+    mut reader: R,
+    mut sink: Option<&mut W>,
     signature_raw: &str,
     expected_version: &str,
+    expected_file: &str,
     expected_sha256: Option<&str>,
 ) -> Result<(String, u64), String> {
-    let meta = fs::symlink_metadata(path).map_err(|_| SIGNATURE_VERIFY_ERROR)?;
-    if !meta.is_file() || meta.file_type().is_symlink() {
-        return Err(SIGNATURE_VERIFY_ERROR.into());
-    }
     let signature = parse_signature(signature_raw)?;
-    let signed_version =
-        extract_signed_version(signature.trusted_comment()).ok_or(SIGNATURE_VERIFY_ERROR)?;
-    if signed_version != expected_version {
-        return Err(SIGNATURE_VERIFY_ERROR.into());
-    }
+    verify_trusted_comment(&signature, expected_version, expected_file)?;
     let mut verifier = pubkey
         .verify_stream(&signature)
         .map_err(|_| SIGNATURE_VERIFY_ERROR)?;
-    let mut file = fs::File::open(path).map_err(|_| SIGNATURE_VERIFY_ERROR)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; STREAM_READ_BUFFER_BYTES];
     let mut total = 0u64;
     loop {
-        match file.read(&mut buf) {
+        match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 total = total
@@ -731,6 +825,11 @@ fn verify_file_streaming_with_key(
                 }
                 hasher.update(&buf[..n]);
                 verifier.update(&buf[..n]);
+                if let Some(writer) = sink.as_deref_mut() {
+                    writer
+                        .write_all(&buf[..n])
+                        .map_err(|_| "无法安装桌面工具更新，请关闭其他实例后重试".to_string())?;
+                }
             }
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(_) => return Err(SIGNATURE_VERIFY_ERROR.into()),
@@ -750,15 +849,48 @@ fn verify_file_streaming_with_key(
 }
 
 #[cfg(all(feature = "live", any(windows, target_os = "macos")))]
+fn verify_file_streaming_with_key(
+    pubkey: &PublicKey,
+    path: &Path,
+    signature_raw: &str,
+    expected_version: &str,
+    expected_file: &str,
+    expected_sha256: Option<&str>,
+) -> Result<(String, u64), String> {
+    let meta = fs::symlink_metadata(path).map_err(|_| SIGNATURE_VERIFY_ERROR)?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err(SIGNATURE_VERIFY_ERROR.into());
+    }
+    let file = fs::File::open(path).map_err(|_| SIGNATURE_VERIFY_ERROR)?;
+    verify_reader_streaming_with_key::<_, io::Sink>(
+        pubkey,
+        file,
+        None,
+        signature_raw,
+        expected_version,
+        expected_file,
+        expected_sha256,
+    )
+}
+
+#[cfg(all(feature = "live", any(windows, target_os = "macos")))]
 pub fn verify_update_file_signature(
     pubkey_raw: &str,
     path: &Path,
     signature_raw: &str,
     expected_version: &str,
+    expected_file: &str,
     expected_sha256: Option<&str>,
 ) -> Result<(String, u64), String> {
     let pubkey = parse_public_key(pubkey_raw)?;
-    verify_file_streaming_with_key(&pubkey, path, signature_raw, expected_version, expected_sha256)
+    verify_file_streaming_with_key(
+        &pubkey,
+        path,
+        signature_raw,
+        expected_version,
+        expected_file,
+        expected_sha256,
+    )
 }
 
 /// Normalizes a Windows `Internet Settings\ProxyServer` string (single endpoint or
@@ -1730,12 +1862,19 @@ fn machine_msi_directory() -> Option<PathBuf> {
 }
 
 #[cfg(any(test, all(feature = "live", windows, not(debug_assertions))))]
-fn stage_windows_msi_from_file(
+#[cfg(all(feature = "live", windows))]
+fn verify_and_stage_windows_msi_from_handle(
+    pubkey: &PublicKey,
     base_temp_dir: &Path,
     version: &str,
+    expected_file: &str,
+    signature_raw: &str,
+    expected_sha256: &str,
     source_path: &Path,
-) -> Result<(tempfile::TempDir, PathBuf), String> {
-    if !is_safe_version_dir_name(version) {
+) -> Result<(tempfile::TempDir, PathBuf, String), String> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    if !is_safe_version_dir_name(version) || !is_valid_sha256_hex(expected_sha256) {
         return Err("更新包校验失败，已停止更新".into());
     }
     if !is_real_absolute_dir(base_temp_dir) {
@@ -1747,16 +1886,33 @@ fn stage_windows_msi_from_file(
         return Err("更新包校验失败，已停止更新".into());
     }
 
+    // Open the staged MSI once with FILE_SHARE_READ only so no concurrent process can
+    // write/rename it while we simultaneously verify Ed25519 + SHA-256 and stage a copy.
+    let reader = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(source_path)
+        .map_err(|_| "更新包校验失败，已停止更新".to_string())?;
+
     let staging_dir = tempfile::Builder::new()
         .prefix("korvexor-gateway-update-")
         .tempdir_in(base_temp_dir)
         .map_err(|_| "无法安装桌面工具更新，请关闭其他实例后重试")?;
     let mut staged = tempfile::NamedTempFile::new_in(staging_dir.path())
         .map_err(|_| "无法安装桌面工具更新，请关闭其他实例后重试")?;
-    let mut reader = fs::File::open(source_path)
-        .map_err(|_| "更新包校验失败，已停止更新".to_string())?;
-    io::copy(&mut reader, staged.as_file_mut())
-        .and_then(|_| staged.as_file().sync_all())
+
+    let (digest, _) = verify_reader_streaming_with_key(
+        pubkey,
+        reader,
+        Some(staged.as_file_mut()),
+        signature_raw,
+        version,
+        expected_file,
+        Some(expected_sha256),
+    )?;
+    staged
+        .as_file()
+        .sync_all()
         .map_err(|_| "无法安装桌面工具更新，请关闭其他实例后重试")?;
 
     let target = staging_dir
@@ -1768,7 +1924,7 @@ fn stage_windows_msi_from_file(
     staged
         .persist_noclobber(&target)
         .map_err(|_| "无法安装桌面工具更新，请关闭其他实例后重试")?;
-    Ok((staging_dir, target))
+    Ok((staging_dir, target, digest))
 }
 
 #[cfg(windows)]
@@ -1780,22 +1936,47 @@ if ($parentPid -gt 0) {
     Wait-Process -Id $parentPid -Timeout 15 -ErrorAction SilentlyContinue
 }
 $msi = $env:KORVEXOR_UPDATE_MSI
+$expectedSha = $env:KORVEXOR_UPDATE_SHA256
 $stageDir = $env:KORVEXOR_UPDATE_STAGE_DIR
 $logPath = $env:KORVEXOR_UPDATE_LOG
 $exePath = $env:KORVEXOR_UPDATE_EXE
-$msiexec = Join-Path $env:SystemRoot 'System32\msiexec.exe'
-$args = @('/i', ('"' + $msi + '"'), '/passive', 'REBOOT=ReallySuppress')
-if ($logPath) {
-    $args += @('/L*V!', ('"' + $logPath + '"'))
-}
+$systemDir = [Environment]::GetFolderPath('System')
+$msiexec = Join-Path $systemDir 'msiexec.exe'
 $exitCode = 1603
+$msiStream = $null
 try {
+    if ([string]::IsNullOrWhiteSpace($msi) -or [string]::IsNullOrWhiteSpace($expectedSha) -or ($expectedSha -notmatch '^[0-9a-fA-F]{64}$')) {
+        throw 'Invalid update handoff parameters'
+    }
+    # Hold FileShare.Read lock across SHA-256 verification and msiexec execution so no
+    # medium-integrity process can modify or rename the MSI before elevation reads it.
+    $msiStream = [IO.FileStream]::new($msi, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hashBytes = $sha.ComputeHash($msiStream)
+        $actualSha = ([BitConverter]::ToString($hashBytes)).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+    if ($actualSha -ne $expectedSha.ToLowerInvariant()) {
+        throw 'Update MSI SHA-256 verification failed'
+    }
+    $args = @('/i', ('"' + $msi + '"'), '/passive', 'REBOOT=ReallySuppress')
+    if ($logPath) {
+        $args += @('/L*V!', ('"' + $logPath + '"'))
+    }
     $proc = Start-Process -FilePath $msiexec -ArgumentList $args -PassThru -Wait -ErrorAction Stop
     if ($null -ne $proc) {
         $exitCode = $proc.ExitCode
     }
 } catch {
-    $exitCode = 1223
+    if ($exitCode -eq 1603 -and $_.Exception.Message -eq 'The operation was canceled by the user') {
+        $exitCode = 1223
+    }
+} finally {
+    if ($null -ne $msiStream) {
+        $msiStream.Dispose()
+    }
 }
 if ($stageDir -and (Test-Path -LiteralPath $stageDir)) {
     Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -1806,8 +1987,10 @@ if (($exitCode -in @(0, 3010, 1602, 1223)) -and $exePath -and (Test-Path -Litera
 "#;
 
 /// Spawns a detached, non-elevated Windows helper that waits for this process to exit,
-/// runs `msiexec /i <staged_msi> /passive REBOOT=ReallySuppress`, cleans up the temp staging dir,
-/// and relaunches `korvexor-gateway-desktop.exe` on success (`0`/`3010`) or UAC cancel (`1602`/`1223`).
+/// locks the staged MSI with `FileShare.Read`, verifies its SHA-256 on the locked stream,
+/// runs `msiexec /i <staged_msi> /passive REBOOT=ReallySuppress` while keeping the handle locked,
+/// cleans up the temp staging dir, and relaunches `korvexor-gateway-desktop.exe` on success
+/// (`0`/`3010`) or UAC cancel (`1602`/`1223`).
 #[cfg(windows)]
 pub fn launch_windows_installer_handoff(handoff: &WindowsHandoff) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
@@ -1815,12 +1998,11 @@ pub fn launch_windows_installer_handoff(handoff: &WindowsHandoff) -> Result<(), 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
 
-    let system_root = std::env::var_os("SystemRoot")
-        .ok_or("无法安装桌面工具更新，请关闭其他实例后重试")?;
-    let system_root_path = PathBuf::from(&system_root);
-    if !system_root_path.is_absolute() {
-        return Err("无法安装桌面工具更新，请关闭其他实例后重试".into());
+    if !is_valid_sha256_hex(&handoff.sha256) {
+        return Err("更新包校验失败，已停止更新".into());
     }
+    let system_root_path = paths::system_windows_dir()
+        .map_err(|_| "无法安装桌面工具更新，请关闭其他实例后重试".to_string())?;
     let powershell = system_root_path.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     let mut command = std::process::Command::new(powershell);
     command
@@ -1835,6 +2017,7 @@ pub fn launch_windows_installer_handoff(handoff: &WindowsHandoff) -> Result<(), 
         ])
         .env("KORVEXOR_UPDATE_PARENT_PID", std::process::id().to_string())
         .env("KORVEXOR_UPDATE_MSI", &handoff.msi_path)
+        .env("KORVEXOR_UPDATE_SHA256", &handoff.sha256)
         .env("KORVEXOR_UPDATE_STAGE_DIR", &handoff.staging_dir)
         .env("KORVEXOR_UPDATE_EXE", &handoff.executable)
         .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
@@ -1850,17 +2033,28 @@ pub fn launch_windows_installer_handoff(handoff: &WindowsHandoff) -> Result<(), 
 }
 
 #[cfg(all(feature = "live", windows, not(debug_assertions)))]
-fn prepare_windows_handoff_from_file(
+fn prepare_windows_handoff_verified_from_file(
+    channel: &UpdateChannel,
     installed_executable: &Path,
     version: &str,
-    verified_file: &Path,
+    expected_file: &str,
+    signature_raw: &str,
+    expected_sha256: &str,
+    source_path: &Path,
 ) -> Result<InstallOutcome, String> {
     let base_temp = resolve_windows_temp_base(
         paths::app_local_data_dir().ok().as_deref(),
         std::env::temp_dir(),
     )?;
-    let (staging_dir, msi_path) =
-        stage_windows_msi_from_file(&base_temp, version, verified_file)?;
+    let (staging_dir, msi_path, verified_sha256) = verify_and_stage_windows_msi_from_handle(
+        &channel.pubkey,
+        &base_temp,
+        version,
+        expected_file,
+        signature_raw,
+        expected_sha256,
+        source_path,
+    )?;
     let log_path = windows_update_log_path();
     let staging_path = staging_dir.keep();
     Ok(InstallOutcome::WindowsInstallerHandoff(WindowsHandoff {
@@ -1868,6 +2062,7 @@ fn prepare_windows_handoff_from_file(
         staging_dir: staging_path,
         log_path,
         executable: installed_executable.to_path_buf(),
+        sha256: verified_sha256,
     }))
 }
 
@@ -1881,6 +2076,7 @@ fn install_verified_bytes(
         paths::app_local_data_dir().ok().as_deref(),
         std::env::temp_dir(),
     )?;
+    let sha256 = format_hex_lower(&Sha256::digest(bytes));
     let (staging_dir, msi_path) = stage_windows_msi(&base_temp, &update.version, bytes)?;
     if !msi_path.is_absolute() {
         return Err("无法安装桌面工具更新，请关闭其他实例后重试".into());
@@ -1892,6 +2088,7 @@ fn install_verified_bytes(
         staging_dir: staging_path,
         log_path,
         executable: installed_executable.to_path_buf(),
+        sha256,
     }))
 }
 
@@ -2340,11 +2537,21 @@ impl UpdateRuntime {
             verified_installed_executable(installed_executable)?;
             let staging_root = paths::updates_staging_dir().ok()?;
             hydrate_staged_update_in_dir(&staging_root, current_version, |staged| {
+                let expected_file = expected_artifact_filename(
+                    &staged.version,
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                )
+                .ok_or_else(|| UNAVAILABLE.to_string())?;
+                if staged.filename != expected_file {
+                    return Err(SIGNATURE_VERIFY_ERROR.into());
+                }
                 channel
                     .verify_file_signature(
                         &staged.staged_path,
                         &staged.signature,
                         &staged.version,
+                        &expected_file,
                         Some(&staged.sha256),
                     )
                     .map(|_| ())
@@ -2476,6 +2683,7 @@ impl UpdateRuntime {
                 &part_path,
                 &expected_update.signature,
                 &expected_update.version,
+                &filename,
                 expected_update.sha256.as_deref(),
             ) {
                 Ok(pair) => pair,
@@ -2574,28 +2782,53 @@ impl UpdateRuntime {
                 return Err("更新包校验失败，已停止更新".into());
             }
 
-            // TOCTOU defense: re-verify SHA-256 + minisign Ed25519 signature right before install.
-            channel.verify_file_signature(
-                &file_path,
-                &staged.signature,
-                &staged.version,
-                Some(&staged.sha256),
-            )?;
-
-            installers.ensure_update_safe()?;
-            {
-                let desktop = desktop.lock().map_err(|_| "桌面服务不可用")?;
-                desktop.ensure_update_safe()?;
-            }
-
             #[cfg(windows)]
             {
-                prepare_windows_handoff_from_file(&executable, &staged.version, &file_path)
+                installers.ensure_update_safe()?;
+                {
+                    let desktop = desktop.lock().map_err(|_| "桌面服务不可用")?;
+                    desktop.ensure_update_safe()?;
+                }
+                // TOCTOU defense: verify Ed25519 (version + file) + SHA-256 and copy to the
+                // handoff staging dir from the SAME locked file handle (zero path reopen).
+                prepare_windows_handoff_verified_from_file(
+                    &channel,
+                    &executable,
+                    &staged.version,
+                    &expected_filename,
+                    &staged.signature,
+                    &staged.sha256,
+                    &file_path,
+                )
             }
             #[cfg(target_os = "macos")]
             {
-                let bytes = fs::read(&file_path)
+                // TOCTOU defense: read bounded bytes once from a single open handle, then verify
+                // Ed25519 (version + file) + SHA-256 and extract directly from `&bytes`.
+                let mut file = fs::File::open(&file_path)
                     .map_err(|_| "无法读取已下载的更新包，请重新下载".to_string())?;
+                let mut bytes = Vec::new();
+                file.by_ref()
+                    .take(MAX_UPDATE_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| "无法读取已下载的更新包，请重新下载".to_string())?;
+                if bytes.len() as u64 > MAX_UPDATE_BYTES {
+                    return Err("更新包长度超出安全上限".into());
+                }
+                channel.verify_bytes_signature(
+                    &bytes,
+                    &staged.signature,
+                    &staged.version,
+                    &expected_filename,
+                    Some(&staged.sha256),
+                )?;
+
+                installers.ensure_update_safe()?;
+                {
+                    let desktop = desktop.lock().map_err(|_| "桌面服务不可用")?;
+                    desktop.ensure_update_safe()?;
+                }
+
                 let update = PendingUpdate {
                     version: staged.version.clone(),
                     download_url: channel.endpoint().clone(),
@@ -2708,9 +2941,21 @@ impl UpdateRuntime {
             if cancel.is_cancelled() {
                 return Err(CANCELLED_ERROR.into());
             }
+            let expected_filename = expected_artifact_filename(
+                &update.version,
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+            )
+            .ok_or(UNAVAILABLE)?;
             let bytes = download_resumable(&update.download_url, cancel, &mut on_progress)?;
             let downloaded = bytes.len() as u64;
-            channel.verify_update_signature(&bytes, &update.signature, &update.version)?;
+            channel.verify_bytes_signature(
+                &bytes,
+                &update.signature,
+                &update.version,
+                &expected_filename,
+                update.sha256.as_deref(),
+            )?;
             if cancel.is_cancelled() {
                 return Err(CANCELLED_ERROR.into());
             }
@@ -2958,6 +3203,27 @@ mod tests {
         );
         assert_eq!(
             extract_signed_version("timestamp:1700000000\tversion:0.2.0\tversion:0.3.0"),
+            None
+        );
+
+        assert_eq!(
+            extract_signed_file(
+                "timestamp:1700000000\tfile:korvexor-gateway-desktop-0.3.0-windows-x64.msi\tversion:0.3.0"
+            ),
+            Some("korvexor-gateway-desktop-0.3.0-windows-x64.msi")
+        );
+        assert_eq!(
+            extract_signed_file("timestamp:1700000000 file:app.msi version:2.0.1"),
+            None
+        );
+        assert_eq!(
+            extract_signed_file("timestamp:1700000000\tfile:\tversion:0.3.0"),
+            None
+        );
+        assert_eq!(
+            extract_signed_file(
+                "timestamp:1700000000\tfile:a.msi\tfile:b.msi\tversion:0.3.0"
+            ),
             None
         );
     }
@@ -3251,44 +3517,87 @@ mod tests {
         const SIG_NO_VER_TAURI: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIG1pbmlzaWduIHNlY3JldCBrZXkKUlVRQkFnTUVCUVlIQ0tncnBNejZoSEhFNTFEc3lDbDk2OUwxeHlJZWd6NjhCUDExVXFhVFIzaE9kUiswNU9VSERJRDMwOCtUTmI3RFF3eFVzVFRzdkhZeDVremlKTHhzWHcwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzAwMDAwMDAwCWZpbGU6a29ydmV4b3ItZ2F0ZXdheS1kZXNrdG9wLTAuMy4wLXdpbmRvd3MteDY0Lm1zaQprUGZnTHR1VFZZcW16SnloTVZZWm5jQjJHOTFycGJ3S1J2YitZWW9pRnE4TmtQWU1CNkttaGp1cWhDUUthT1Y5S3Y5YlZ4amRlei80NCtVOGxBSXRCQT09Cg==";
         const SIG_LEGACY_TAURI: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIG1pbmlzaWduIHNlY3JldCBrZXkKUldRQkFnTUVCUVlIQ0cxV3UvMlI1OVNDTkltNHkxRnh0NE1yem15WHdkME5Qa29PbTFOaUxEeFVIZXVRbHd0Slptc3NjWmtRVTdKZTFYS0YyTHl6VVFXT3JwRTNBdmpVYVFnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzAwMDAwMDAwCWZpbGU6a29ydmV4b3ItZ2F0ZXdheS1kZXNrdG9wLTAuMy4wLXdpbmRvd3MteDY0Lm1zaQl2ZXJzaW9uOjAuMy4wCkhTUDdpdzFVWnVMNlFHaTJHSlFhR3YyNWRjam9ybFp5bTlIeGxKZVlJMTdxVTg3ZFd4U3JEQmVRQVNERjUzRXpnRjdnMjNCdWwzUHhWU2NqUG95b0FBPT0K";
 
+        const EXPECTED_FILE: &str = "korvexor-gateway-desktop-0.3.0-windows-x64.msi";
+
         #[test]
         fn verify_update_signature_accepts_tauri_and_raw_minisign_formats() {
             for pubkey in [PUB_A_TAURI, PUB_A_BOX, PUB_A_LINE] {
                 for sig in [SIG_VALID_TAURI, SIG_VALID_BOX] {
-                    verify_update_signature(pubkey, PAYLOAD, sig, "0.3.0")
-                        .expect("valid signature and version must verify");
+                    verify_update_signature(pubkey, PAYLOAD, sig, "0.3.0", EXPECTED_FILE)
+                        .expect("valid signature, version, and file must verify");
                 }
             }
         }
 
         #[test]
-        fn verify_update_signature_rejects_tampering_version_mismatch_missing_version_and_wrong_key()
-        {
+        fn verify_update_signature_rejects_tampering_version_file_mismatch_and_wrong_key() {
             let mut tampered = PAYLOAD.to_vec();
             tampered[0] ^= 0x01;
             assert_eq!(
-                verify_update_signature(PUB_A_TAURI, &tampered, SIG_VALID_TAURI, "0.3.0"),
+                verify_update_signature(
+                    PUB_A_TAURI,
+                    &tampered,
+                    SIG_VALID_TAURI,
+                    "0.3.0",
+                    EXPECTED_FILE
+                ),
                 Err(SIGNATURE_VERIFY_ERROR.into())
             );
 
             assert_eq!(
-                verify_update_signature(PUB_A_TAURI, PAYLOAD, SIG_WRONG_VER_TAURI, "0.3.0"),
+                verify_update_signature(
+                    PUB_A_TAURI,
+                    PAYLOAD,
+                    SIG_WRONG_VER_TAURI,
+                    "0.3.0",
+                    EXPECTED_FILE
+                ),
+                Err(SIGNATURE_VERIFY_ERROR.into())
+            );
+
+            // Cross-platform / cross-arch artifact substitution MUST be rejected!
+            assert_eq!(
+                verify_update_signature(
+                    PUB_A_TAURI,
+                    PAYLOAD,
+                    SIG_VALID_TAURI,
+                    "0.3.0",
+                    "korvexor-gateway-desktop-0.3.0-macos-arm64.app.tar.gz"
+                ),
                 Err(SIGNATURE_VERIFY_ERROR.into())
             );
 
             assert_eq!(
-                verify_update_signature(PUB_A_TAURI, PAYLOAD, SIG_NO_VER_TAURI, "0.3.0"),
+                verify_update_signature(
+                    PUB_A_TAURI,
+                    PAYLOAD,
+                    SIG_NO_VER_TAURI,
+                    "0.3.0",
+                    EXPECTED_FILE
+                ),
                 Err(SIGNATURE_VERIFY_ERROR.into())
             );
 
             assert_eq!(
-                verify_update_signature(PUB_B_TAURI, PAYLOAD, SIG_VALID_TAURI, "0.3.0"),
+                verify_update_signature(
+                    PUB_B_TAURI,
+                    PAYLOAD,
+                    SIG_VALID_TAURI,
+                    "0.3.0",
+                    EXPECTED_FILE
+                ),
                 Err(SIGNATURE_VERIFY_ERROR.into())
             );
 
             // Legacy non-prehashed signatures are rejected when allow_legacy = false.
             assert_eq!(
-                verify_update_signature(PUB_A_TAURI, PAYLOAD, SIG_LEGACY_TAURI, "0.3.0"),
+                verify_update_signature(
+                    PUB_A_TAURI,
+                    PAYLOAD,
+                    SIG_LEGACY_TAURI,
+                    "0.3.0",
+                    EXPECTED_FILE
+                ),
                 Err(SIGNATURE_VERIFY_ERROR.into())
             );
         }
@@ -3307,7 +3616,7 @@ mod tests {
                 "https://api.korvexor.cn/v1/desktop-updates/latest.json"
             );
             channel
-                .verify_update_signature(PAYLOAD, SIG_VALID_TAURI, "0.3.0")
+                .verify_update_signature(PAYLOAD, SIG_VALID_TAURI, "0.3.0", EXPECTED_FILE)
                 .expect("channel should verify valid update signature");
 
             assert!(
@@ -3339,11 +3648,25 @@ mod tests {
                 &file_path,
                 SIG_VALID_TAURI,
                 "0.3.0",
+                EXPECTED_FILE,
                 Some(&expected_sha),
             )
             .expect("valid file should verify");
             assert_eq!(sha, expected_sha);
             assert_eq!(size, expected_size);
+
+            // Wrong expected file (e.g. macOS arm64 vs x86_64) fails.
+            assert_eq!(
+                verify_update_file_signature(
+                    PUB_A_TAURI,
+                    &file_path,
+                    SIG_VALID_TAURI,
+                    "0.3.0",
+                    "korvexor-gateway-desktop-0.3.0-macos-x86_64.app.tar.gz",
+                    Some(&expected_sha),
+                ),
+                Err(SIGNATURE_VERIFY_ERROR.into())
+            );
 
             // Wrong expected SHA-256 fails.
             let wrong_sha = "0".repeat(64);
@@ -3353,6 +3676,7 @@ mod tests {
                     &file_path,
                     SIG_VALID_TAURI,
                     "0.3.0",
+                    EXPECTED_FILE,
                     Some(&wrong_sha),
                 )
                 .is_err()
@@ -3365,6 +3689,7 @@ mod tests {
                     &file_path,
                     SIG_WRONG_VER_TAURI,
                     "0.3.0",
+                    EXPECTED_FILE,
                     None,
                 ),
                 Err(SIGNATURE_VERIFY_ERROR.into())
@@ -3375,9 +3700,62 @@ mod tests {
             tampered[0] ^= 0xFF;
             fs::write(&file_path, &tampered).unwrap();
             assert_eq!(
-                verify_update_file_signature(PUB_A_TAURI, &file_path, SIG_VALID_TAURI, "0.3.0", None),
+                verify_update_file_signature(
+                    PUB_A_TAURI,
+                    &file_path,
+                    SIG_VALID_TAURI,
+                    "0.3.0",
+                    EXPECTED_FILE,
+                    None
+                ),
                 Err(SIGNATURE_VERIFY_ERROR.into())
             );
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn verify_and_stage_windows_msi_uses_single_handle_and_locks_handoff_script() {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join(EXPECTED_FILE);
+            fs::write(&src, PAYLOAD).unwrap();
+            let (expected_sha, _) = compute_file_sha256_streaming(&src).unwrap();
+            let pubkey = parse_public_key(PUB_A_TAURI).unwrap();
+
+            let (staging_dir, staged_msi, digest) = verify_and_stage_windows_msi_from_handle(
+                &pubkey,
+                dir.path(),
+                "0.3.0",
+                EXPECTED_FILE,
+                SIG_VALID_TAURI,
+                &expected_sha,
+                &src,
+            )
+            .expect("single-handle verify and stage should succeed");
+            assert_eq!(digest, expected_sha);
+            assert_eq!(fs::read(&staged_msi).unwrap(), PAYLOAD);
+            let stage_path = staging_dir.path().to_path_buf();
+            drop(staging_dir);
+            assert!(!stage_path.exists());
+
+            // Wrong file token fails and cleans up temp staging dir.
+            assert!(
+                verify_and_stage_windows_msi_from_handle(
+                    &pubkey,
+                    dir.path(),
+                    "0.3.0",
+                    "korvexor-gateway-desktop-0.3.0-macos-arm64.app.tar.gz",
+                    SIG_VALID_TAURI,
+                    &expected_sha,
+                    &src,
+                )
+                .is_err()
+            );
+
+            // Handoff script must lock the MSI with FileShare.Read, verify SHA-256, and resolve System dir.
+            assert!(WINDOWS_HANDOFF_SCRIPT.contains("KORVEXOR_UPDATE_SHA256"));
+            assert!(WINDOWS_HANDOFF_SCRIPT.contains("[IO.FileShare]::Read"));
+            assert!(WINDOWS_HANDOFF_SCRIPT.contains("ComputeHash($msiStream)"));
+            assert!(WINDOWS_HANDOFF_SCRIPT.contains("GetFolderPath('System')"));
         }
     }
 
@@ -3497,14 +3875,12 @@ mod tests {
         assert!(!root.path().join("0.4.3").exists(), "tampered staged must be pruned");
     }
 
+    #[cfg(not(all(feature = "live", windows)))]
     #[test]
-    fn stage_windows_msi_from_file_copies_and_cleans_on_drop() {
+    fn stage_windows_msi_bytes_cleans_on_drop() {
         let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("verified.msi");
-        fs::write(&src, b"msi-payload-0.4.1").unwrap();
-
         let (staging_dir, staged_msi) =
-            stage_windows_msi_from_file(dir.path(), "0.4.1", &src).expect("stage ok");
+            stage_windows_msi(dir.path(), "0.4.1", b"msi-payload-0.4.1").expect("stage ok");
         assert_eq!(fs::read(&staged_msi).unwrap(), b"msi-payload-0.4.1");
         let path_copy = staging_dir.path().to_path_buf();
         drop(staging_dir);

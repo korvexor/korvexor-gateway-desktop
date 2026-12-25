@@ -50,7 +50,7 @@
     <CustomAction Id="ValidateGatewayInstallDirectory" BinaryKey="GatewayDataActions" DllEntry="ValidateGatewayInstallDirectory"
                   Execute="deferred" Impersonate="no" Return="check" />
     <SetProperty Id="ValidateGatewayInstallDirectory" Value="[INSTALLDIR]" Before="ValidateGatewayInstallDirectory" Sequence="execute">
-      NOT Installed
+      NOT (REMOVE = "ALL")
     </SetProperty>
     <CustomAction Id="CheckGatewayData" BinaryKey="GatewayDataActions" DllEntry="CheckGatewayData"
                   Execute="immediate" Return="ignore" />
@@ -65,7 +65,7 @@
       Installed AND REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE
     </SetProperty>
     <InstallExecuteSequence>
-      <Custom Action="ValidateGatewayInstallDirectory" After="InstallInitialize">NOT Installed</Custom>
+      <Custom Action="ValidateGatewayInstallDirectory" After="InstallInitialize">NOT (REMOVE = "ALL")</Custom>
       <Custom Action="RemoveGatewayAutostart" Before="RemoveGatewayData">
         Installed AND REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE
       </Custom>

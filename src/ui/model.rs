@@ -1,7 +1,7 @@
 use crate::account::{
-    AccountSummary, AutoApplyOutcome, LoginResponse, RedeemOutcome, RegisterResponse,
-    ResendResponse, validate_cdk_code, validate_email, validate_password,
-    validate_verify_code as account_validate_verify_code,
+    AccountSummary, AutoApplyOutcome, CdkStoreItem, LoginResponse, RedeemOutcome,
+    RegisterResponse, ResendResponse, format_redeem_warning, validate_cdk_code, validate_email,
+    validate_password, validate_verify_code as account_validate_verify_code,
 };
 use crate::configuration::cursor::{CursorSetupGuide, default_cursor_setup_guide};
 use crate::desktop::autostart::AutostartStatus;
@@ -523,6 +523,7 @@ pub struct CdkRedeemState {
     pub code_input: String,
     pub busy: bool,
     pub feedback_ok: Option<String>,
+    pub feedback_warn: Option<String>,
     pub feedback_err: Option<String>,
 }
 
@@ -725,6 +726,10 @@ impl AppModel {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+    }
+
+    pub fn cdk_store_items(&self) -> &[CdkStoreItem] {
+        &self.account.cdk_store_items
     }
 
     pub fn any_client_configured(&self) -> bool {
@@ -935,6 +940,7 @@ impl AppModel {
     pub fn begin_cdk_redeem(&mut self) {
         self.cdk_redeem.busy = true;
         self.cdk_redeem.feedback_ok = None;
+        self.cdk_redeem.feedback_warn = None;
         self.cdk_redeem.feedback_err = None;
     }
 
@@ -942,6 +948,8 @@ impl AppModel {
         self.cdk_redeem.busy = false;
         self.cdk_redeem.code_input.clear();
         self.cdk_redeem.feedback_err = None;
+        self.cdk_redeem.feedback_warn =
+            format_redeem_warning(outcome.trial_grant_skipped_reason.as_deref());
         self.cdk_redeem.feedback_ok = Some(outcome.message);
         self.apply_account_summary(outcome.summary);
     }
@@ -949,6 +957,7 @@ impl AppModel {
     pub fn apply_cdk_redeem_error(&mut self, error: impl Into<String>) {
         self.cdk_redeem.busy = false;
         self.cdk_redeem.feedback_ok = None;
+        self.cdk_redeem.feedback_warn = None;
         self.cdk_redeem.feedback_err = Some(error.into());
     }
 
@@ -2354,9 +2363,19 @@ mod tests {
             current_period_end: Some("2026-06-01T00:00:00Z".into()),
             plan_display_name: Some("Pro 专业版".into()),
             code_prefix: Some("KVX-SANDBOX".into()),
+            trial_tokens_granted: None,
+            trial_grant_skipped_reason: Some("TRIAL_CDK_GRANT_LIMIT_REACHED".into()),
             message: "兑换成功：已开通 Pro 专业版".into(),
             summary: upgraded,
         });
+        assert!(
+            model
+                .cdk_redeem
+                .feedback_warn
+                .as_deref()
+                .unwrap()
+                .contains("未重复发放")
+        );
         assert_eq!(model.cdk_redeem.code_input, "");
         assert_eq!(model.cdk_redeem.feedback_err, None);
         assert!(

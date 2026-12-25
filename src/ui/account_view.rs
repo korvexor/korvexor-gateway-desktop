@@ -292,7 +292,7 @@ fn render_brand_split_panel(
                     ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                         ui.add(
                             Label::new(
-                                RichText::new("密钥仅存储于系统安全凭据库，绝不明文落盘")
+                                RichText::new("账号与桌面端密钥存于系统安全凭据库；CLI 配置文件按最小权限写入本机目录")
                                     .size(11.0)
                                     .color(Palette::BRAND_DARK_MUTED),
                             )

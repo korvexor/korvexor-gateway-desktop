@@ -179,6 +179,41 @@ pub fn cache_dir() -> Result<PathBuf, String> {
     Ok(data_root_dir()?.join("cache"))
 }
 
+/// Resolves the Windows system root directory (`C:\Windows`) directly via
+/// `GetSystemWindowsDirectoryW` instead of the mutable `SystemRoot` environment variable.
+#[cfg(windows)]
+pub fn system_windows_dir() -> Result<PathBuf, String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    }
+
+    let mut buffer = vec![0u16; 260];
+    let len = unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+    if len == 0 {
+        return Err("无法定位 Windows 系统目录".into());
+    }
+    let final_len = if (len as usize) >= buffer.len() {
+        buffer.resize(len as usize + 1, 0);
+        let retry =
+            unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+        if retry == 0 || (retry as usize) >= buffer.len() {
+            return Err("无法定位 Windows 系统目录".into());
+        }
+        retry as usize
+    } else {
+        len as usize
+    };
+    let path = PathBuf::from(OsString::from_wide(&buffer[..final_len]));
+    if !path.is_absolute() {
+        return Err("无法定位 Windows 系统目录".into());
+    }
+    Ok(path)
+}
+
 pub fn legacy_app_data_dir() -> Result<PathBuf, String> {
     #[cfg(windows)]
     {
@@ -484,6 +519,13 @@ mod tests {
             root.join("updates")
         );
         assert_eq!(cache_dir().expect("cache_dir"), root.join("cache"));
+
+        #[cfg(windows)]
+        {
+            let sys = system_windows_dir().expect("GetSystemWindowsDirectoryW should resolve");
+            assert!(sys.is_absolute());
+            assert!(sys.join("System32").is_dir());
+        }
     }
 
     #[test]

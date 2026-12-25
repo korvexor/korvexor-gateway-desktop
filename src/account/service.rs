@@ -329,6 +329,8 @@ impl AccountBackend for SandboxAccountBackend {
             plan_display_name: Some("Pro 专业版".into()),
             code_prefix: Some("KVX-SANDBOX".into()),
             target_tier: Some("pro".into()),
+            trial_tokens_granted: None,
+            trial_grant_skipped_reason: None,
         }))
     }
 
@@ -840,6 +842,8 @@ impl<B: AccountBackend, S: SessionStore> AccountService<B, S> {
             current_period_end: redeemed.current_period_end,
             plan_display_name: redeemed.plan_display_name,
             code_prefix: redeemed.code_prefix,
+            trial_tokens_granted: redeemed.trial_tokens_granted,
+            trial_grant_skipped_reason: redeemed.trial_grant_skipped_reason,
             summary,
             message,
         })

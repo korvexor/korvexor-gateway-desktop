@@ -149,11 +149,22 @@ public static class GatewayDataActions
         List<SafeFileHandle> ancestorPins,
         List<SafeFileHandle> rootPins)
     {
-        string parent = KnownFolder(folder, token);
-        PinExistingAncestors(new DirectoryInfo(parent), ancestorPins);
-        string path = Path.Combine(parent, childName);
+        string path = Path.Combine(KnownFolder(folder, token), childName);
+        return PinRootForRemoval(path, ancestorPins, rootPins);
+    }
+
+    private static string PinRootForRemoval(
+        string path,
+        List<SafeFileHandle> ancestorPins,
+        List<SafeFileHandle> rootPins)
+    {
+        if (string.IsNullOrEmpty(path)) return null;
+        string parent = Path.GetDirectoryName(path);
+        if (string.IsNullOrEmpty(parent) || !PinAllAncestors(new DirectoryInfo(parent), ancestorPins))
+            return null;
         SafeFileHandle leaf = TryPinDirectory(path);
-        if (leaf != null) rootPins.Add(leaf);
+        if (leaf == null) return null;
+        rootPins.Add(leaf);
         return path;
     }
 
@@ -167,7 +178,7 @@ public static class GatewayDataActions
         handles.Clear();
     }
 
-    private static void PinExistingAncestors(DirectoryInfo directory, List<SafeFileHandle> pins)
+    private static bool PinAllAncestors(DirectoryInfo directory, List<SafeFileHandle> pins)
     {
         if (directory.Root.FullName.Length != 3 || new DriveInfo(directory.Root.FullName).DriveType != DriveType.Fixed)
             throw new IOException("A local fixed directory is required");
@@ -178,9 +189,10 @@ public static class GatewayDataActions
         {
             DirectoryInfo current = chain.Pop();
             SafeFileHandle handle = TryPinDirectory(current.FullName);
-            if (handle == null) break;
+            if (handle == null) return false;
             pins.Add(handle);
         }
+        return true;
     }
 
     private static SafeFileHandle TryPinDirectory(string path)
@@ -425,20 +437,14 @@ public static class GatewayDataActions
         var rootPins = new List<SafeFileHandle>();
         try
         {
-            foreach (string root in new[] { unified, legacyRoaming, legacyLocal })
-            {
-                if (string.IsNullOrEmpty(root)) continue;
-                string parent = Path.GetDirectoryName(root);
-                if (!string.IsNullOrEmpty(parent))
-                    PinExistingAncestors(new DirectoryInfo(parent), ancestorPins);
-                SafeFileHandle leaf = TryPinDirectory(root);
-                if (leaf != null) rootPins.Add(leaf);
-            }
-            RemoveDataContents(unified, legacyRoaming, legacyLocal);
+            string pinnedUnified = PinRootForRemoval(unified, ancestorPins, rootPins);
+            string pinnedLegacyRoaming = PinRootForRemoval(legacyRoaming, ancestorPins, rootPins);
+            string pinnedLegacyLocal = PinRootForRemoval(legacyLocal, ancestorPins, rootPins);
+            RemoveDataContents(pinnedUnified, pinnedLegacyRoaming, pinnedLegacyLocal);
             DisposeHandles(rootPins);
-            if (!string.IsNullOrEmpty(unified) && !haveUnifiedLock) RemoveEmptyFolder(unified);
-            if (!string.IsNullOrEmpty(legacyLocal)) RemoveEmptyFolder(legacyLocal);
-            if (!string.IsNullOrEmpty(legacyRoaming) && !haveLegacyLock) RemoveEmptyFolder(legacyRoaming);
+            if (!string.IsNullOrEmpty(pinnedUnified) && !haveUnifiedLock) RemoveEmptyFolder(pinnedUnified);
+            if (!string.IsNullOrEmpty(pinnedLegacyLocal)) RemoveEmptyFolder(pinnedLegacyLocal);
+            if (!string.IsNullOrEmpty(pinnedLegacyRoaming) && !haveLegacyLock) RemoveEmptyFolder(pinnedLegacyRoaming);
         }
         finally
         {
@@ -475,6 +481,7 @@ public static class GatewayDataActions
 
     private static void DeleteDirectoryTreeSafely(string directory)
     {
+        if (string.IsNullOrEmpty(directory)) return;
         SafeFileHandle pin = TryPinDirectory(directory);
         if (pin == null) return;
         try
@@ -535,6 +542,7 @@ public static class GatewayDataActions
 
     private static void RemoveEmptyFolder(string path)
     {
+        if (string.IsNullOrEmpty(path)) return;
         if (IsDirectory(path)) Directory.Delete(path);
     }
 

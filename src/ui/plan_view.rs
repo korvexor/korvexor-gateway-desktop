@@ -70,7 +70,7 @@ fn render_plan_summary_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if s.signed_in {
                     if ui
-                        .add_enabled_ui(!locked, |ui| quiet_button(ui, "刷新状态", 12.0))
+                        .add_enabled_ui(!locked, |ui| quiet_button(ui, "刷新", 12.0))
                         .inner
                         .clicked()
                     {
@@ -403,14 +403,14 @@ fn render_cdk_redeem_card(ui: &mut Ui, model: &mut AppModel, actions: &mut Vec<U
             let input_non_empty = !model.cdk_redeem.code_input.trim().is_empty();
             let can_submit = !locked && validation.is_ok();
             let btn_label = if model.cdk_redeem.busy {
-                "正在兑换…"
+                "兑换中…"
             } else {
-                "立即兑换"
+                "兑换"
             };
 
             let mut submit_now = false;
             let row_w = ui.available_width();
-            let btn_w = 108.0;
+            let btn_w = 92.0;
             let input_w = (row_w - btn_w - 10.0).max(180.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
@@ -504,8 +504,8 @@ fn render_cdk_redeem_card(ui: &mut Ui, model: &mut AppModel, actions: &mut Vec<U
                             |ui| {
                                 if primary_button(
                                     ui,
-                                    "去配置客户端 →",
-                                    Some(vec2(118.0, 30.0)),
+                                    "去配置",
+                                    Some(vec2(86.0, 30.0)),
                                     12.5,
                                 )
                                 .clicked()
@@ -604,7 +604,7 @@ fn render_buy_cdk_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction
                 ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                 if ui
                     .add_enabled_ui(!locked, |ui| {
-                        primary_button(ui, "购买 CDK 激活码 ↗", Some(vec2(0.0, 32.0)), 13.0)
+                        primary_button(ui, "购买 CDK", Some(vec2(0.0, 32.0)), 13.0)
                             .on_hover_text(format!("将在默认浏览器中打开：{host}"))
                     })
                     .inner
@@ -614,7 +614,7 @@ fn render_buy_cdk_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction
                 }
                 if ui
                     .add_enabled_ui(!locked, |ui| {
-                        secondary_button(ui, "控制台套餐页 ↗", Some(vec2(0.0, 32.0)), 12.5)
+                        secondary_button(ui, "控制台 ↗", Some(vec2(0.0, 32.0)), 12.5)
                     })
                     .inner
                     .clicked()
@@ -623,7 +623,7 @@ fn render_buy_cdk_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction
                 }
                 if ui
                     .add_enabled_ui(!locked, |ui| {
-                        quiet_button(ui, "网页端兑换页 ↗", 12.5)
+                        quiet_button(ui, "网页兑换 ↗", 12.5)
                     })
                     .inner
                     .clicked()
@@ -716,7 +716,7 @@ fn render_buy_cdk_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction
                 ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                 if ui
                     .add_enabled_ui(!locked, |ui| {
-                        accent_soft_button(ui, "前往控制台套餐页 ↗", Some(vec2(0.0, 30.0)), 12.5)
+                        accent_soft_button(ui, "控制台 ↗", Some(vec2(0.0, 30.0)), 12.5)
                     })
                     .inner
                     .clicked()
@@ -725,7 +725,7 @@ fn render_buy_cdk_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction
                 }
                 if ui
                     .add_enabled_ui(!locked, |ui| {
-                        secondary_button(ui, "前往控制台兑换页 ↗", Some(vec2(0.0, 30.0)), 12.5)
+                        secondary_button(ui, "网页兑换 ↗", Some(vec2(0.0, 30.0)), 12.5)
                     })
                     .inner
                     .clicked()
@@ -734,7 +734,7 @@ fn render_buy_cdk_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction
                 }
                 if ui
                     .add_enabled_ui(!locked, |ui| {
-                        quiet_button(ui, "绑定自有模型商 Key ↗", 12.5)
+                        quiet_button(ui, "绑定自有 Key ↗", 12.5)
                     })
                     .inner
                     .clicked()

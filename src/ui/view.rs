@@ -1,3 +1,4 @@
+use crate::desktop::autostart::AutostartStatus;
 use crate::desktop::installer_jobs::InstallProgress;
 use crate::desktop::settings::{AUTO_CHECK_INTERVAL_SECS, AppSettings};
 use crate::desktop::tray::{self, SystemTray, TrayAction};
@@ -19,7 +20,6 @@ use crate::ui::model::{
 use crate::ui::theme::{self, Metrics, Palette};
 use crate::ui::{
     account_view, clients_view, diagnostics_view, installers_view, plan_view, settings_view,
-    welcome,
 };
 use egui::{
     Align, Button, CentralPanel, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Image,
@@ -35,13 +35,12 @@ const RESIZE_BORDER_THICKNESS: f32 = 6.0;
 const AUTO_CHECK_POLL_SECS: u64 = 60;
 
 pub(super) enum UiAction {
-    DismissWelcomeAsGuest,
-    ReturnToWelcome,
     Navigate(WorkspaceRoute),
     SelectClient(Client),
     ToggleShowClaudeDesktop(bool),
     RefreshStatus,
     RefreshAccount(bool),
+    TriggerAutoRefresh,
 
     StartOidcLogin {
         post_login_route: Option<WorkspaceRoute>,
@@ -97,7 +96,6 @@ pub(super) enum UiAction {
     SaveSettings(AppSettings),
     SetLaunchOnStartup(bool),
     OpenSupportDir(SupportDir),
-    #[allow(dead_code)]
     QuitApp,
 
     CheckUpdateManual,
@@ -125,13 +123,21 @@ fn current_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+pub struct StartupHydration {
+    pub sandbox: bool,
+    pub settings: AppSettings,
+    pub autostart: AutostartStatus,
+    pub cached_email: Option<String>,
+    pub data_dir_display: String,
+    pub start_minimized: bool,
+}
+
 pub struct GatewayApp {
     model: AppModel,
     worker: Worker,
     rx: mpsc::Receiver<AppEvent>,
     tray: Option<SystemTray>,
     logo: Option<TextureHandle>,
-    welcome_email_expanded: bool,
     last_countdown_tick: Option<Instant>,
     last_auto_check_poll: Instant,
     last_auto_refresh_instant: Instant,
@@ -153,8 +159,7 @@ impl GatewayApp {
         desktop: Arc<Mutex<Desktop>>,
         installed_executable: Option<PathBuf>,
         install_outcome: Arc<Mutex<Option<InstallOutcome>>>,
-        initial_settings: AppSettings,
-        start_minimized: bool,
+        hydration: StartupHydration,
     ) -> Self {
         theme::configure_fonts(&cc.egui_ctx);
         theme::configure_visuals(&cc.egui_ctx);
@@ -166,7 +171,14 @@ impl GatewayApp {
         let (tx, rx) = mpsc::channel();
         let worker = Worker::new(desktop, installed_executable, tx, cc.egui_ctx.clone());
         let mut model = AppModel::new();
-        model.settings = initial_settings.normalized();
+        let start_minimized = hydration.start_minimized;
+        model.apply_startup_hydration(
+            hydration.sandbox,
+            hydration.settings,
+            hydration.autostart,
+            hydration.cached_email,
+            hydration.data_dir_display,
+        );
         let initial_account_epoch = 1;
 
         let pending_start_hidden_frames = if start_minimized {
@@ -197,7 +209,6 @@ impl GatewayApp {
             rx,
             tray,
             logo,
-            welcome_email_expanded: false,
             last_countdown_tick: None,
             last_auto_check_poll: now,
             last_auto_refresh_instant: now,
@@ -697,13 +708,6 @@ impl GatewayApp {
 
     fn execute_action(&mut self, ctx: &egui::Context, action: UiAction) {
         match action {
-            UiAction::DismissWelcomeAsGuest => {
-                self.model.dismiss_welcome_as_guest();
-                self.maybe_load_cursor_key();
-            }
-            UiAction::ReturnToWelcome => {
-                self.model.return_to_welcome_if_eligible();
-            }
             UiAction::Navigate(route) => {
                 self.model.navigate_to(route);
                 if route == WorkspaceRoute::Account && self.model.account.signed_in {
@@ -726,6 +730,9 @@ impl GatewayApp {
             }
             UiAction::RefreshAccount(report_errors) => {
                 self.start_account_refresh(report_errors);
+            }
+            UiAction::TriggerAutoRefresh => {
+                self.trigger_auto_refresh();
             }
 
             UiAction::StartOidcLogin { post_login_route } => {
@@ -1215,10 +1222,14 @@ impl GatewayApp {
     }
 
     fn render_top_bar(&mut self, ctx: &egui::Context) {
-        let in_welcome = self.model.show_welcome_stage();
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let ready_version = self.model.ready_update_version().map(str::to_owned);
         let can_close = !self.model.busy;
+        let close_tip = if self.model.settings.close_to_tray && self.tray.is_some() {
+            "最小化到托盘"
+        } else {
+            "关闭"
+        };
         let mut control_rects: Vec<Rect> = Vec::with_capacity(12);
 
         let top_panel_resp = TopBottomPanel::top("top_bar")
@@ -1247,11 +1258,11 @@ impl GatewayApp {
                 ui.horizontal_centered(|ui| {
                     // Left: Brand Logo + Unified Name ("Korvexor Gateway")
                     if let Some(tex) = &self.logo {
-                        ui.add(Image::new((tex.id(), vec2(26.0, 26.0))));
+                        ui.add(Image::new((tex.id(), vec2(24.0, 24.0))));
                     }
                     ui.label(
                         RichText::new("Korvexor Gateway")
-                            .size(15.0)
+                            .size(14.5)
                             .strong()
                             .color(Palette::INK),
                     );
@@ -1268,7 +1279,7 @@ impl GatewayApp {
                                     w.inactive.weak_bg_fill = Color32::TRANSPARENT;
                                     w.inactive.bg_fill = Color32::TRANSPARENT;
                                     w.inactive.bg_stroke = Stroke::NONE;
-                                    w.inactive.fg_stroke = Stroke::new(1.0_f32, Palette::MUTED);
+                                    w.inactive.fg_stroke = Stroke::new(1.0_f32, Palette::SLATE_600);
                                     w.hovered.weak_bg_fill = Palette::CLOSE_HOVER;
                                     w.hovered.bg_fill = Palette::CLOSE_HOVER;
                                     w.hovered.bg_stroke =
@@ -1288,7 +1299,7 @@ impl GatewayApp {
                                 .inner
                             })
                             .inner
-                            .on_hover_text("关闭");
+                            .on_hover_text(close_tip);
                         control_rects.push(close_resp.rect);
                         if close_resp.clicked() {
                             ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -1302,7 +1313,7 @@ impl GatewayApp {
                                 w.inactive.weak_bg_fill = Color32::TRANSPARENT;
                                 w.inactive.bg_fill = Color32::TRANSPARENT;
                                 w.inactive.bg_stroke = Stroke::NONE;
-                                w.inactive.fg_stroke = Stroke::new(1.0_f32, Palette::MUTED);
+                                w.inactive.fg_stroke = Stroke::new(1.0_f32, Palette::SLATE_600);
                                 w.hovered.weak_bg_fill = Palette::SURFACE_2;
                                 w.hovered.bg_fill = Palette::SURFACE_2;
                                 w.hovered.bg_stroke = Stroke::NONE;
@@ -1327,7 +1338,7 @@ impl GatewayApp {
                                 w.inactive.weak_bg_fill = Color32::TRANSPARENT;
                                 w.inactive.bg_fill = Color32::TRANSPARENT;
                                 w.inactive.bg_stroke = Stroke::NONE;
-                                w.inactive.fg_stroke = Stroke::new(1.0_f32, Palette::MUTED);
+                                w.inactive.fg_stroke = Stroke::new(1.0_f32, Palette::SLATE_600);
                                 w.hovered.weak_bg_fill = Palette::SURFACE_2;
                                 w.hovered.bg_fill = Palette::SURFACE_2;
                                 w.hovered.bg_stroke = Stroke::NONE;
@@ -1349,7 +1360,7 @@ impl GatewayApp {
                         let (div_rect, _) = ui.allocate_exact_size(vec2(7.0, 18.0), Sense::hover());
                         ui.painter().line_segment(
                             [div_rect.center_top(), div_rect.center_bottom()],
-                            Stroke::new(1.0_f32, Palette::BORDER),
+                            Stroke::new(1.0_f32, Palette::DIVIDER),
                         );
 
                         // Non-intrusive Ready-to-Install Update Pill (jumps straight to Settings)
@@ -1365,7 +1376,7 @@ impl GatewayApp {
                                     w.hovered.bg_stroke = Stroke::new(1.0_f32, Palette::OK_INK);
                                     ui.add(
                                         Button::new(
-                                            RichText::new(format!("● v{ver} 已就绪 · 安装"))
+                                            RichText::new(format!("● v{ver} 可安装"))
                                                 .size(11.5)
                                                 .strong()
                                                 .color(Palette::OK_INK),
@@ -1375,60 +1386,51 @@ impl GatewayApp {
                                     )
                                 })
                                 .inner
-                                .on_hover_text("更新包已在后台校验完成，点击前往「软件设置」立即安装");
+                                .on_hover_text("更新包已校验完成，前往设置安装重启");
                             control_rects.push(pill_resp.rect);
                             if pill_resp.clicked() {
-                                self.model.guest_welcome_dismissed = true;
                                 self.model.navigate_to(WorkspaceRoute::Settings);
                             }
                         }
 
-                        if in_welcome {
-                            let web_resp = quiet_button(ui, "官网 ↗", 12.0);
-                            control_rects.push(web_resp.rect);
-                            if web_resp.clicked() {
-                                self.worker.dispatch(WorkerCommand::OpenWebsite);
-                            }
-                        } else {
-                            let console_resp = quiet_button(ui, "控制台 ↗", 12.0);
-                            control_rects.push(console_resp.rect);
-                            if console_resp.clicked() {
-                                let url = self.model.console_url();
-                                self.worker.dispatch(WorkerCommand::OpenAccountLink { url });
-                            }
+                        let console_resp = quiet_button(ui, "控制台 ↗", 12.0);
+                        control_rects.push(console_resp.rect);
+                        if console_resp.clicked() {
+                            let url = self.model.console_url();
+                            self.worker.dispatch(WorkerCommand::OpenAccountLink { url });
+                        }
 
-                            if let Some((quota_text, warn)) = self.quota_badge_text() {
-                                let resp = ui
-                                    .scope(|ui| {
-                                        let (bg, border, fg) = if warn {
-                                            (Palette::WARN_BG, Palette::WARN_BORDER, Palette::WARN_INK)
-                                        } else {
-                                            (Palette::OK_BG, Palette::OK_BORDER, Palette::OK_INK)
-                                        };
-                                        let w = &mut ui.visuals_mut().widgets;
-                                        w.inactive.weak_bg_fill = bg;
-                                        w.inactive.bg_fill = bg;
-                                        w.inactive.bg_stroke = Stroke::new(1.0_f32, border);
-                                        w.hovered.weak_bg_fill = bg;
-                                        w.hovered.bg_fill = bg;
-                                        w.hovered.bg_stroke = Stroke::new(1.0_f32, fg);
-                                        ui.add(
-                                            Button::new(
-                                                RichText::new(quota_text)
-                                                    .size(11.5)
-                                                    .strong()
-                                                    .color(fg),
-                                            )
-                                            .corner_radius(CornerRadius::same(12))
-                                            .min_size(vec2(0.0, 24.0)),
+                        if let Some((quota_text, warn)) = self.quota_badge_text() {
+                            let resp = ui
+                                .scope(|ui| {
+                                    let (bg, border, fg) = if warn {
+                                        (Palette::WARN_BG, Palette::WARN_BORDER, Palette::WARN_INK)
+                                    } else {
+                                        (Palette::OK_BG, Palette::OK_BORDER, Palette::OK_INK)
+                                    };
+                                    let w = &mut ui.visuals_mut().widgets;
+                                    w.inactive.weak_bg_fill = bg;
+                                    w.inactive.bg_fill = bg;
+                                    w.inactive.bg_stroke = Stroke::new(1.0_f32, border);
+                                    w.hovered.weak_bg_fill = bg;
+                                    w.hovered.bg_fill = bg;
+                                    w.hovered.bg_stroke = Stroke::new(1.0_f32, fg);
+                                    ui.add(
+                                        Button::new(
+                                            RichText::new(quota_text)
+                                                .size(11.5)
+                                                .strong()
+                                                .color(fg),
                                         )
-                                    })
-                                    .inner
-                                    .on_hover_text("查看当前套餐、剩余额度或兑换 CDK");
-                                control_rects.push(resp.rect);
-                                if resp.clicked() {
-                                    self.model.navigate_to(WorkspaceRoute::PlanCdk);
-                                }
+                                        .corner_radius(CornerRadius::same(12))
+                                        .min_size(vec2(0.0, 24.0)),
+                                    )
+                                })
+                                .inner
+                                .on_hover_text("查看套餐额度或兑换 CDK");
+                            control_rects.push(resp.rect);
+                            if resp.clicked() {
+                                self.model.navigate_to(WorkspaceRoute::PlanCdk);
                             }
                         }
                     });
@@ -1470,7 +1472,7 @@ impl GatewayApp {
             .resizable(false)
             .frame(
                 Frame::new()
-                    .fill(Palette::CARD)
+                    .fill(Palette::SIDEBAR)
                     .inner_margin(Margin {
                         left: 10,
                         right: 10,
@@ -1489,13 +1491,13 @@ impl GatewayApp {
                     Stroke::new(1.0_f32, Palette::BORDER),
                 );
 
-                // Top Navigation Items
+                // Top Navigation Items (Productized Concise Labels)
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
 
                     if sidebar_nav_item(
                         ui,
-                        "客户端配置",
+                        "客户端",
                         active_route == WorkspaceRoute::Clients,
                         Some((&clients_badge, false)),
                     )
@@ -1511,7 +1513,7 @@ impl GatewayApp {
                     };
                     if sidebar_nav_item(
                         ui,
-                        "软件下载",
+                        "下载",
                         active_route == WorkspaceRoute::Installers,
                         dl_badge,
                     )
@@ -1523,7 +1525,7 @@ impl GatewayApp {
                     let plan_badge = quota_warn.then_some(("需续费", true));
                     if sidebar_nav_item(
                         ui,
-                        "套餐与 CDK",
+                        "套餐",
                         active_route == WorkspaceRoute::PlanCdk,
                         plan_badge,
                     )
@@ -1534,7 +1536,7 @@ impl GatewayApp {
 
                     if sidebar_nav_item(
                         ui,
-                        "连接诊断",
+                        "诊断",
                         active_route == WorkspaceRoute::Diagnostics,
                         None,
                     )
@@ -1556,7 +1558,7 @@ impl GatewayApp {
                     };
                     if sidebar_nav_item(
                         ui,
-                        "软件设置",
+                        "设置",
                         active_route == WorkspaceRoute::Settings,
                         settings_badge,
                     )
@@ -1575,13 +1577,13 @@ impl GatewayApp {
                             Stroke::new(1.5_f32, Palette::ACCENT_BORDER_STRONG),
                         )
                     } else {
-                        (Palette::SURFACE, Stroke::new(1.0_f32, Palette::BORDER))
+                        (Palette::CARD, Stroke::new(1.0_f32, Palette::CARD_BORDER))
                     };
                     let resp = Frame::new()
                         .fill(bg)
                         .stroke(border)
                         .corner_radius(CornerRadius::same(9))
-                        .inner_margin(Margin::symmetric(10, 8))
+                        .inner_margin(Margin::symmetric(10, 9))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             let s = &self.model.account;
@@ -1591,7 +1593,7 @@ impl GatewayApp {
                                     .as_deref()
                                     .filter(|v| !v.trim().is_empty())
                                     .or(s.tenant_name.as_deref())
-                                    .unwrap_or("已登录账号");
+                                    .unwrap_or("已登录");
                                 let display = ellipsize_to_width(
                                     ui,
                                     label,
@@ -1605,20 +1607,20 @@ impl GatewayApp {
                                         .color(Palette::INK),
                                 );
                                 let sub = if s.degraded {
-                                    "基础模式 · 账号管理".to_owned()
+                                    "基础模式".to_owned()
                                 } else {
-                                    format!("{} · 账号管理", format_tier(s.tier.as_deref()))
+                                    format_tier(s.tier.as_deref())
                                 };
                                 ui.label(RichText::new(sub).size(11.0).color(Palette::MUTED));
                             } else {
                                 ui.label(
-                                    RichText::new("登录 / 注册")
+                                    RichText::new("登录账号")
                                         .size(12.5)
                                         .strong()
                                         .color(Palette::ACCENT_INK),
                                 );
                                 ui.label(
-                                    RichText::new("解锁一键配置与 CDK")
+                                    RichText::new("同步配置与套餐")
                                         .size(11.0)
                                         .color(Palette::MUTED),
                                 );
@@ -1646,12 +1648,15 @@ impl GatewayApp {
     }
 
     fn render_status_bar(&self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
+        let refresh_label = self.model.format_last_refresh_label(current_unix_secs());
+        let is_refreshing = self.worker.is_auto_refreshing();
+
         TopBottomPanel::bottom("status_bar")
             .exact_height(Metrics::STATUS_BAR_HEIGHT)
             .frame(
                 Frame::new()
-                    .fill(Palette::SURFACE)
-                    .inner_margin(Margin::symmetric(16, 3)),
+                    .fill(Palette::SIDEBAR)
+                    .inner_margin(Margin::symmetric(14, 3)),
             )
             .show(ctx, |ui| {
                 ui.painter().line_segment(
@@ -1667,10 +1672,29 @@ impl GatewayApp {
                             11.5,
                             Palette::MUTED,
                         )
-                        .on_hover_text("前往软件设置查看更新");
-                        if ver_resp.clicked() && !self.model.show_welcome_stage() {
+                        .on_hover_text("前往设置查看更新");
+                        if ver_resp.clicked() {
                             actions.push(UiAction::Navigate(WorkspaceRoute::Settings));
                         }
+                    }
+
+                    // Subtle auto-refresh indicator + lightweight refresh button
+                    let refresh_btn = ui
+                        .add_enabled_ui(!self.model.busy && !is_refreshing, |ui| {
+                            quiet_button_colored(
+                                ui,
+                                if is_refreshing { "检测中…" } else { "刷新" },
+                                11.5,
+                                Palette::ACCENT_INK,
+                            )
+                        })
+                        .inner
+                        .on_hover_text("立即检测本机客户端与账号状态");
+                    if refresh_btn.clicked() {
+                        actions.push(UiAction::TriggerAutoRefresh);
+                    }
+                    if let Some(label) = &refresh_label {
+                        ui.label(RichText::new(label).size(11.5).color(Palette::MUTED));
                     }
 
                     if !self.model.update_status.is_empty() {
@@ -1682,7 +1706,7 @@ impl GatewayApp {
                             Palette::MUTED
                         };
                         ui.allocate_ui_with_layout(
-                            vec2(260.0_f32.min(ui.available_width() * 0.45), 20.0),
+                            vec2(220.0_f32.min(ui.available_width() * 0.4), 20.0),
                             Layout::right_to_left(Align::Center),
                             |ui| {
                                 ui.add(
@@ -1711,7 +1735,7 @@ impl GatewayApp {
                                     .inner_margin(Margin::symmetric(7, 1))
                                     .show(ui, |ui| {
                                         ui.label(
-                                            RichText::new("隔离开发模式")
+                                            RichText::new("沙盒模式")
                                                 .size(11.0)
                                                 .strong()
                                                 .color(Palette::WARN_INK),
@@ -1723,7 +1747,7 @@ impl GatewayApp {
                                 let color = if self.model.global_status_error {
                                     Palette::ERR_INK
                                 } else {
-                                    Palette::MUTED
+                                    Palette::INK_SUB
                                 };
                                 ui.add(
                                     Label::new(
@@ -1737,7 +1761,7 @@ impl GatewayApp {
                             } else {
                                 ui.label(
                                     RichText::new(format!("节点 {GATEWAY_ROOT}"))
-                                        .size(11.0)
+                                        .size(11.5)
                                         .color(Palette::MUTED),
                                 );
                             }
@@ -1784,6 +1808,14 @@ impl GatewayApp {
 }
 
 impl eframe::App for GatewayApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        egui::Rgba::from(Palette::CANVAS).to_array()
+    }
+
+    fn on_exit(&mut self) {
+        self.tray = None;
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_tray_actions(ctx);
 
@@ -1815,7 +1847,11 @@ impl eframe::App for GatewayApp {
             && !self.closing_for_update
             && !self.allow_exit
         {
-            if self.model.settings.close_to_tray && self.tray.is_some() {
+            if matches!(self.model.update_state, UpdateUiState::Installing { .. }) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.model.global_status = "正在启动更新安装程序，请稍候".into();
+                self.model.global_status_error = false;
+            } else if self.model.settings.close_to_tray && self.tray.is_some() {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.hide_window_to_tray(ctx);
             } else if self.worker.in_progress() || self.model.busy {
@@ -1833,63 +1869,49 @@ impl eframe::App for GatewayApp {
         self.tick_timers(ctx);
 
         let mut actions: Vec<UiAction> = Vec::new();
-        let in_welcome = self.model.show_welcome_stage();
-        let show_sidebar = !in_welcome && !self.model.account_opened_from_welcome;
-
         self.render_top_bar(ctx);
         self.render_status_bar(ctx, &mut actions);
-        if show_sidebar {
-            self.render_sidebar(ctx, &mut actions);
-        }
+        self.render_sidebar(ctx, &mut actions);
 
         let clipboard_secs = self.clipboard_clear_secs_left();
+        let logo = self.logo.clone();
 
         CentralPanel::default()
-            .frame(Frame::new().fill(Palette::SURFACE).inner_margin(Margin {
+            .frame(Frame::new().fill(Palette::CANVAS).inner_margin(Margin {
                 left: 16,
                 right: 16,
                 top: 14,
-                bottom: 8,
+                bottom: 10,
             }))
-            .show(ctx, |ui| {
-                if in_welcome {
-                    welcome::render_welcome_stage(
+            .show(ctx, |ui| match self.model.active_route {
+                WorkspaceRoute::Clients => {
+                    clients_view::render_clients_view(
+                        ctx,
                         ui,
-                        &self.model,
-                        &mut self.welcome_email_expanded,
+                        &mut self.model,
+                        clipboard_secs,
                         &mut actions,
                     );
-                } else {
-                    match self.model.active_route {
-                        WorkspaceRoute::Clients => {
-                            clients_view::render_clients_view(
-                                ctx,
-                                ui,
-                                &mut self.model,
-                                clipboard_secs,
-                                &mut actions,
-                            );
-                        }
-                        WorkspaceRoute::Installers => {
-                            installers_view::render_installers_view(
-                                ui,
-                                &mut self.model,
-                                &mut actions,
-                            );
-                        }
-                        WorkspaceRoute::PlanCdk => {
-                            plan_view::render_plan_tab(ui, &mut self.model, &mut actions);
-                        }
-                        WorkspaceRoute::Diagnostics => {
-                            diagnostics_view::render_diagnostics_tab(ui, &self.model, &mut actions);
-                        }
-                        WorkspaceRoute::Settings => {
-                            settings_view::render_settings_view(ui, &self.model, &mut actions);
-                        }
-                        WorkspaceRoute::Account => {
-                            account_view::render_account_view(ui, &mut self.model, &mut actions);
-                        }
-                    }
+                }
+                WorkspaceRoute::Installers => {
+                    installers_view::render_installers_view(ui, &mut self.model, &mut actions);
+                }
+                WorkspaceRoute::PlanCdk => {
+                    plan_view::render_plan_tab(ui, &mut self.model, &mut actions);
+                }
+                WorkspaceRoute::Diagnostics => {
+                    diagnostics_view::render_diagnostics_tab(ui, &self.model, &mut actions);
+                }
+                WorkspaceRoute::Settings => {
+                    settings_view::render_settings_view(ui, &self.model, &mut actions);
+                }
+                WorkspaceRoute::Account => {
+                    account_view::render_account_view(
+                        ui,
+                        &mut self.model,
+                        logo.as_ref(),
+                        &mut actions,
+                    );
                 }
             });
 

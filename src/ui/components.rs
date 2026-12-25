@@ -2,7 +2,7 @@ use crate::ui::model::BadgeTone;
 use crate::ui::theme::{Metrics, Palette};
 use egui::{
     Align, Button, Color32, CornerRadius, FontId, Frame, Label, Layout, Margin, Rect, Response,
-    RichText, Sense, Stroke, Ui, Vec2, pos2, vec2,
+    RichText, Sense, Shadow, Stroke, Ui, Vec2, pos2, vec2,
 };
 
 pub fn primary_button(
@@ -21,9 +21,9 @@ pub fn primary_button(
         w.hovered.bg_fill = Palette::ACCENT_HOVER;
         w.hovered.bg_stroke = Stroke::new(1.0_f32, Palette::ACCENT_HOVER);
         w.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-        w.active.weak_bg_fill = Palette::ACCENT_HOVER;
-        w.active.bg_fill = Palette::ACCENT_HOVER;
-        w.active.bg_stroke = Stroke::new(1.0_f32, Palette::ACCENT_HOVER);
+        w.active.weak_bg_fill = Palette::ACCENT_ACTIVE;
+        w.active.bg_fill = Palette::ACCENT_ACTIVE;
+        w.active.bg_stroke = Stroke::new(1.0_f32, Palette::ACCENT_ACTIVE);
         w.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
         let mut btn = Button::new(
             RichText::new(text)
@@ -56,15 +56,15 @@ pub fn secondary_button(
         let w = &mut ui.visuals_mut().widgets;
         w.inactive.weak_bg_fill = Palette::CARD;
         w.inactive.bg_fill = Palette::CARD;
-        w.inactive.bg_stroke = Stroke::new(1.0_f32, Palette::BORDER);
+        w.inactive.bg_stroke = Stroke::new(1.0_f32, Palette::BORDER_HOVER);
         w.inactive.fg_stroke = Stroke::new(1.0_f32, Palette::INK);
         w.hovered.weak_bg_fill = Palette::SURFACE_2;
         w.hovered.bg_fill = Palette::SURFACE_2;
-        w.hovered.bg_stroke = Stroke::new(1.0_f32, Palette::BORDER_HOVER);
+        w.hovered.bg_stroke = Stroke::new(1.0_f32, Palette::INPUT_BORDER);
         w.hovered.fg_stroke = Stroke::new(1.0_f32, Palette::INK);
         w.active.weak_bg_fill = Palette::SURFACE_HOVER;
         w.active.bg_fill = Palette::SURFACE_HOVER;
-        w.active.bg_stroke = Stroke::new(1.0_f32, Palette::BORDER_HOVER);
+        w.active.bg_stroke = Stroke::new(1.0_f32, Palette::INPUT_BORDER);
         w.active.fg_stroke = Stroke::new(1.0_f32, Palette::INK);
         let mut btn = Button::new(RichText::new(text).size(font_size).color(Palette::INK))
             .corner_radius(CornerRadius::same(Metrics::BUTTON_RADIUS));
@@ -107,6 +107,47 @@ pub fn accent_soft_button(
                 .size(font_size)
                 .strong()
                 .color(Palette::ACCENT_INK),
+        )
+        .corner_radius(CornerRadius::same(Metrics::BUTTON_RADIUS));
+        if let Some(size) = min_size {
+            if size.x > 0.0 {
+                ui.add_sized(size, btn)
+            } else {
+                btn = btn.min_size(size);
+                ui.add(btn)
+            }
+        } else {
+            ui.add(btn)
+        }
+    })
+    .inner
+}
+
+pub fn danger_button(
+    ui: &mut Ui,
+    text: &str,
+    min_size: Option<Vec2>,
+    font_size: f32,
+) -> Response {
+    ui.scope(|ui| {
+        let w = &mut ui.visuals_mut().widgets;
+        w.inactive.weak_bg_fill = Palette::ERR_BG;
+        w.inactive.bg_fill = Palette::ERR_BG;
+        w.inactive.bg_stroke = Stroke::new(1.0_f32, Palette::ERR_BORDER);
+        w.inactive.fg_stroke = Stroke::new(1.0_f32, Palette::ERR_INK);
+        w.hovered.weak_bg_fill = Palette::DANGER_BG_HOVER;
+        w.hovered.bg_fill = Palette::DANGER_BG_HOVER;
+        w.hovered.bg_stroke = Stroke::new(1.0_f32, Palette::ERR_INK);
+        w.hovered.fg_stroke = Stroke::new(1.0_f32, Palette::ERR_INK);
+        w.active.weak_bg_fill = Palette::ERR_BORDER;
+        w.active.bg_fill = Palette::ERR_BORDER;
+        w.active.bg_stroke = Stroke::new(1.0_f32, Palette::ERR_INK);
+        w.active.fg_stroke = Stroke::new(1.0_f32, Palette::ERR_INK);
+        let mut btn = Button::new(
+            RichText::new(text)
+                .size(font_size)
+                .strong()
+                .color(Palette::ERR_INK),
         )
         .corner_radius(CornerRadius::same(Metrics::BUTTON_RADIUS));
         if let Some(size) = min_size {
@@ -226,14 +267,14 @@ pub fn sidebar_nav_item(
     badge: Option<(&str, bool)>,
 ) -> Response {
     let width = ui.available_width();
-    let height = 34.0;
+    let height = 35.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
 
     let (bg, border, fg) = if selected {
         (
             Palette::ACCENT_SOFT,
             Stroke::new(1.0_f32, Palette::ACCENT_BORDER),
-            Palette::ACCENT_INK,
+            Palette::INK,
         )
     } else if resp.hovered() {
         (Palette::SURFACE_2, Stroke::NONE, Palette::INK)
@@ -243,7 +284,7 @@ pub fn sidebar_nav_item(
 
     ui.painter().rect(
         rect,
-        CornerRadius::same(7),
+        CornerRadius::same(8),
         bg,
         border,
         egui::StrokeKind::Inside,
@@ -251,18 +292,26 @@ pub fn sidebar_nav_item(
 
     if selected {
         let bar = Rect::from_min_size(
-            pos2(rect.left() + 3.0, rect.top() + 7.0),
-            vec2(3.0, rect.height() - 14.0),
+            pos2(rect.left() + 4.0, rect.top() + 8.0),
+            vec2(3.0, rect.height() - 16.0),
         );
         ui.painter()
             .rect_filled(bar, CornerRadius::same(2), Palette::ACCENT);
     }
 
     let text_x = rect.left() + 14.0;
-    let font = FontId::proportional(13.0);
+    let font = FontId::proportional(13.5);
     let galley = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font, fg));
     let text_y = rect.center().y - galley.size().y * 0.5;
     ui.painter().galley(pos2(text_x, text_y), galley, fg);
+    if selected {
+        // Subtle faux-bold reinforcement for crisp active legibility across CJK & Latin
+        let bold_galley = ui.fonts(|f| {
+            f.layout_no_wrap(label.to_owned(), FontId::proportional(13.5), fg)
+        });
+        ui.painter()
+            .galley(pos2(text_x + 0.35, text_y), bold_galley, fg);
+    }
 
     if let Some((badge_text, warn)) = badge {
         let (b_bg, b_fg) = if warn {
@@ -547,30 +596,66 @@ pub fn progress_bar(ui: &mut Ui, percent: u8, warn: bool) {
 
 pub fn horizontal_divider(ui: &mut Ui) {
     let sep = ui.available_rect_before_wrap();
+    let inset = 2.0_f32.min((sep.width() * 0.05).max(0.0));
     ui.painter().line_segment(
-        [pos2(sep.left(), sep.top()), pos2(sep.right(), sep.top())],
-        Stroke::new(1.0_f32, Palette::BORDER),
+        [
+            pos2(sep.left() + inset, sep.top()),
+            pos2(sep.right() - inset, sep.top()),
+        ],
+        Stroke::new(1.0_f32, Palette::DIVIDER),
     );
     ui.add_space(1.0);
 }
 
+pub fn labeled_divider(ui: &mut Ui, label: &str) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 18.0), Sense::hover());
+    let font = FontId::proportional(11.5);
+    let galley = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font, Palette::MUTED));
+    let text_w = galley.size().x;
+    let gap = 12.0;
+    let cy = rect.center().y;
+    let left_end = (rect.center().x - text_w * 0.5 - gap).max(rect.left());
+    let right_start = (rect.center().x + text_w * 0.5 + gap).min(rect.right());
+    if left_end > rect.left() + 4.0 {
+        ui.painter().line_segment(
+            [pos2(rect.left(), cy), pos2(left_end, cy)],
+            Stroke::new(1.0_f32, Palette::DIVIDER),
+        );
+    }
+    if right_start < rect.right() - 4.0 {
+        ui.painter().line_segment(
+            [pos2(right_start, cy), pos2(rect.right(), cy)],
+            Stroke::new(1.0_f32, Palette::DIVIDER),
+        );
+    }
+    ui.painter().galley(
+        pos2(
+            rect.center().x - text_w * 0.5,
+            cy - galley.size().y * 0.5,
+        ),
+        galley,
+        Palette::MUTED,
+    );
+}
+
 pub fn profile_stat_card(ui: &mut Ui, label: &str, value: &str, width: f32) {
-    let inner_w = (width - 22.0).max(80.0);
+    let inner_w = (width - 24.0).max(80.0);
     Frame::new()
-        .fill(Palette::SURFACE)
-        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(11, 9))
+        .fill(Palette::CANVAS)
+        .stroke(Stroke::new(1.0_f32, Palette::CARD_BORDER))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_width(inner_w);
             ui.set_max_width(inner_w);
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.spacing_mut().item_spacing.y = 3.0;
                 ui.add(
                     Label::new(RichText::new(label).size(11.5).color(Palette::MUTED)).truncate(),
                 );
                 ui.add(
-                    Label::new(RichText::new(value).size(13.0).strong().color(Palette::INK))
+                    Label::new(RichText::new(value).size(13.5).strong().color(Palette::INK))
                         .truncate(),
                 )
                 .on_hover_text(value);
@@ -581,7 +666,13 @@ pub fn profile_stat_card(ui: &mut Ui, label: &str, value: &str, width: f32) {
 pub fn card_frame() -> Frame {
     Frame::new()
         .fill(Palette::CARD)
-        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+        .stroke(Stroke::new(1.0_f32, Palette::CARD_BORDER))
+        .shadow(Shadow {
+            offset: [0, 1],
+            blur: 4,
+            spread: 0,
+            color: Palette::CARD_SHADOW,
+        })
         .corner_radius(CornerRadius::same(Metrics::CARD_RADIUS))
         .inner_margin(Margin::symmetric(16, 14))
 }

@@ -3,9 +3,9 @@ use crate::desktop::updater::UpdateUiState;
 use crate::desktop::worker::SupportDir;
 use crate::gateway::GATEWAY_ROOT;
 use crate::ui::components::{
-    accent_soft_button, card_frame, format_bytes, format_relative_check_time, horizontal_divider,
-    inline_confirm_strip, pill_chip, primary_button, progress_bar, quiet_button, secondary_button,
-    toggle_switch,
+    accent_soft_button, card_frame, copyable_value_box, danger_button, format_bytes,
+    format_relative_check_time, horizontal_divider, inline_confirm_strip, pill_chip,
+    primary_button, progress_bar, quiet_button, secondary_button, toggle_switch,
 };
 use crate::ui::model::{AppModel, InlineConfirm, WEBSITE_URL, clamped_percent};
 use crate::ui::theme::Palette;
@@ -77,11 +77,7 @@ fn render_updates_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAct
                 Palette::SLATE_600,
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let check_label = if checking {
-                    "正在检查…"
-                } else {
-                    "立即检查更新"
-                };
+                let check_label = if checking { "检查中…" } else { "检查更新" };
                 if ui
                     .add_enabled_ui(can_check, |ui| {
                         secondary_button(ui, check_label, Some(vec2(0.0, 28.0)), 12.0)
@@ -211,17 +207,12 @@ fn render_updates_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAct
                         ui.add_space(8.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                            if primary_button(
-                                ui,
-                                "后台下载更新",
-                                Some(vec2(0.0, 30.0)),
-                                12.5,
-                            )
-                            .clicked()
+                            if primary_button(ui, "下载更新", Some(vec2(0.0, 30.0)), 12.5)
+                                .clicked()
                             {
                                 actions.push(UiAction::DownloadUpdate(update.clone()));
                             }
-                            if quiet_button(ui, "跳过此版本", 12.0).clicked() {
+                            if quiet_button(ui, "跳过", 12.0).clicked() {
                                 actions.push(UiAction::SkipUpdateVersion(update.version.clone()));
                             }
                         });
@@ -280,7 +271,7 @@ fn render_updates_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAct
                             );
                         }
                         ui.add_space(8.0);
-                        if secondary_button(ui, "取消下载", Some(vec2(0.0, 28.0)), 12.0).clicked() {
+                        if secondary_button(ui, "取消", Some(vec2(0.0, 28.0)), 12.0).clicked() {
                             actions.push(UiAction::CancelUpdateDownload);
                         }
                     });
@@ -345,7 +336,7 @@ fn render_updates_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAct
                                 ui,
                                 &format!("确认立即安装 v{} 并重启？", staged.version),
                                 detail,
-                                "确认安装并重启",
+                                "安装重启",
                                 !model.busy,
                             );
                             if confirmed {
@@ -363,7 +354,7 @@ fn render_updates_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAct
                                     .add_enabled_ui(!model.busy, |ui| {
                                         primary_button(
                                             ui,
-                                            &format!("v{} 已就绪 · 立即安装并重启", staged.version),
+                                            "安装重启",
                                             Some(vec2(0.0, 32.0)),
                                             12.5,
                                         )
@@ -376,9 +367,7 @@ fn render_updates_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAct
                                     ));
                                 }
                                 if ui
-                                    .add_enabled_ui(!model.busy, |ui| {
-                                        quiet_button(ui, "跳过此版本", 12.0)
-                                    })
+                                    .add_enabled_ui(!model.busy, |ui| quiet_button(ui, "跳过", 12.0))
                                     .inner
                                     .clicked()
                                 {
@@ -425,7 +414,7 @@ fn render_updates_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAct
                             ui.add_space(6.0);
                             if ui
                                 .add_enabled_ui(!model.busy, |ui| {
-                                    secondary_button(ui, "重试检查", Some(vec2(0.0, 28.0)), 12.0)
+                                    secondary_button(ui, "重试", Some(vec2(0.0, 28.0)), 12.0)
                                 })
                                 .inner
                                 .clicked()
@@ -557,8 +546,22 @@ fn render_autostart_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
         ui.add_space(10.0);
         render_setting_toggle_row(
             ui,
+            "关闭窗口时最小化到系统托盘",
+            "点击右上角关闭按钮时隐藏至托盘后台保活，点击托盘图标随时唤起。",
+            model.settings.close_to_tray,
+            !model.busy,
+            || {
+                let mut next = model.settings.clone();
+                next.close_to_tray = !next.close_to_tray;
+                actions.push(UiAction::SaveSettings(next));
+            },
+        );
+
+        ui.add_space(10.0);
+        render_setting_toggle_row(
+            ui,
             "开机自启时最小化窗口",
-            "开机自动拉起时不抢占前台焦点，直接最小化至任务栏。",
+            "开机自动拉起时不抢占前台焦点，直接隐藏至系统托盘。",
             model.settings.start_minimized_on_autostart,
             available && !model.busy,
             || {
@@ -567,6 +570,27 @@ fn render_autostart_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
                 actions.push(UiAction::SaveSettings(next));
             },
         );
+
+        ui.add_space(12.0);
+        horizontal_divider(ui);
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            if ui
+                .add_enabled_ui(!model.busy, |ui| {
+                    danger_button(ui, "退出应用", Some(vec2(0.0, 30.0)), 12.5)
+                })
+                .inner
+                .clicked()
+            {
+                actions.push(UiAction::QuitApp);
+            }
+            ui.label(
+                RichText::new("完全退出主程序与系统托盘驻留")
+                    .size(12.0)
+                    .color(Palette::MUTED),
+            );
+        });
     });
 }
 
@@ -637,7 +661,23 @@ fn render_gateway_and_data_section(ui: &mut Ui, model: &AppModel, actions: &mut 
             ui.add_space(4.0);
         }
 
-        ui.add_space(8.0);
+        if !model.data_dir_display.is_empty() {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("统一数据目录（设置、日志、下载、更新缓存）")
+                    .size(12.0)
+                    .color(Palette::INK_SUB),
+            );
+            ui.add_space(4.0);
+            if copyable_value_box(ui, &model.data_dir_display, "复制", false, true) {
+                actions.push(UiAction::CopyText {
+                    text: model.data_dir_display.clone(),
+                    toast: Some(format!("已复制数据目录：{}", model.data_dir_display)),
+                });
+            }
+        }
+
+        ui.add_space(10.0);
         horizontal_divider(ui);
         ui.add_space(10.0);
 
@@ -645,7 +685,7 @@ fn render_gateway_and_data_section(ui: &mut Ui, model: &AppModel, actions: &mut 
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
             if ui
                 .add_enabled_ui(!model.busy, |ui| {
-                    secondary_button(ui, "打开应用数据目录", Some(vec2(0.0, 30.0)), 12.0)
+                    secondary_button(ui, "打开数据目录", Some(vec2(0.0, 30.0)), 12.0)
                 })
                 .inner
                 .clicked()
@@ -654,7 +694,7 @@ fn render_gateway_and_data_section(ui: &mut Ui, model: &AppModel, actions: &mut 
             }
             if ui
                 .add_enabled_ui(!model.busy, |ui| {
-                    secondary_button(ui, "打开日志目录", Some(vec2(0.0, 30.0)), 12.0)
+                    secondary_button(ui, "打开日志", Some(vec2(0.0, 30.0)), 12.0)
                 })
                 .inner
                 .clicked()
@@ -663,7 +703,7 @@ fn render_gateway_and_data_section(ui: &mut Ui, model: &AppModel, actions: &mut 
             }
             if ui
                 .add_enabled_ui(!model.busy, |ui| {
-                    secondary_button(ui, "打开安装包下载目录", Some(vec2(0.0, 30.0)), 12.0)
+                    secondary_button(ui, "打开下载", Some(vec2(0.0, 30.0)), 12.0)
                 })
                 .inner
                 .clicked()
@@ -688,17 +728,16 @@ fn render_about_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiActio
             ui.label(
                 RichText::new("· 统一管理 AI 编程工具的网关接入与省量体验")
                     .size(12.0)
-                    .color(Palette::MUTED),
+                    .color(Palette::INK_SUB),
             );
         });
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-            if accent_soft_button(ui, "打开控制台 ↗", Some(vec2(0.0, 30.0)), 12.0).clicked() {
+            if accent_soft_button(ui, "控制台 ↗", Some(vec2(0.0, 30.0)), 12.0).clicked() {
                 actions.push(UiAction::OpenExternal(model.console_url()));
             }
-            if secondary_button(ui, "访问 Korvexor 官网 ↗", Some(vec2(0.0, 30.0)), 12.0).clicked()
-            {
+            if secondary_button(ui, "官网 ↗", Some(vec2(0.0, 30.0)), 12.0).clicked() {
                 actions.push(UiAction::OpenExternal(WEBSITE_URL.to_owned()));
             }
         });
@@ -731,8 +770,8 @@ fn render_setting_toggle_row(
                 ui.add(
                     Label::new(
                         RichText::new(description)
-                            .size(11.5)
-                            .color(Palette::MUTED),
+                            .size(12.0)
+                            .color(Palette::INK_SUB),
                     )
                     .wrap(),
                 );

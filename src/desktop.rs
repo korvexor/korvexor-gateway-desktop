@@ -326,6 +326,28 @@ impl Desktop {
         matches!(self.location, Location::Sandbox { .. })
     }
 
+    pub fn data_dir(&self) -> &Path {
+        self.data()
+    }
+
+    /// Fast, subprocess-free read of the cached signed-in account email (if any) from local OS
+    /// credential storage so Frame 1 can hydrate account state with zero layout flash.
+    pub fn cached_account_email(&self) -> Option<String> {
+        #[cfg(all(
+            feature = "live",
+            any(windows, target_os = "macos"),
+            not(debug_assertions)
+        ))]
+        if !self.is_sandbox() {
+            return read_account_session()
+                .ok()
+                .flatten()
+                .map(|s| s.email.trim().to_owned())
+                .filter(|email| !email.is_empty());
+        }
+        None
+    }
+
     /// Fast, subprocess-free check used during startup to detect whether the user already has
     /// persisted local client lifecycle state or an active saved account session.
     pub fn has_local_workspace_hint(&self) -> bool {

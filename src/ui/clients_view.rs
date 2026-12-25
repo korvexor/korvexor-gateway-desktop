@@ -85,14 +85,14 @@ fn render_client_master_list(
 ) {
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new("客户端列表")
-                .size(13.0)
+            RichText::new("客户端")
+                .size(13.5)
                 .strong()
                 .color(Palette::INK),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
-                .add_enabled_ui(!model.busy, |ui| quiet_button(ui, "重新扫描", 11.5))
+                .add_enabled_ui(!model.busy, |ui| quiet_button(ui, "扫描", 11.5))
                 .inner
                 .clicked()
             {
@@ -115,7 +115,7 @@ fn render_client_master_list(
                         Stroke::new(1.5_f32, Palette::ACCENT_BORDER_STRONG),
                     )
                 } else {
-                    (Palette::CARD, Stroke::new(1.0_f32, Palette::BORDER))
+                    (Palette::CARD, Stroke::new(1.0_f32, Palette::CARD_BORDER))
                 };
 
                 let frame_resp = Frame::new()
@@ -347,7 +347,7 @@ fn render_client_detail_pane(
                             {
                                 actions.push(UiAction::OpenConfigDir(client));
                             }
-                            if quiet_button(ui, "复制路径", 11.5).clicked() {
+                            if quiet_button(ui, "复制", 11.5).clicked() {
                                 actions.push(UiAction::CopyText {
                                     text: path.clone(),
                                     toast: Some(format!("已复制配置路径：{path}")),
@@ -377,7 +377,7 @@ fn render_client_detail_pane(
             && let Some(hint) = card.install_hint
         {
             ui.add_space(10.0);
-            if copyable_value_box(ui, hint, "复制命令", false, true) {
+            if copyable_value_box(ui, hint, "复制", false, true) {
                 actions.push(UiAction::CopyText {
                     text: hint.to_owned(),
                     toast: Some(format!("已复制安装命令：{hint}")),
@@ -393,9 +393,9 @@ fn render_client_detail_pane(
 
             if card.can_auto_apply {
                 let auto_label = if card.configured || has_key_mask {
-                    "重新自动签发并配置"
+                    "重新配置"
                 } else {
-                    "一键自动配置"
+                    "配置"
                 };
                 if primary_button(ui, auto_label, Some(vec2(0.0, 32.0)), 12.5)
                     .on_hover_text("使用当前登录账号自动签发专属 Key 并完成配置")
@@ -406,7 +406,7 @@ fn render_client_detail_pane(
             } else if !card.installed {
                 if ui
                     .add_enabled_ui(!model.busy, |ui| {
-                        primary_button(ui, "前往软件下载 →", Some(vec2(0.0, 32.0)), 12.5)
+                        primary_button(ui, "下载", Some(vec2(0.0, 32.0)), 12.5)
                     })
                     .inner
                     .clicked()
@@ -415,7 +415,7 @@ fn render_client_detail_pane(
                 }
                 if ui
                     .add_enabled_ui(card.can_official_download, |ui| {
-                        secondary_button(ui, "官网下载 ↗", Some(vec2(0.0, 32.0)), 12.5)
+                        secondary_button(ui, "官方下载", Some(vec2(0.0, 32.0)), 12.5)
                     })
                     .inner
                     .clicked()
@@ -426,7 +426,7 @@ fn render_client_detail_pane(
 
             if ui
                 .add_enabled_ui(card.can_test_inference, |ui| {
-                    secondary_button(ui, "测试连接", Some(vec2(0.0, 32.0)), 12.5)
+                    secondary_button(ui, "测试", Some(vec2(0.0, 32.0)), 12.5)
                 })
                 .inner
                 .clicked()
@@ -439,7 +439,7 @@ fn render_client_detail_pane(
             }
 
             if state_restart_pending && card.can_restart {
-                if accent_soft_button(ui, "重启生效", Some(vec2(0.0, 32.0)), 12.5).clicked() {
+                if accent_soft_button(ui, "重启", Some(vec2(0.0, 32.0)), 12.5).clicked() {
                     actions.push(UiAction::OperateClient {
                         client,
                         operation: ClientOperation::Restart,
@@ -465,7 +465,9 @@ fn render_client_detail_pane(
             }
 
             if card.can_restore
-                && secondary_button(ui, "恢复原配置", Some(vec2(0.0, 32.0)), 12.5).clicked()
+                && secondary_button(ui, "恢复", Some(vec2(0.0, 32.0)), 12.5)
+                    .on_hover_text("还原此客户端的原始配置")
+                    .clicked()
             {
                 actions.push(UiAction::OperateClient {
                     client,
@@ -475,9 +477,7 @@ fn render_client_detail_pane(
             }
 
             if card.installed && card.supports_relay_installer {
-                if quiet_button_colored(ui, "下载 / 更新安装包 →", 12.0, Palette::ACCENT_INK)
-                    .clicked()
-                {
+                if quiet_button_colored(ui, "安装包 →", 12.0, Palette::ACCENT_INK).clicked() {
                     actions.push(UiAction::Navigate(WorkspaceRoute::Installers));
                 }
             }
@@ -506,7 +506,7 @@ fn render_client_detail_pane(
                     ui,
                     &format!("确认恢复 {} 的原始配置？", card.short_name),
                     &format!("恢复后将还原原配置并重启 {}，请先保存当前工作。", card.short_name),
-                    "确认恢复并重启",
+                    "确认恢复",
                     !model.busy,
                 );
                 if confirmed {
@@ -550,7 +550,7 @@ fn render_client_detail_pane(
                         if copyable_value_box(
                             ui,
                             path,
-                            "复制路径",
+                            "复制",
                             model.claude_path_copied,
                             !model.busy,
                         ) {
@@ -561,7 +561,7 @@ fn render_client_detail_pane(
                     ui.add_space(8.0);
                     if ui
                         .add_enabled_ui(!model.busy, |ui| {
-                            primary_button(ui, "我已完成导入", Some(vec2(0.0, 30.0)), 12.5)
+                            primary_button(ui, "已完成", Some(vec2(0.0, 30.0)), 12.5)
                         })
                         .inner
                         .clicked()
@@ -601,7 +601,7 @@ fn render_client_detail_pane(
                     ui.add_space(8.0);
                     if ui
                         .add_enabled_ui(!model.busy, |ui| {
-                            primary_button(ui, "确认已完成恢复", Some(vec2(0.0, 30.0)), 12.5)
+                            primary_button(ui, "确认恢复", Some(vec2(0.0, 30.0)), 12.5)
                         })
                         .inner
                         .clicked()
@@ -708,15 +708,15 @@ fn render_inline_key_editor_card(
 
         ui.add_space(4.0);
         let subtitle = if !card.can_apply {
-            format!("请先在「软件下载」安装 {} 后再写入配置。", card.short_name)
+            format!("请先在「下载」安装 {} 后再写入配置。", card.short_name)
         } else if info_automatic && info_supports_restart && !sandbox {
-            "输入新的 Gateway API Key（或留空沿用已保存 Key），保存后将自动写入并重启客户端，请先保存工作。".to_owned()
+            "输入新 Key（或留空沿用已保存 Key），保存后自动写入并重启客户端。".to_owned()
         } else if matches!(client, Client::Cursor) {
-            "保存后可直接在上方的 4 步配置引导中一键复制，不会修改 Cursor 本地文件。".to_owned()
+            "保存后可直接在上方的 4 步引导中复制，不修改 Cursor 本地文件。".to_owned()
         } else {
             "输入 Gateway API Key（或留空沿用已保存 Key）并写入本地配置。".to_owned()
         };
-        ui.add(Label::new(RichText::new(subtitle).size(12.0).color(Palette::MUTED)).wrap());
+        ui.add(Label::new(RichText::new(subtitle).size(12.0).color(Palette::INK_SUB)).wrap());
 
         ui.add_space(10.0);
 
@@ -805,7 +805,7 @@ fn render_inline_key_editor_card(
 
             if !model.client_key_forms[idx].input.is_empty()
                 && ui
-                    .add_enabled_ui(!busy, |ui| quiet_button(ui, "清空输入", 12.0))
+                    .add_enabled_ui(!busy, |ui| quiet_button(ui, "清空", 12.0))
                     .inner
                     .clicked()
             {
@@ -823,13 +823,13 @@ fn render_inline_key_editor_card(
             let prompt_enabled = !busy && !account_loading;
             if signed_in {
                 ui.label(
-                    RichText::new("已登录 Korvexor 账号？")
+                    RichText::new("已登录账号")
                         .size(12.0)
                         .color(Palette::MUTED),
                 );
                 if ui
                     .add_enabled_ui(prompt_enabled && card.can_auto_apply, |ui| {
-                        link_button(ui, "自动生成专属 Key 并应用", 12.0)
+                        link_button(ui, "自动签发并应用", 12.0)
                     })
                     .inner
                     .clicked()
@@ -838,13 +838,13 @@ fn render_inline_key_editor_card(
                 }
             } else {
                 ui.label(
-                    RichText::new("还没有 API Key？")
+                    RichText::new("没有 Key？")
                         .size(12.0)
                         .color(Palette::MUTED),
                 );
                 if ui
                     .add_enabled_ui(prompt_enabled, |ui| {
-                        link_button(ui, "登录 / 注册账号并自动获取 →", 12.0)
+                        link_button(ui, "登录账号自动获取 →", 12.0)
                     })
                     .inner
                     .clicked()
@@ -912,7 +912,7 @@ fn render_inline_cursor_guide(
             if copyable_value_box(
                 ui,
                 &base_url,
-                "复制地址",
+                "复制",
                 model.cursor_setup.copied_field == Some("base_url"),
                 !busy,
             ) {
@@ -944,7 +944,7 @@ fn render_inline_cursor_guide(
                 });
             let can_copy_key = !busy && model.cursor_setup.raw_key.is_some();
             let key_copied = model.cursor_setup.copied_field == Some("api_key");
-            if copyable_value_box(ui, &display_key, "复制 Key", key_copied, can_copy_key)
+            if copyable_value_box(ui, &display_key, "复制", key_copied, can_copy_key)
                 && let Some(secret) = model.cursor_setup.raw_key.clone()
             {
                 model.cursor_setup.copied_field = Some("api_key");
@@ -973,7 +973,7 @@ fn render_inline_cursor_guide(
             if copyable_value_box(
                 ui,
                 &rec_model,
-                "复制模型",
+                "复制",
                 model.cursor_setup.copied_field == Some("model"),
                 !busy,
             ) {
@@ -1051,7 +1051,7 @@ fn render_inline_cursor_guide(
                 ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                 if ui
                     .add_enabled_ui(!busy && cursor_has_key, |ui| {
-                        primary_button(ui, "我已完成配置", Some(vec2(0.0, 32.0)), 12.5)
+                        primary_button(ui, "已完成", Some(vec2(0.0, 32.0)), 12.5)
                     })
                     .inner
                     .clicked()
@@ -1064,7 +1064,7 @@ fn render_inline_cursor_guide(
                 }
                 if ui
                     .add_enabled_ui(!busy && cursor_has_key, |ui| {
-                        accent_soft_button(ui, "立即测试连接", Some(vec2(0.0, 32.0)), 12.5)
+                        accent_soft_button(ui, "测试", Some(vec2(0.0, 32.0)), 12.5)
                     })
                     .inner
                     .clicked()
@@ -1077,7 +1077,7 @@ fn render_inline_cursor_guide(
                 }
                 if ui
                     .add_enabled_ui(!busy && cursor_installed, |ui| {
-                        secondary_button(ui, "启动 Cursor", Some(vec2(0.0, 32.0)), 12.5)
+                        secondary_button(ui, "启动", Some(vec2(0.0, 32.0)), 12.5)
                     })
                     .inner
                     .clicked()
@@ -1098,8 +1098,8 @@ fn render_smart_top_banner(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAc
 
     if !s.signed_in {
         Frame::new()
-            .fill(Palette::SURFACE_2)
-            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+            .fill(Palette::CARD)
+            .stroke(Stroke::new(1.0_f32, Palette::CARD_BORDER))
             .corner_radius(CornerRadius::same(Metrics::CARD_RADIUS))
             .inner_margin(Margin::symmetric(14, 9))
             .show(ui, |ui| {
@@ -1111,7 +1111,7 @@ fn render_smart_top_banner(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAc
                         ui.spacing_mut().item_spacing.x = 6.0;
                         if ui
                             .add_enabled_ui(enabled, |ui| {
-                                accent_soft_button(ui, "登录 / 注册", Some(vec2(0.0, 28.0)), 12.0)
+                                primary_button(ui, "登录账号", Some(vec2(0.0, 28.0)), 12.0)
                             })
                             .inner
                             .clicked()
@@ -1130,10 +1130,10 @@ fn render_smart_top_banner(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAc
                                 ui.add(
                                     Label::new(
                                         RichText::new(
-                                            "当前为手动 Key 模式 · 登录后可兑换 CDK、一键配置并查看省量",
+                                            "手动 Key 模式 · 登录账号解锁一键配置、CDK 兑换与省量统计",
                                         )
-                                        .size(12.0)
-                                        .color(Palette::SLATE_600),
+                                        .size(12.5)
+                                        .color(Palette::INK_SUB),
                                     )
                                     .truncate(),
                                 );
@@ -1169,7 +1169,7 @@ fn render_smart_top_banner(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAc
                             .add_enabled_ui(enabled, |ui| {
                                 primary_button(
                                     ui,
-                                    "前往套餐与 CDK →",
+                                    "前往套餐",
                                     Some(vec2(0.0, 28.0)),
                                     12.0,
                                 )
@@ -1298,7 +1298,7 @@ fn render_smart_top_banner(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAc
                     if has_unconfigured_installed
                         && ui
                             .add_enabled_ui(enabled, |ui| {
-                                primary_button(ui, "一键配置全部", Some(vec2(0.0, 28.0)), 12.0)
+                                primary_button(ui, "一键配置", Some(vec2(0.0, 28.0)), 12.0)
                             })
                             .inner
                             .clicked()

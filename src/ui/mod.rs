@@ -17,5 +17,3 @@ mod plan_view;
 mod settings_view;
 #[cfg(feature = "desktop")]
 pub mod view;
-#[cfg(feature = "desktop")]
-mod welcome;

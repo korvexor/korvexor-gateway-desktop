@@ -1,20 +1,20 @@
 use crate::ui::components::{
-    accent_soft_button, card_frame, horizontal_divider, inline_confirm_strip, link_button,
-    primary_button, profile_stat_card, progress_bar, quiet_button, secondary_button, tab_button,
+    accent_soft_button, card_frame, danger_button, horizontal_divider, inline_confirm_strip,
+    labeled_divider, link_button, pill_chip, primary_button, profile_stat_card, progress_bar,
+    quiet_button, secondary_button, tab_button,
 };
-use crate::ui::model::{
-    ACCOUNTS_URL, AccountPanel, AppModel, InlineConfirm, WorkspaceRoute,
-};
-use crate::ui::theme::Palette;
+use crate::ui::model::{ACCOUNTS_URL, AccountPanel, AppModel, InlineConfirm, WorkspaceRoute};
+use crate::ui::theme::{Metrics, Palette};
 use crate::ui::view::UiAction;
 use egui::{
-    Align, CornerRadius, FontId, Frame, Key, Label, Layout, Margin, RichText, ScrollArea, Stroke,
-    TextEdit, Ui, vec2,
+    Align, Color32, CornerRadius, FontId, Frame, Image, Key, Label, Layout, Margin, Rect, RichText,
+    ScrollArea, Shadow, Stroke, TextEdit, TextureHandle, Ui, pos2, vec2,
 };
 
 pub(super) fn render_account_view(
     ui: &mut Ui,
     model: &mut AppModel,
+    logo: Option<&TextureHandle>,
     actions: &mut Vec<UiAction>,
 ) {
     let locked = model.busy || model.account_loading;
@@ -25,131 +25,402 @@ pub(super) fn render_account_view(
     let console_url = model.console_url();
     let upgrade_url = model.profile_upgrade_url();
     let pending_web_login_url = model.pending_web_login_url.clone();
-    let show_back_to_welcome = model.account_opened_from_welcome && !model.account.signed_in;
     let pending_logout_confirm = matches!(model.pending_confirm, Some(InlineConfirm::Logout));
 
+    if model.account_form.panel == AccountPanel::Profile {
+        render_signed_in_profile(
+            ui,
+            &profile_view,
+            locked,
+            pending_logout_confirm,
+            &console_url,
+            &upgrade_url,
+            actions,
+        );
+        return;
+    }
+
     ScrollArea::vertical()
-        .id_salt("account_scroll")
+        .id_salt("account_split_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let avail_w = ui.available_width();
-            let card_w = avail_w.min(540.0);
-            let side_pad = ((avail_w - card_w) * 0.5).max(0.0);
+            let avail_h = ui.available_height();
+            let split_w = avail_w.min(940.0).max(580.0_f32.min(avail_w));
+            let side_pad = ((avail_w - split_w) * 0.5).max(0.0);
+            let card_min_h = (avail_h - 16.0).clamp(470.0, 560.0);
+            let top_pad = ((avail_h - card_min_h) * 0.35).clamp(4.0, 22.0);
 
-            ui.add_space(6.0);
+            ui.add_space(top_pad);
             ui.horizontal_top(|ui| {
                 if side_pad > 0.0 {
                     ui.add_space(side_pad);
                 }
 
-                ui.allocate_ui_with_layout(
-                    vec2(card_w, 0.0),
-                    Layout::top_down(Align::LEFT),
-                    |ui| {
-                        ui.set_width(card_w);
+                let left_w = (split_w * 0.44).floor().max(240.0);
+                let right_w = (split_w - left_w).max(320.0);
 
-                        if show_back_to_welcome {
-                            if ui
-                                .add_enabled_ui(!locked, |ui| {
-                                    quiet_button(ui, "← 返回欢迎页", 12.5)
-                                })
-                                .inner
-                                .clicked()
-                            {
-                                actions.push(UiAction::ReturnToWelcome);
-                            }
-                            ui.add_space(6.0);
-                        }
+                // Unified Split Card Container
+                Frame::new()
+                    .fill(Palette::CARD)
+                    .stroke(Stroke::new(1.0_f32, Palette::CARD_BORDER))
+                    .shadow(Shadow {
+                        offset: [0, 2],
+                        blur: 8,
+                        spread: 0,
+                        color: Palette::CARD_SHADOW,
+                    })
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::ZERO)
+                    .show(ui, |ui| {
+                        ui.set_width(split_w);
+                        ui.set_min_height(card_min_h);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
 
-                        card_frame()
-                            .corner_radius(CornerRadius::same(12))
-                            .inner_margin(Margin::same(20))
-                            .show(ui, |ui| {
-                                let content_width = (card_w - 40.0).max(280.0);
-                                ui.set_width(content_width);
-                                render_account_card_body(
-                                    ui,
-                                    &mut model.account_form,
-                                    content_width,
-                                    locked,
-                                    oidc_pending,
-                                    pending_logout_confirm,
-                                    &profile_view,
-                                    &resend_label,
-                                    can_resend,
-                                    &console_url,
-                                    &upgrade_url,
-                                    &pending_web_login_url,
-                                    actions,
-                                );
-                            });
-                        ui.add_space(12.0);
-                    },
-                );
+                            // Left Panel (~44%): Deep-Slate Gradient Brand Showcase
+                            render_brand_split_panel(ui, left_w, card_min_h, logo);
+
+                            // Right Panel (~56%): Spacious Auth Surface
+                            ui.allocate_ui_with_layout(
+                                vec2(right_w, card_min_h),
+                                Layout::top_down(Align::LEFT),
+                                |ui| {
+                                    Frame::new()
+                                        .fill(Palette::CARD)
+                                        .corner_radius(CornerRadius {
+                                            nw: 0,
+                                            sw: 0,
+                                            ne: 12,
+                                            se: 12,
+                                        })
+                                        .inner_margin(Margin::symmetric(28, 26))
+                                        .show(ui, |ui| {
+                                            let inner_w = (right_w - 56.0).max(260.0);
+                                            ui.set_width(inner_w);
+                                            ui.set_min_height((card_min_h - 52.0).max(360.0));
+                                            render_auth_right_panel(
+                                                ui,
+                                                &mut model.account_form,
+                                                locked,
+                                                oidc_pending,
+                                                &resend_label,
+                                                can_resend,
+                                                &pending_web_login_url,
+                                                actions,
+                                            );
+                                        });
+                                },
+                            );
+                        });
+                    });
             });
+            ui.add_space(12.0);
         });
 }
 
+fn paint_vertical_gradient(ui: &Ui, rect: Rect, top: Color32, bottom: Color32, radius: CornerRadius) {
+    // Base rounded clip fill
+    ui.painter().rect_filled(rect, radius, bottom);
+    let steps = 28;
+    let strip_h = rect.height() / steps as f32;
+    for i in 0..steps {
+        let t = i as f32 / (steps - 1) as f32;
+        let lerp = |a: u8, b: u8| -> u8 {
+            ((a as f32) + ((b as f32) - (a as f32)) * t).round().clamp(0.0, 255.0) as u8
+        };
+        let color = Color32::from_rgb(
+            lerp(top.r(), bottom.r()),
+            lerp(top.g(), bottom.g()),
+            lerp(top.b(), bottom.b()),
+        );
+        let y0 = rect.top() + i as f32 * strip_h;
+        let y1 = if i + 1 == steps {
+            rect.bottom()
+        } else {
+            y0 + strip_h + 0.6
+        };
+        let strip = Rect::from_min_max(pos2(rect.left(), y0), pos2(rect.right(), y1));
+        let strip_radius = if i == 0 {
+            CornerRadius {
+                nw: radius.nw,
+                ne: radius.ne,
+                sw: 0,
+                se: 0,
+            }
+        } else if i + 1 == steps {
+            CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: radius.sw,
+                se: radius.se,
+            }
+        } else {
+            CornerRadius::ZERO
+        };
+        ui.painter().rect_filled(strip, strip_radius, color);
+    }
+    // Subtle cyan top accent bar on brand edge
+    let accent_bar = Rect::from_min_size(
+        pos2(rect.left() + 26.0, rect.top() + 22.0),
+        vec2(36.0, 3.0),
+    );
+    ui.painter()
+        .rect_filled(accent_bar, CornerRadius::same(2), Palette::BRAND_DARK_ACCENT);
+}
+
+fn render_brand_split_panel(
+    ui: &mut Ui,
+    width: f32,
+    min_height: f32,
+    logo: Option<&TextureHandle>,
+) {
+    let left_radius = CornerRadius {
+        nw: 12,
+        sw: 12,
+        ne: 0,
+        se: 0,
+    };
+
+    ui.allocate_ui_with_layout(
+        vec2(width, min_height),
+        Layout::top_down(Align::LEFT),
+        |ui| {
+            let panel_rect = Rect::from_min_size(ui.cursor().min, vec2(width, min_height));
+            paint_vertical_gradient(
+                ui,
+                panel_rect,
+                Palette::BRAND_DARK_TOP,
+                Palette::BRAND_DARK_BOTTOM,
+                left_radius,
+            );
+
+            Frame::new()
+                .fill(Color32::TRANSPARENT)
+                .inner_margin(Margin {
+                    left: 26,
+                    right: 24,
+                    top: 38,
+                    bottom: 24,
+                })
+                .show(ui, |ui| {
+                    let inner_w = (width - 50.0).max(180.0);
+                    ui.set_width(inner_w);
+                    ui.set_min_height((min_height - 62.0).max(340.0));
+
+                    // Brand Identity
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if let Some(tex) = logo {
+                            ui.add(Image::new((tex.id(), vec2(40.0, 40.0))));
+                        }
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(
+                                RichText::new("Korvexor Gateway")
+                                    .size(16.5)
+                                    .strong()
+                                    .color(Palette::BRAND_DARK_INK),
+                            );
+                            ui.label(
+                                RichText::new("国内直连 · api.korvexor.cn")
+                                    .size(11.5)
+                                    .color(Palette::BRAND_DARK_ACCENT),
+                            );
+                        });
+                    });
+
+                    ui.add_space(24.0);
+
+                    ui.add(
+                        Label::new(
+                            RichText::new("一站式接入你的\nAI 编程工具")
+                                .size(22.0)
+                                .strong()
+                                .color(Palette::BRAND_DARK_INK),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(8.0);
+                    ui.add(
+                        Label::new(
+                            RichText::new("统一管理密钥、路由与客户端配置，开箱即用。")
+                                .size(12.5)
+                                .color(Palette::BRAND_DARK_MUTED),
+                        )
+                        .wrap(),
+                    );
+
+                    ui.add_space(24.0);
+
+                    // 3 Clean Value Bullets
+                    for (title, desc) in [
+                        ("多工具一键配置", "Codex、Claude Code、Cursor、OpenCode"),
+                        ("托管 / BYOK 灵活路由", "体验卡、月卡 CDK 或绑定自有上游 Key"),
+                        ("签名自动更新", "Ed25519 双重校验，长对话自动省 Token"),
+                    ] {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 9.0;
+                            ui.add_space(1.0);
+                            ui.label(
+                                RichText::new("●")
+                                    .size(8.5)
+                                    .color(Palette::BRAND_DARK_ACCENT),
+                            );
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(
+                                    RichText::new(title)
+                                        .size(13.0)
+                                        .strong()
+                                        .color(Palette::BRAND_DARK_INK),
+                                );
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(desc)
+                                            .size(11.5)
+                                            .color(Palette::BRAND_DARK_MUTED),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        });
+                        ui.add_space(13.0);
+                    }
+
+                    // Bottom Security Footer
+                    ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                        ui.add(
+                            Label::new(
+                                RichText::new("密钥仅存储于系统安全凭据库，绝不明文落盘")
+                                    .size(11.0)
+                                    .color(Palette::BRAND_DARK_MUTED),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(8.0);
+                        let line_rect = ui.available_rect_before_wrap();
+                        ui.painter().line_segment(
+                            [
+                                pos2(line_rect.left(), line_rect.bottom()),
+                                pos2(line_rect.right(), line_rect.bottom()),
+                            ],
+                            Stroke::new(1.0_f32, Palette::BRAND_DARK_BORDER),
+                        );
+                    });
+                });
+        },
+    );
+}
+
+fn styled_auth_input(
+    ui: &mut Ui,
+    value: &mut String,
+    hint: &str,
+    password: bool,
+    enabled: bool,
+) -> egui::Response {
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.scope(|ui| {
+            let w = &mut ui.visuals_mut().widgets;
+            w.inactive.bg_fill = Palette::CARD;
+            w.inactive.bg_stroke = Stroke::new(1.0_f32, Palette::INPUT_BORDER);
+            w.hovered.bg_stroke = Stroke::new(1.0_f32, Palette::SLATE_600);
+            w.active.bg_stroke = Stroke::new(1.5_f32, Palette::INPUT_FOCUS);
+            ui.add_sized(
+                vec2(ui.available_width(), 38.0),
+                TextEdit::singleline(value)
+                    .password(password)
+                    .hint_text(RichText::new(hint).color(Palette::PLACEHOLDER))
+                    .margin(Margin::symmetric(12, 9)),
+            )
+        })
+        .inner
+    })
+    .inner
+}
+
 #[allow(clippy::too_many_arguments)]
-fn render_account_card_body(
+fn render_auth_right_panel(
     ui: &mut Ui,
     form: &mut crate::ui::model::AccountFormState,
-    content_width: f32,
     locked: bool,
     oidc_pending: bool,
-    pending_logout_confirm: bool,
-    profile_view: &crate::ui::model::AccountProfileView,
     resend_label: &str,
     can_resend: bool,
-    console_url: &str,
-    upgrade_url: &str,
     pending_web_login_url: &str,
     actions: &mut Vec<UiAction>,
 ) {
-    // Header
-    ui.horizontal(|ui| {
-        let title = match form.panel {
-            AccountPanel::Profile => "Korvexor 账号概览",
-            AccountPanel::Verify => "验证邮箱地址",
-            AccountPanel::Register | AccountPanel::Login => "登录或注册 Korvexor 账号",
-        };
-        ui.label(
-            RichText::new(title)
-                .size(16.5)
-                .strong()
-                .color(Palette::INK),
-        );
-    });
+    let title = match form.panel {
+        AccountPanel::Verify => "验证邮箱",
+        AccountPanel::Register => "创建账号",
+        AccountPanel::Login | AccountPanel::Profile => "登录账号",
+    };
+    ui.label(RichText::new(title).size(18.0).strong().color(Palette::INK));
+    ui.add_space(4.0);
+    let subtitle = match form.panel {
+        AccountPanel::Verify => "输入邮件中的 6 位验证码以完成注册",
+        AccountPanel::Register => "注册后可兑换体验卡 CDK 或一键配置客户端",
+        AccountPanel::Login | AccountPanel::Profile => "同步套餐额度，一键签发配置密钥",
+    };
+    ui.label(RichText::new(subtitle).size(12.5).color(Palette::INK_SUB));
 
     if form.show_tabs() {
-        ui.add_space(4.0);
-        ui.add(
-            Label::new(
-                RichText::new("登录后可兑换体验卡 / 月卡 CDK、一键自动配置全部客户端并查看省量统计。")
-                    .size(12.0)
-                    .color(Palette::MUTED),
-            )
-            .wrap(),
-        );
-        ui.add_space(12.0);
+        ui.add_space(16.0);
 
+        // Crisp Segmented Login / Register Tabs
+        Frame::new()
+            .fill(Palette::SURFACE_2)
+            .stroke(Stroke::new(1.0_f32, Palette::CARD_BORDER))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(3))
+            .show(ui, |ui| {
+                let tab_w = (ui.available_width() - 4.0) / 2.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if ui
+                        .add_enabled_ui(!locked && !oidc_pending, |ui| {
+                            tab_button(ui, "登录", form.panel == AccountPanel::Login, tab_w)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        actions.push(UiAction::SwitchAccountPanel(AccountPanel::Login));
+                    }
+                    if ui
+                        .add_enabled_ui(!locked && !oidc_pending, |ui| {
+                            tab_button(ui, "注册", form.panel == AccountPanel::Register, tab_w)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        actions.push(UiAction::SwitchAccountPanel(AccountPanel::Register));
+                    }
+                });
+            });
+
+        ui.add_space(16.0);
+
+        // Prominent Full-Width Primary Browser OIDC Button
         if oidc_pending {
             Frame::new()
                 .fill(Palette::ACCENT_SOFT)
                 .stroke(Stroke::new(1.0_f32, Palette::ACCENT_BORDER))
                 .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(12, 9))
+                .inner_margin(Margin::symmetric(12, 10))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(
-                            RichText::new("正在等待浏览器登录授权…")
-                                .size(12.5)
+                            RichText::new("等待浏览器完成授权…")
+                                .size(13.0)
+                                .strong()
                                 .color(Palette::ACCENT_INK),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if quiet_button(ui, "取消", 12.0).clicked() {
+                            if secondary_button(ui, "取消", Some(vec2(62.0, 26.0)), 12.0).clicked()
+                            {
                                 actions.push(UiAction::CancelOidcLogin);
                             }
                         });
@@ -159,12 +430,7 @@ fn render_account_card_body(
             let full_w = ui.available_width();
             if ui
                 .add_enabled_ui(!locked, |ui| {
-                    accent_soft_button(
-                        ui,
-                        "浏览器一键登录 / 注册 ↗",
-                        Some(vec2(full_w, 36.0)),
-                        13.0,
-                    )
+                    primary_button(ui, "浏览器一键登录", Some(vec2(full_w, 40.0)), 13.5)
                 })
                 .inner
                 .clicked()
@@ -175,50 +441,19 @@ fn render_account_card_body(
             }
         }
 
+        ui.add_space(14.0);
+        labeled_divider(ui, "或使用邮箱账号");
         ui.add_space(12.0);
-        Frame::new()
-            .fill(Palette::SURFACE_2)
-            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::same(3))
-            .show(ui, |ui| {
-                let tab_w = (ui.available_width() - 4.0) / 2.0;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if ui
-                        .add_enabled_ui(!locked, |ui| {
-                            tab_button(
-                                ui,
-                                "邮箱验证码注册",
-                                form.panel == AccountPanel::Register,
-                                tab_w,
-                            )
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        actions.push(UiAction::SwitchAccountPanel(AccountPanel::Register));
-                    }
-                    if ui
-                        .add_enabled_ui(!locked, |ui| {
-                            tab_button(ui, "邮箱密码登录", form.panel == AccountPanel::Login, tab_w)
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        actions.push(UiAction::SwitchAccountPanel(AccountPanel::Login));
-                    }
-                });
-            });
+    } else {
+        ui.add_space(16.0);
     }
 
     if !form.error.is_empty() {
-        ui.add_space(10.0);
         Frame::new()
             .fill(Palette::ERR_BG)
             .stroke(Stroke::new(1.0_f32, Palette::ERR_BORDER))
-            .corner_radius(CornerRadius::same(7))
-            .inner_margin(Margin::symmetric(10, 8))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(12, 9))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.add(
@@ -230,208 +465,38 @@ fn render_account_card_body(
                     .wrap(),
                 );
             });
+        ui.add_space(12.0);
     }
 
-    ui.add_space(14.0);
-
     match form.panel {
-        AccountPanel::Register => {
-            ui.label(
-                RichText::new("邮箱地址")
-                    .size(13.0)
-                    .strong()
-                    .color(Palette::INK),
-            );
-            ui.add_space(4.0);
-            ui.add_enabled_ui(!locked, |ui| {
-                ui.add(
-                    TextEdit::singleline(&mut form.register_email)
-                        .hint_text("you@example.com")
-                        .desired_width(f32::INFINITY)
-                        .margin(Margin::symmetric(10, 7)),
-                )
-            });
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new("设置密码")
-                    .size(13.0)
-                    .strong()
-                    .color(Palette::INK),
-            );
-            ui.add_space(4.0);
-            let pw_resp = ui
-                .add_enabled_ui(!locked, |ui| {
-                    ui.add(
-                        TextEdit::singleline(&mut form.register_password)
-                            .password(true)
-                            .hint_text("至少 8 位密码")
-                            .desired_width(f32::INFINITY)
-                            .margin(Margin::symmetric(10, 7)),
-                    )
-                })
-                .inner;
-            let enter = pw_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !locked;
+        AccountPanel::Login => {
+            ui.label(RichText::new("邮箱").size(13.0).strong().color(Palette::INK));
             ui.add_space(5.0);
-            ui.add(
-                Label::new(
-                    RichText::new("至少 8 位密码，注册后可兑换体验卡或绑定自有 Key")
-                        .size(12.0)
-                        .color(Palette::MUTED),
-                )
-                .wrap(),
+            let email_resp = styled_auth_input(
+                ui,
+                &mut form.login_email,
+                "you@example.com",
+                false,
+                !locked && !oidc_pending,
             );
-
-            if form.email_exists {
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new("该邮箱已注册，")
-                            .size(12.5)
-                            .color(Palette::MUTED),
-                    );
-                    if ui
-                        .add_enabled_ui(!locked, |ui| link_button(ui, "直接去登录 →", 12.5))
-                        .inner
-                        .clicked()
-                    {
-                        actions.push(UiAction::SwitchRegisterToLogin);
-                    }
-                });
+            if email_resp.changed() {
+                form.error.clear();
             }
 
-            ui.add_space(16.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                if ui
-                    .add_enabled_ui(!locked, |ui| {
-                        primary_button(ui, "发送验证码并注册", Some(vec2(0.0, 34.0)), 13.0)
-                    })
-                    .inner
-                    .clicked()
-                    || enter
-                {
-                    actions.push(UiAction::SubmitRegister {
-                        email: form.register_email.clone(),
-                        password: form.register_password.clone(),
-                    });
-                }
-            });
-        }
-
-        AccountPanel::Verify => {
-            let sent_text = format!("验证码已发送至 {}", form.verify_email);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                ui.label(RichText::new(&sent_text).size(12.5).color(Palette::MUTED));
-                if ui
-                    .add_enabled_ui(!locked, |ui| link_button(ui, "修改邮箱", 12.5))
-                    .inner
-                    .clicked()
-                {
-                    actions.push(UiAction::BackToRegister);
-                }
-            });
-
             ui.add_space(12.0);
-            ui.label(
-                RichText::new("6 位邮箱验证码")
-                    .size(13.0)
-                    .strong()
-                    .color(Palette::INK),
+            ui.label(RichText::new("密码").size(13.0).strong().color(Palette::INK));
+            ui.add_space(5.0);
+            let pw_resp = styled_auth_input(
+                ui,
+                &mut form.login_password,
+                "请输入密码",
+                true,
+                !locked && !oidc_pending,
             );
-            ui.add_space(4.0);
-            let code_resp = ui
-                .add_enabled_ui(!locked, |ui| {
-                    ui.add(
-                        TextEdit::singleline(&mut form.verify_code)
-                            .font(FontId::monospace(18.0))
-                            .hint_text("000000")
-                            .char_limit(6)
-                            .desired_width(f32::INFINITY)
-                            .margin(Margin::symmetric(10, 8)),
-                    )
-                })
-                .inner;
-            let enter =
-                code_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !locked;
-
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                ui.label(
-                    RichText::new(&form.verify_hint)
-                        .size(12.5)
-                        .color(Palette::MUTED),
-                );
-                if ui
-                    .add_enabled_ui(can_resend, |ui| link_button(ui, resend_label, 12.5))
-                    .inner
-                    .clicked()
-                {
-                    actions.push(UiAction::ResendCode);
-                }
-            });
-
-            ui.add_space(16.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                if ui
-                    .add_enabled_ui(!locked, |ui| {
-                        primary_button(ui, "验证并登录", Some(vec2(0.0, 34.0)), 13.0)
-                    })
-                    .inner
-                    .clicked()
-                    || enter
-                {
-                    actions.push(UiAction::SubmitVerify {
-                        code: form.verify_code.clone(),
-                    });
-                }
-                if ui
-                    .add_enabled_ui(!locked, |ui| secondary_button(ui, "返回上一步", Some(vec2(0.0, 34.0)), 12.5))
-                    .inner
-                    .clicked()
-                {
-                    actions.push(UiAction::BackToRegister);
-                }
-            });
-        }
-
-        AccountPanel::Login => {
-            ui.label(
-                RichText::new("邮箱地址")
-                    .size(13.0)
-                    .strong()
-                    .color(Palette::INK),
-            );
-            ui.add_space(4.0);
-            ui.add_enabled_ui(!locked, |ui| {
-                ui.add(
-                    TextEdit::singleline(&mut form.login_email)
-                        .hint_text("you@example.com")
-                        .desired_width(f32::INFINITY)
-                        .margin(Margin::symmetric(10, 7)),
-                )
-            });
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new("密码")
-                    .size(13.0)
-                    .strong()
-                    .color(Palette::INK),
-            );
-            ui.add_space(4.0);
-            let pw_resp = ui
-                .add_enabled_ui(!locked, |ui| {
-                    ui.add(
-                        TextEdit::singleline(&mut form.login_password)
-                            .password(true)
-                            .desired_width(f32::INFINITY)
-                            .margin(Margin::symmetric(10, 7)),
-                    )
-                })
-                .inner;
-            let enter = pw_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !locked;
+            let enter = pw_resp.lost_focus()
+                && ui.input(|i| i.key_pressed(Key::Enter))
+                && !locked
+                && !oidc_pending;
 
             if let Some(msg) = &form.turnstile_message {
                 let url = form
@@ -460,7 +525,12 @@ fn render_account_card_body(
                         ui.add_space(8.0);
                         if ui
                             .add_enabled_ui(!locked, |ui| {
-                                primary_button(ui, "去网页登录 ↗", Some(vec2(0.0, 30.0)), 12.5)
+                                accent_soft_button(
+                                    ui,
+                                    "网页登录 ↗",
+                                    Some(vec2(0.0, 30.0)),
+                                    12.5,
+                                )
                             })
                             .inner
                             .clicked()
@@ -470,131 +540,429 @@ fn render_account_card_body(
                     });
             }
 
-            ui.add_space(16.0);
+            ui.add_space(18.0);
+            let full_w = ui.available_width();
+            if ui
+                .add_enabled_ui(!locked && !oidc_pending, |ui| {
+                    secondary_button(ui, "邮箱登录", Some(vec2(full_w, 38.0)), 13.0)
+                })
+                .inner
+                .clicked()
+                || enter
+            {
+                actions.push(UiAction::SubmitLogin {
+                    email: form.login_email.clone(),
+                    password: form.login_password.clone(),
+                });
+            }
+        }
+
+        AccountPanel::Register => {
+            ui.label(RichText::new("邮箱").size(13.0).strong().color(Palette::INK));
+            ui.add_space(5.0);
+            let email_resp = styled_auth_input(
+                ui,
+                &mut form.register_email,
+                "you@example.com",
+                false,
+                !locked && !oidc_pending,
+            );
+            if email_resp.changed() {
+                form.error.clear();
+            }
+
+            ui.add_space(12.0);
+            ui.label(RichText::new("密码").size(13.0).strong().color(Palette::INK));
+            ui.add_space(5.0);
+            let pw_resp = styled_auth_input(
+                ui,
+                &mut form.register_password,
+                "至少 8 位密码",
+                true,
+                !locked && !oidc_pending,
+            );
+            let enter = pw_resp.lost_focus()
+                && ui.input(|i| i.key_pressed(Key::Enter))
+                && !locked
+                && !oidc_pending;
+
+            if form.email_exists {
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("该邮箱已注册，").size(12.5).color(Palette::INK_SUB));
+                    if ui
+                        .add_enabled_ui(!locked, |ui| link_button(ui, "去登录 →", 12.5))
+                        .inner
+                        .clicked()
+                    {
+                        actions.push(UiAction::SwitchRegisterToLogin);
+                    }
+                });
+            }
+
+            ui.add_space(18.0);
+            let full_w = ui.available_width();
+            if ui
+                .add_enabled_ui(!locked && !oidc_pending, |ui| {
+                    secondary_button(ui, "注册并发送验证码", Some(vec2(full_w, 38.0)), 13.0)
+                })
+                .inner
+                .clicked()
+                || enter
+            {
+                actions.push(UiAction::SubmitRegister {
+                    email: form.register_email.clone(),
+                    password: form.register_password.clone(),
+                });
+            }
+        }
+
+        AccountPanel::Verify => {
+            let sent_text = format!("验证码已发送至 {}", form.verify_email);
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                ui.label(RichText::new(&sent_text).size(12.5).color(Palette::INK_SUB));
+                if ui
+                    .add_enabled_ui(!locked, |ui| link_button(ui, "修改邮箱", 12.5))
+                    .inner
+                    .clicked()
+                {
+                    actions.push(UiAction::BackToRegister);
+                }
+            });
+
+            ui.add_space(14.0);
+            ui.label(
+                RichText::new("6 位验证码")
+                    .size(13.0)
+                    .strong()
+                    .color(Palette::INK),
+            );
+            ui.add_space(5.0);
+            let code_resp = ui
+                .add_enabled_ui(!locked, |ui| {
+                    ui.scope(|ui| {
+                        let w = &mut ui.visuals_mut().widgets;
+                        w.inactive.bg_fill = Palette::CARD;
+                        w.inactive.bg_stroke = Stroke::new(1.0_f32, Palette::INPUT_BORDER);
+                        w.active.bg_stroke = Stroke::new(1.5_f32, Palette::INPUT_FOCUS);
+                        ui.add_sized(
+                            vec2(ui.available_width(), 42.0),
+                            TextEdit::singleline(&mut form.verify_code)
+                                .font(FontId::monospace(18.0))
+                                .hint_text(RichText::new("000000").color(Palette::PLACEHOLDER))
+                                .char_limit(6)
+                                .margin(Margin::symmetric(12, 9)),
+                        )
+                    })
+                    .inner
+                })
+                .inner;
+            let enter =
+                code_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !locked;
+
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                ui.label(
+                    RichText::new(&form.verify_hint)
+                        .size(12.5)
+                        .color(Palette::MUTED),
+                );
+                if ui
+                    .add_enabled_ui(can_resend, |ui| link_button(ui, resend_label, 12.5))
+                    .inner
+                    .clicked()
+                {
+                    actions.push(UiAction::ResendCode);
+                }
+            });
+
+            ui.add_space(18.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
                 if ui
                     .add_enabled_ui(!locked, |ui| {
-                        primary_button(ui, "登录", Some(vec2(100.0, 34.0)), 13.0)
+                        primary_button(ui, "验证登录", Some(vec2(124.0, 38.0)), 13.0)
                     })
                     .inner
                     .clicked()
                     || enter
                 {
-                    actions.push(UiAction::SubmitLogin {
-                        email: form.login_email.clone(),
-                        password: form.login_password.clone(),
+                    actions.push(UiAction::SubmitVerify {
+                        code: form.verify_code.clone(),
                     });
                 }
-            });
-        }
-
-        AccountPanel::Profile => {
-            let col_w = (content_width - 10.0) / 2.0;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                profile_stat_card(ui, "账号邮箱", &profile_view.email, col_w);
-                profile_stat_card(ui, "工作区", &profile_view.workspace, col_w);
-            });
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                profile_stat_card(ui, "套餐方案", &profile_view.tier, col_w);
-                profile_stat_card(ui, "近 30 天用量与省量", &profile_view.usage_30d, col_w);
-            });
-
-            if let Some(meter) = &profile_view.trial_meter {
-                ui.add_space(12.0);
-                Frame::new()
-                    .fill(Palette::SURFACE)
-                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(12, 10))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("体验卡余量")
-                                    .size(12.5)
-                                    .color(Palette::MUTED),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(&meter.text)
-                                        .size(12.5)
-                                        .strong()
-                                        .color(Palette::INK),
-                                );
-                            });
-                        });
-                        ui.add_space(6.0);
-                        progress_bar(ui, meter.percent, meter.warn);
-                    });
-            }
-
-            ui.add_space(14.0);
-            horizontal_divider(ui);
-            ui.add_space(12.0);
-
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                 if ui
                     .add_enabled_ui(!locked, |ui| {
-                        primary_button(ui, "套餐与 CDK", Some(vec2(0.0, 32.0)), 12.5)
+                        secondary_button(ui, "返回", Some(vec2(82.0, 38.0)), 13.0)
                     })
                     .inner
                     .clicked()
                 {
-                    actions.push(UiAction::Navigate(WorkspaceRoute::PlanCdk));
-                }
-                if ui
-                    .add_enabled_ui(!locked, |ui| {
-                        secondary_button(ui, "打开控制台 ↗", Some(vec2(0.0, 32.0)), 12.5)
-                    })
-                    .inner
-                    .clicked()
-                {
-                    actions.push(UiAction::OpenExternal(console_url.to_owned()));
-                }
-                if ui
-                    .add_enabled_ui(!locked, |ui| quiet_button(ui, "升级 / 绑 Key ↗", 12.5))
-                    .inner
-                    .clicked()
-                {
-                    actions.push(UiAction::OpenExternal(upgrade_url.to_owned()));
-                }
-                if ui
-                    .add_enabled_ui(!locked, |ui| quiet_button(ui, "刷新状态", 12.5))
-                    .inner
-                    .clicked()
-                {
-                    actions.push(UiAction::RefreshAccount(true));
-                }
-                if !pending_logout_confirm
-                    && ui
-                        .add_enabled_ui(!locked, |ui| quiet_button(ui, "退出登录", 12.5))
-                        .inner
-                        .clicked()
-                {
-                    actions.push(UiAction::RequestConfirm(InlineConfirm::Logout));
+                    actions.push(UiAction::BackToRegister);
                 }
             });
-
-            if pending_logout_confirm {
-                ui.add_space(10.0);
-                let (confirmed, cancelled) = inline_confirm_strip(
-                    ui,
-                    "确认退出当前 Korvexor 账号？",
-                    "退出登录不会删除本机已写入的客户端配置。",
-                    "确认退出",
-                    !locked,
-                );
-                if confirmed {
-                    actions.push(UiAction::ExecuteConfirm(InlineConfirm::Logout));
-                } else if cancelled {
-                    actions.push(UiAction::CancelConfirm);
-                }
-            }
         }
+
+        AccountPanel::Profile => {}
     }
+}
+
+fn render_signed_in_profile(
+    ui: &mut Ui,
+    profile_view: &crate::ui::model::AccountProfileView,
+    locked: bool,
+    pending_logout_confirm: bool,
+    console_url: &str,
+    upgrade_url: &str,
+    actions: &mut Vec<UiAction>,
+) {
+    ScrollArea::vertical()
+        .id_salt("account_profile_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let avail_w = ui.available_width();
+            let content_w = avail_w.min(940.0);
+            let side_pad = ((avail_w - content_w) * 0.5).max(0.0);
+
+            ui.horizontal_top(|ui| {
+                if side_pad > 0.0 {
+                    ui.add_space(side_pad);
+                }
+
+                ui.allocate_ui_with_layout(
+                    vec2(content_w, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.set_width(content_w);
+
+                        // Identity Hero Card
+                        card_frame()
+                            .corner_radius(CornerRadius::same(Metrics::CARD_RADIUS))
+                            .inner_margin(Margin::symmetric(20, 18))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    // Avatar Badge
+                                    let initial = profile_view
+                                        .email
+                                        .chars()
+                                        .next()
+                                        .filter(|c| c.is_alphanumeric())
+                                        .map(|c| c.to_ascii_uppercase().to_string())
+                                        .unwrap_or_else(|| "K".to_owned());
+                                    let (avatar_rect, _) =
+                                        ui.allocate_exact_size(vec2(44.0, 44.0), egui::Sense::hover());
+                                    ui.painter().rect_filled(
+                                        avatar_rect,
+                                        CornerRadius::same(22),
+                                        Palette::ACCENT,
+                                    );
+                                    let galley = ui.fonts(|f| {
+                                        f.layout_no_wrap(
+                                            initial,
+                                            FontId::proportional(18.0),
+                                            Color32::WHITE,
+                                        )
+                                    });
+                                    ui.painter().galley(
+                                        pos2(
+                                            avatar_rect.center().x - galley.size().x * 0.5,
+                                            avatar_rect.center().y - galley.size().y * 0.5,
+                                        ),
+                                        galley,
+                                        Color32::WHITE,
+                                    );
+
+                                    ui.add_space(6.0);
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 3.0;
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(&profile_view.email)
+                                                    .size(16.0)
+                                                    .strong()
+                                                    .color(Palette::INK),
+                                            );
+                                            pill_chip(
+                                                ui,
+                                                &profile_view.tier,
+                                                Palette::ACCENT_SOFT,
+                                                Palette::ACCENT_BORDER,
+                                                Palette::ACCENT_INK,
+                                            );
+                                        });
+                                        ui.label(
+                                            RichText::new(format!("工作区：{}", profile_view.workspace))
+                                                .size(12.5)
+                                                .color(Palette::INK_SUB),
+                                        );
+                                    });
+
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        if !pending_logout_confirm
+                                            && ui
+                                                .add_enabled_ui(!locked, |ui| {
+                                                    danger_button(
+                                                        ui,
+                                                        "退出登录",
+                                                        Some(vec2(0.0, 32.0)),
+                                                        12.5,
+                                                    )
+                                                })
+                                                .inner
+                                                .clicked()
+                                        {
+                                            actions.push(UiAction::RequestConfirm(
+                                                InlineConfirm::Logout,
+                                            ));
+                                        }
+                                        if ui
+                                            .add_enabled_ui(!locked, |ui| {
+                                                secondary_button(
+                                                    ui,
+                                                    "刷新",
+                                                    Some(vec2(0.0, 32.0)),
+                                                    12.5,
+                                                )
+                                            })
+                                            .inner
+                                            .clicked()
+                                        {
+                                            actions.push(UiAction::RefreshAccount(true));
+                                        }
+                                    });
+                                });
+
+                                if pending_logout_confirm {
+                                    ui.add_space(12.0);
+                                    let (confirmed, cancelled) = inline_confirm_strip(
+                                        ui,
+                                        "确认退出当前账号？",
+                                        "退出登录不会删除本机已写入的客户端配置。",
+                                        "确认退出",
+                                        !locked,
+                                    );
+                                    if confirmed {
+                                        actions.push(UiAction::ExecuteConfirm(
+                                            InlineConfirm::Logout,
+                                        ));
+                                    } else if cancelled {
+                                        actions.push(UiAction::CancelConfirm);
+                                    }
+                                }
+                            });
+
+                        ui.add_space(12.0);
+
+                        // Account Metrics & Actions Card
+                        card_frame()
+                            .corner_radius(CornerRadius::same(Metrics::CARD_RADIUS))
+                            .inner_margin(Margin::symmetric(20, 18))
+                            .show(ui, |ui| {
+                                let inner_w = ui.available_width();
+                                ui.set_width(inner_w);
+
+                                let col_w = (inner_w - 12.0) / 2.0;
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 12.0;
+                                    profile_stat_card(ui, "账号邮箱", &profile_view.email, col_w);
+                                    profile_stat_card(ui, "工作区", &profile_view.workspace, col_w);
+                                });
+                                ui.add_space(10.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 12.0;
+                                    profile_stat_card(ui, "当前套餐", &profile_view.tier, col_w);
+                                    profile_stat_card(
+                                        ui,
+                                        "近 30 天用量与省量",
+                                        &profile_view.usage_30d,
+                                        col_w,
+                                    );
+                                });
+
+                                if let Some(meter) = &profile_view.trial_meter {
+                                    ui.add_space(12.0);
+                                    Frame::new()
+                                        .fill(Palette::CANVAS)
+                                        .stroke(Stroke::new(1.0_f32, Palette::CARD_BORDER))
+                                        .corner_radius(CornerRadius::same(9))
+                                        .inner_margin(Margin::symmetric(14, 11))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new("体验卡余量")
+                                                        .size(12.5)
+                                                        .color(Palette::INK_SUB),
+                                                );
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new(&meter.text)
+                                                                .size(13.0)
+                                                                .strong()
+                                                                .color(Palette::INK),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                            ui.add_space(6.0);
+                                            progress_bar(ui, meter.percent, meter.warn);
+                                        });
+                                }
+
+                                ui.add_space(16.0);
+                                horizontal_divider(ui);
+                                ui.add_space(14.0);
+
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                                    if ui
+                                        .add_enabled_ui(!locked, |ui| {
+                                            primary_button(
+                                                ui,
+                                                "套餐",
+                                                Some(vec2(0.0, 32.0)),
+                                                12.5,
+                                            )
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        actions.push(UiAction::Navigate(WorkspaceRoute::PlanCdk));
+                                    }
+                                    if ui
+                                        .add_enabled_ui(!locked, |ui| {
+                                            secondary_button(
+                                                ui,
+                                                "控制台 ↗",
+                                                Some(vec2(0.0, 32.0)),
+                                                12.5,
+                                            )
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        actions.push(UiAction::OpenExternal(console_url.to_owned()));
+                                    }
+                                    if ui
+                                        .add_enabled_ui(!locked, |ui| {
+                                            quiet_button(ui, "升级 / 绑 Key ↗", 12.5)
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        actions.push(UiAction::OpenExternal(upgrade_url.to_owned()));
+                                    }
+                                });
+                            });
+                    },
+                );
+            });
+            ui.add_space(12.0);
+        });
 }

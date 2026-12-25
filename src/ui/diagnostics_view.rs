@@ -45,9 +45,9 @@ fn render_diagnostics_toolbar(ui: &mut Ui, model: &AppModel, actions: &mut Vec<U
         .count();
     let can_run_all = !model.busy && !model.diagnostics_running && testable_count > 0;
     let run_label = if model.diagnostics_running {
-        "正在逐项检测…"
+        "检测中…"
     } else {
-        "一键全部检测"
+        "全部检测"
     };
 
     card_frame()
@@ -62,7 +62,7 @@ fn render_diagnostics_toolbar(ui: &mut Ui, model: &AppModel, actions: &mut Vec<U
 
                     if ui
                         .add_enabled_ui(!model.busy && !model.diagnostics_running, |ui| {
-                            secondary_button(ui, "重新扫描客户端", Some(vec2(0.0, 32.0)), 12.5)
+                            secondary_button(ui, "扫描", Some(vec2(0.0, 32.0)), 12.5)
                         })
                         .inner
                         .clicked()
@@ -72,7 +72,7 @@ fn render_diagnostics_toolbar(ui: &mut Ui, model: &AppModel, actions: &mut Vec<U
 
                     let run_btn = ui
                         .add_enabled_ui(can_run_all, |ui| {
-                            primary_button(ui, run_label, Some(vec2(114.0, 32.0)), 12.5)
+                            primary_button(ui, run_label, Some(vec2(96.0, 32.0)), 12.5)
                         })
                         .inner;
                     let run_btn = if testable_count == 0 {
@@ -254,7 +254,7 @@ fn render_diagnostic_client_row(
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if ui
                         .add_enabled_ui(card.can_test_inference, |ui| {
-                            secondary_button(ui, "单端检测", Some(vec2(72.0, 26.0)), 11.5)
+                            secondary_button(ui, "测试", Some(vec2(58.0, 26.0)), 11.5)
                         })
                         .inner
                         .clicked()
@@ -315,7 +315,7 @@ fn render_diagnostic_client_row(
                         {
                             actions.push(UiAction::OpenConfigDir(client));
                         }
-                        if quiet_button(ui, "复制路径", 11.5).clicked() {
+                        if quiet_button(ui, "复制", 11.5).clicked() {
                             actions.push(UiAction::CopyText {
                                 text: path.clone(),
                                 toast: Some(format!("已复制路径：{path}")),
@@ -383,8 +383,7 @@ fn render_diagnostic_client_row(
                         ui.add_space(3.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(hint).size(11.5).color(Palette::INK_SUB));
-                            if show_plan_cta && link_button(ui, "前往套餐与 CDK →", 11.5).clicked()
-                            {
+                            if show_plan_cta && link_button(ui, "前往套餐 →", 11.5).clicked() {
                                 actions.push(UiAction::Navigate(WorkspaceRoute::PlanCdk));
                             }
                         });

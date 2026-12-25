@@ -1,11 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use gateway_desktop::desktop::Desktop;
-use gateway_desktop::desktop::autostart::AUTOSTART_ARG;
+use gateway_desktop::desktop::autostart::{self, AUTOSTART_ARG};
+use gateway_desktop::desktop::paths;
 use gateway_desktop::desktop::settings;
 use gateway_desktop::desktop::single_instance::InstanceGuard;
 use gateway_desktop::desktop::updater::InstallOutcome;
-use gateway_desktop::ui::{theme, view::GatewayApp};
+use gateway_desktop::ui::{
+    theme,
+    view::{GatewayApp, StartupHydration},
+};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -49,6 +53,21 @@ fn main() -> ExitCode {
 
     let initial_settings = settings::load_settings(desktop.is_sandbox());
     let start_minimized = is_autostart_launch() && initial_settings.start_minimized_on_autostart;
+    let data_dir_display = if desktop.is_sandbox() {
+        desktop.data_dir().display().to_string()
+    } else {
+        paths::data_root_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| desktop.data_dir().display().to_string())
+    };
+    let hydration = StartupHydration {
+        sandbox: desktop.is_sandbox(),
+        settings: initial_settings,
+        autostart: autostart::query_autostart(installed_executable.as_deref()),
+        cached_email: desktop.cached_account_email(),
+        data_dir_display,
+        start_minimized,
+    };
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Korvexor Gateway")
@@ -84,8 +103,7 @@ fn main() -> ExitCode {
                 desktop,
                 installed_executable,
                 outcome_for_app,
-                initial_settings,
-                start_minimized,
+                hydration,
             )))
         }),
     );

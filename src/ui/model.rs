@@ -578,6 +578,7 @@ pub struct DiagnosticEntry {
 pub struct AppModel {
     pub sandbox: bool,
     pub app_version: String,
+    pub data_dir_display: String,
     pub status_loaded: bool,
     pub active_route: WorkspaceRoute,
     pub guest_welcome_dismissed: bool,
@@ -625,9 +626,10 @@ impl Default for AppModel {
         Self {
             sandbox: false,
             app_version: env!("CARGO_PKG_VERSION").to_string(),
+            data_dir_display: String::new(),
             status_loaded: false,
             active_route: WorkspaceRoute::Clients,
-            guest_welcome_dismissed: false,
+            guest_welcome_dismissed: true,
             account_opened_from_welcome: false,
             post_login_route: None,
 
@@ -733,13 +735,37 @@ impl AppModel {
         })
     }
 
-    /// Mode A First-Run / Guest Welcome Stage: shown when signed out, nothing configured yet,
-    /// user hasn't dismissed into guest mode, and user hasn't navigated directly to Account sign-in.
+    /// Synchronously hydrates initial local state before Frame 1 so startup renders the final
+    /// unified workspace layout immediately with zero splash or layout flash.
+    pub fn apply_startup_hydration(
+        &mut self,
+        sandbox: bool,
+        settings: AppSettings,
+        autostart: AutostartStatus,
+        cached_email: Option<String>,
+        data_dir_display: String,
+    ) {
+        self.sandbox = sandbox;
+        self.settings = settings.normalized();
+        self.settings_loaded = true;
+        self.autostart_status = autostart;
+        self.data_dir_display = data_dir_display;
+        self.guest_welcome_dismissed = true;
+        self.account_opened_from_welcome = false;
+        if let Some(email) = cached_email
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+        {
+            self.account = AccountSummary::basic_fallback(email);
+            self.account_form.panel = AccountPanel::Profile;
+        }
+    }
+
+    /// Unified Left-Right Workspace shell is always rendered from Frame 1 to guarantee zero
+    /// Welcome -> Workspace chrome switching or startup layout flash.
     pub fn show_welcome_stage(&self) -> bool {
-        !self.account.signed_in
-            && !self.any_client_configured()
-            && !self.guest_welcome_dismissed
-            && !self.account_opened_from_welcome
+        false
     }
 
     pub fn dismiss_welcome_as_guest(&mut self) {
@@ -749,13 +775,11 @@ impl AppModel {
     }
 
     pub fn return_to_welcome_if_eligible(&mut self) {
-        if !self.account.signed_in && !self.any_client_configured() && !self.guest_welcome_dismissed
-        {
-            self.account_opened_from_welcome = false;
-            self.account_form.clear_secrets();
-            self.account_form.clear_notices();
-            self.pending_confirm = None;
-        }
+        self.account_opened_from_welcome = false;
+        self.account_form.clear_secrets();
+        self.account_form.clear_notices();
+        self.pending_confirm = None;
+        self.navigate_to(WorkspaceRoute::Clients);
     }
 
     pub fn navigate_to(&mut self, route: WorkspaceRoute) {
@@ -1122,20 +1146,20 @@ impl AppModel {
             ))
         .then_some("Auto");
         let apply_label = if matches!(client, Client::Cursor) {
-            if has_key_mask { "更新 Key" } else { "保存 Key" }
+            if has_key_mask { "更新" } else { "保存" }
         } else if has_key_mask {
-            "更新配置"
+            "应用"
         } else {
-            "保存配置"
+            "配置"
         };
         let submit_label = if info.automatic && info.supports_restart {
-            "保存并重启"
+            "保存重启"
         } else if info.automatic {
-            "保存配置"
+            "应用"
         } else if matches!(client, Client::Cursor) {
-            "保存 Key"
+            "保存"
         } else {
-            "生成配置文件"
+            "生成配置"
         };
 
         let install = self.installs[idx].as_ref();
@@ -2058,36 +2082,45 @@ mod tests {
     }
 
     #[test]
-    fn non_modal_welcome_to_account_and_guest_transitions() {
+    fn zero_flash_startup_hydrates_workspace_without_welcome_chrome_switch() {
         let mut model = AppModel::new();
-        assert!(model.show_welcome_stage());
-
-        // Opening Account from welcome hides welcome stage without forcing guest dismissal
-        model.open_account_view(AccountPanel::Register, true, Some(WorkspaceRoute::PlanCdk));
-        assert!(!model.show_welcome_stage());
-        assert_eq!(model.active_route, WorkspaceRoute::Account);
-        assert_eq!(model.account_form.panel, AccountPanel::Register);
-
-        // Returning to welcome restores welcome stage and clears secrets
-        model.account_form.register_password = "Secret1234!".into();
-        model.return_to_welcome_if_eligible();
-        assert!(model.show_welcome_stage());
-        assert_eq!(model.account_form.register_password, "");
-
-        // Dismissing welcome as guest goes to Clients route
-        model.dismiss_welcome_as_guest();
         assert!(!model.show_welcome_stage());
         assert_eq!(model.active_route, WorkspaceRoute::Clients);
 
-        // OIDC login honors post_login_route
-        model.post_login_route = Some(WorkspaceRoute::PlanCdk);
-        model.begin_oidc_login();
-        assert!(model.oidc_pending);
-        model.apply_oidc_login_success(make_trial_summary());
-        assert!(!model.oidc_pending);
+        // Synchronous startup hydration populates settings, data dir, and cached email before Frame 1
+        let mut settings = AppSettings::default();
+        settings.close_to_tray = true;
+        model.apply_startup_hydration(
+            false,
+            settings,
+            AutostartStatus::Enabled,
+            Some("alice@korvexor.cn".into()),
+            r"C:\Users\demo\AppData\Local\korvexor".into(),
+        );
+        assert!(!model.show_welcome_stage());
+        assert!(model.settings_loaded);
         assert!(model.account.signed_in);
-        assert_eq!(model.active_route, WorkspaceRoute::PlanCdk);
-        assert_eq!(model.post_login_route, None);
+        assert_eq!(model.account.email.as_deref(), Some("alice@korvexor.cn"));
+        assert_eq!(model.account_form.panel, AccountPanel::Profile);
+        assert_eq!(
+            model.data_dir_display,
+            r"C:\Users\demo\AppData\Local\korvexor"
+        );
+
+        // Fresh signed-out launch still stays in unified workspace and honors post_login_route
+        let mut fresh = AppModel::new();
+        fresh.open_account_view(AccountPanel::Register, false, Some(WorkspaceRoute::PlanCdk));
+        assert!(!fresh.show_welcome_stage());
+        assert_eq!(fresh.active_route, WorkspaceRoute::Account);
+        assert_eq!(fresh.account_form.panel, AccountPanel::Register);
+
+        fresh.begin_oidc_login();
+        assert!(fresh.oidc_pending);
+        fresh.apply_oidc_login_success(make_trial_summary());
+        assert!(!fresh.oidc_pending);
+        assert!(fresh.account.signed_in);
+        assert_eq!(fresh.active_route, WorkspaceRoute::PlanCdk);
+        assert_eq!(fresh.post_login_route, None);
     }
 
     #[test]

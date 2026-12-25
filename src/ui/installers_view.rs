@@ -65,7 +65,7 @@ fn render_installers_header(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
                     ui.spacing_mut().item_spacing.x = 8.0;
                     if ui
                         .add_enabled_ui(!model.busy, |ui| {
-                            secondary_button(ui, "重新扫描本机", Some(vec2(0.0, 30.0)), 12.0)
+                            secondary_button(ui, "扫描", Some(vec2(0.0, 30.0)), 12.0)
                         })
                         .inner
                         .clicked()
@@ -74,7 +74,7 @@ fn render_installers_header(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
                     }
                     if ui
                         .add_enabled_ui(!model.busy, |ui| {
-                            accent_soft_button(ui, "打开下载目录", Some(vec2(0.0, 30.0)), 12.0)
+                            accent_soft_button(ui, "打开目录", Some(vec2(0.0, 30.0)), 12.0)
                         })
                         .inner
                         .clicked()
@@ -90,7 +90,7 @@ fn render_installers_header(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
                         |ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.label(
-                                RichText::new("软件下载与安装中心")
+                                RichText::new("下载中心")
                                     .size(15.5)
                                     .strong()
                                     .color(Palette::INK),
@@ -101,7 +101,7 @@ fn render_installers_header(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
                                         "安全下载经核验的官方客户端安装包，或复制命令行一键安装。",
                                     )
                                     .size(12.0)
-                                    .color(Palette::MUTED),
+                                    .color(Palette::INK_SUB),
                                 )
                                 .truncate(),
                             );
@@ -169,19 +169,19 @@ fn render_relay_installer_card(
         ui.add_space(5.0);
         let desc = match client {
             Client::Codex => {
-                "提供官方桌面安装包与离线许可证（下载到系统「下载/Korvexor」目录，手动安装）；也支持下方 CLI 命令安装。"
+                "提供官方桌面安装包与离线许可证（保存至 korvexor 统一数据目录下的 downloads），也支持 CLI 命令安装。"
             }
             Client::Claude => {
-                "提供官方 Claude Desktop 安装包（下载并核验后保存在系统「下载/Korvexor」目录，手动双击安装）。"
+                "提供官方 Claude Desktop 安装包（核验后保存至 korvexor 统一数据目录下的 downloads）。"
             }
             _ => "",
         };
-        ui.add(Label::new(RichText::new(desc).size(12.0).color(Palette::SLATE_600)).wrap());
+        ui.add(Label::new(RichText::new(desc).size(12.0).color(Palette::INK_SUB)).wrap());
 
         // Optional CLI hint for Codex
         if let Some(hint) = card.install_hint {
             ui.add_space(8.0);
-            if copyable_value_box(ui, hint, "复制命令", false, true) {
+            if copyable_value_box(ui, hint, "复制", false, true) {
                 actions.push(UiAction::CopyText {
                     text: hint.to_owned(),
                     toast: Some(format!("已复制安装命令：{hint}")),
@@ -327,7 +327,7 @@ fn render_relay_installer_card(
             if is_active {
                 if ui
                     .add_enabled_ui(card.can_cancel_installer, |ui| {
-                        secondary_button(ui, "取消下载", Some(vec2(0.0, 32.0)), 12.5)
+                        secondary_button(ui, "取消", Some(vec2(0.0, 32.0)), 12.5)
                     })
                     .inner
                     .clicked()
@@ -335,18 +335,14 @@ fn render_relay_installer_card(
                     actions.push(UiAction::CancelInstaller(client));
                 }
             } else {
-                let dl_label = if is_ready {
-                    "重新镜像下载"
-                } else {
-                    "镜像下载安装包"
-                };
+                let dl_label = if is_ready { "重新下载" } else { "下载" };
                 let dl_btn = ui
                     .add_enabled_ui(card.can_prepare_installer, |ui| {
                         primary_button(ui, dl_label, Some(vec2(0.0, 32.0)), 12.5)
                     })
                     .inner;
                 let dl_btn = if sandbox {
-                    dl_btn.on_disabled_hover_text("隔离开发模式不执行实际下载")
+                    dl_btn.on_disabled_hover_text("沙盒模式不执行实际下载")
                 } else {
                     dl_btn
                 };
@@ -363,7 +359,7 @@ fn render_relay_installer_card(
             if is_ready
                 && ui
                     .add_enabled_ui(card.can_open_installer, |ui| {
-                        accent_soft_button(ui, "打开安装包文件夹", Some(vec2(0.0, 32.0)), 12.5)
+                        accent_soft_button(ui, "打开目录", Some(vec2(0.0, 32.0)), 12.5)
                     })
                     .inner
                     .clicked()
@@ -373,7 +369,7 @@ fn render_relay_installer_card(
 
             if ui
                 .add_enabled_ui(card.can_official_download, |ui| {
-                    secondary_button(ui, "官方下载 ↗", Some(vec2(0.0, 32.0)), 12.5)
+                    secondary_button(ui, "官方下载", Some(vec2(0.0, 32.0)), 12.5)
                 })
                 .inner
                 .clicked()
@@ -381,7 +377,7 @@ fn render_relay_installer_card(
                 actions.push(UiAction::OpenOfficialDownload(client));
             }
 
-            if quiet_button_colored(ui, "前往配置 →", 12.0, Palette::ACCENT_INK).clicked() {
+            if quiet_button_colored(ui, "去配置 →", 12.0, Palette::ACCENT_INK).clicked() {
                 actions.push(UiAction::SelectClient(client));
                 actions.push(UiAction::Navigate(WorkspaceRoute::Clients));
             }
@@ -458,7 +454,7 @@ fn render_relay_installer_card(
                         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                         if ui
                             .add_enabled_ui(can_start, |ui| {
-                                primary_button(ui, "开始镜像下载", Some(vec2(0.0, 30.0)), 12.5)
+                                primary_button(ui, "下载", Some(vec2(0.0, 30.0)), 12.5)
                             })
                             .inner
                             .clicked()
@@ -476,7 +472,7 @@ fn render_relay_installer_card(
                         {
                             model.installer_key_drawers[idx].close_and_clear();
                         }
-                        if link_button(ui, "登录账号免填 Key →", 12.0).clicked() {
+                        if link_button(ui, "登录账号 →", 12.0).clicked() {
                             actions.push(UiAction::OpenAccountView {
                                 panel: AccountPanel::Login,
                                 from_welcome: false,
@@ -532,7 +528,7 @@ fn render_direct_tool_card(
 
         if let Some(hint) = card.install_hint {
             ui.add_space(8.0);
-            if copyable_value_box(ui, hint, "复制命令", false, true) {
+            if copyable_value_box(ui, hint, "复制", false, true) {
                 actions.push(UiAction::CopyText {
                     text: hint.to_owned(),
                     toast: Some(format!("已复制安装命令：{hint}")),
@@ -545,14 +541,14 @@ fn render_direct_tool_card(
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
             if ui
                 .add_enabled_ui(card.can_official_download, |ui| {
-                    secondary_button(ui, "官网下载 / 文档 ↗", Some(vec2(0.0, 30.0)), 12.0)
+                    secondary_button(ui, "官方下载", Some(vec2(0.0, 30.0)), 12.0)
                 })
                 .inner
                 .clicked()
             {
                 actions.push(UiAction::OpenOfficialDownload(client));
             }
-            if quiet_button_colored(ui, "前往配置 →", 12.0, Palette::ACCENT_INK).clicked() {
+            if quiet_button_colored(ui, "去配置 →", 12.0, Palette::ACCENT_INK).clicked() {
                 actions.push(UiAction::SelectClient(client));
                 actions.push(UiAction::Navigate(WorkspaceRoute::Clients));
             }

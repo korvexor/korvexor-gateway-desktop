@@ -614,6 +614,7 @@ pub struct AppModel {
 
     pub global_status: String,
     pub global_status_error: bool,
+    pub last_auto_refresh_unix: u64,
     pub pending_verify_email: String,
     pub pending_web_login_url: String,
     pub resend_seconds: u32,
@@ -666,6 +667,7 @@ impl Default for AppModel {
 
             global_status: String::new(),
             global_status_error: false,
+            last_auto_refresh_unix: 0,
             pending_verify_email: String::new(),
             pending_web_login_url: ACCOUNTS_URL.to_string(),
             resend_seconds: 0,
@@ -1192,6 +1194,57 @@ impl AppModel {
         self.status_loaded = true;
         self.global_status.clear();
         self.global_status_error = false;
+    }
+
+    /// Non-intrusive background refresh handler: updates client detection states and optional
+    /// account summary WITHOUT clearing unsaved key inputs, client notes, or active status toasts.
+    pub fn apply_auto_refresh(
+        &mut self,
+        status: Status,
+        account: Option<AccountSummary>,
+        completed_at_unix: u64,
+    ) {
+        self.sandbox = status.sandbox;
+        for state in status.clients {
+            let idx = client_index(state.client);
+            self.clients[idx] = state;
+        }
+        self.status_loaded = true;
+        if completed_at_unix > 0 {
+            self.last_auto_refresh_unix = completed_at_unix;
+        }
+        if let Some(summary) = account
+            && !self.account_loading
+            && !self.oidc_pending
+        {
+            if summary.signed_in {
+                self.account = summary;
+                self.pending_verify_email.clear();
+                self.account_opened_from_welcome = false;
+                self.account_form.panel = AccountPanel::Profile;
+            } else if self.account.signed_in {
+                self.account = summary;
+                if self.account_form.panel == AccountPanel::Profile {
+                    self.account_form.panel = AccountPanel::Login;
+                }
+            } else {
+                self.account = summary;
+            }
+        }
+    }
+
+    pub fn format_last_refresh_label(&self, now_unix: u64) -> Option<String> {
+        if self.last_auto_refresh_unix == 0 {
+            return None;
+        }
+        let elapsed = now_unix.saturating_sub(self.last_auto_refresh_unix);
+        if elapsed < 60 {
+            Some("自动检测 · 刚刚".into())
+        } else if elapsed < 3600 {
+            Some(format!("自动检测 · {} 分钟前", elapsed / 60))
+        } else {
+            Some(format!("自动检测 · {} 小时前", elapsed / 3600))
+        }
     }
 
     pub fn apply_status_error(&mut self, error: impl AsRef<str>) {
@@ -2280,6 +2333,45 @@ mod tests {
                 .as_deref()
                 .unwrap()
                 .contains("Pro 专业版")
+        );
+    }
+
+    #[test]
+    fn auto_refresh_updates_status_without_clobbering_unsaved_edits_or_toast() {
+        let mut model = AppModel::new();
+        let codex_idx = client_index(Client::Codex);
+        model.client_key_forms[codex_idx].input = "kvx_unsaved_manual_key".into();
+        model.global_status = "保留中的提示".into();
+        model.global_status_error = false;
+        model.account_form.login_email = "typing@example.com".into();
+
+        let mut codex = initial_client_state(Client::Codex);
+        codex.installed = true;
+        codex.configured = true;
+        codex.configuration_state = "configured";
+        let status = Status {
+            sandbox: false,
+            clients: vec![codex],
+        };
+
+        model.apply_auto_refresh(status, Some(AccountSummary::signed_out()), 1_700_000_000);
+
+        assert!(model.status_loaded);
+        assert!(model.client_state(Client::Codex).configured);
+        assert_eq!(
+            model.client_key_forms[codex_idx].input,
+            "kvx_unsaved_manual_key"
+        );
+        assert_eq!(model.global_status, "保留中的提示");
+        assert_eq!(model.account_form.login_email, "typing@example.com");
+        assert_eq!(model.last_auto_refresh_unix, 1_700_000_000);
+        assert_eq!(
+            model.format_last_refresh_label(1_700_000_030).as_deref(),
+            Some("自动检测 · 刚刚")
+        );
+        assert_eq!(
+            model.format_last_refresh_label(1_700_000_180).as_deref(),
+            Some("自动检测 · 3 分钟前")
         );
     }
 }

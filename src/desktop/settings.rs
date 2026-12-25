@@ -8,6 +8,10 @@ pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
 pub const SETTINGS_FILENAME: &str = "settings.json";
 pub const AUTO_CHECK_INTERVAL_SECS: u64 = 4 * 60 * 60;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -18,6 +22,8 @@ pub struct AppSettings {
     pub last_update_check_unix: u64,
     pub launch_on_startup: bool,
     pub start_minimized_on_autostart: bool,
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
     pub show_claude_desktop: bool,
 }
 
@@ -31,6 +37,7 @@ impl Default for AppSettings {
             last_update_check_unix: 0,
             launch_on_startup: false,
             start_minimized_on_autostart: true,
+            close_to_tray: true,
             show_claude_desktop: false,
         }
     }
@@ -52,6 +59,7 @@ impl AppSettings {
             last_update_check_unix: self.last_update_check_unix,
             launch_on_startup: self.launch_on_startup,
             start_minimized_on_autostart: self.start_minimized_on_autostart,
+            close_to_tray: self.close_to_tray,
             show_claude_desktop: self.show_claude_desktop,
         }
     }
@@ -151,6 +159,7 @@ mod tests {
             last_update_check_unix: 1_700_000_000,
             launch_on_startup: true,
             start_minimized_on_autostart: false,
+            close_to_tray: false,
             show_claude_desktop: true,
         };
         let saved = save_settings_to_dir(dir.path(), &settings).expect("save ok");
@@ -185,6 +194,7 @@ mod tests {
         assert!(loaded.auto_check_updates);
         assert!(loaded.auto_download_updates);
         assert!(loaded.start_minimized_on_autostart);
+        assert!(loaded.close_to_tray);
         assert!(!loaded.show_claude_desktop);
     }
 

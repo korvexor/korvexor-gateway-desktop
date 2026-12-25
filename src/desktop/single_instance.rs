@@ -34,6 +34,38 @@ impl InstanceGuard {
     }
 }
 
+/// Best-effort attempt to reveal and focus an already-running Korvexor Gateway window
+/// (including one hidden in the system tray) when a second instance is launched.
+pub fn wake_existing_window() {
+    #[cfg(windows)]
+    {
+        const SW_SHOW: i32 = 5;
+        const SW_RESTORE: i32 = 9;
+
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn FindWindowW(class_name: *const u16, window_name: *const u16) -> isize;
+            fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
+            fn IsIconic(hwnd: isize) -> i32;
+            fn SetForegroundWindow(hwnd: isize) -> i32;
+        }
+
+        let title: Vec<u16> = "Korvexor Gateway\0".encode_utf16().collect();
+        // SAFETY: `title` is a valid NUL-terminated UTF-16 string.
+        unsafe {
+            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+            if hwnd != 0 {
+                if IsIconic(hwnd) != 0 {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                }
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

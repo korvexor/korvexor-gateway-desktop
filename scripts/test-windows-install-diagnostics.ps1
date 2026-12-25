@@ -31,7 +31,7 @@ static class DiagnosticsTests
             text.WriteLine("InstallFiles: intentional fixture failure; rollback completed.");
             text.Flush();
             string saved = GatewayInstallDiagnostics.Preserve(source, local);
-            string expected = Path.Combine(local, "com.korvexor.gateway-desktop", "logs", "install") + Path.DirectorySeparatorChar;
+            string expected = Path.Combine(local, "korvexor", "logs", "install") + Path.DirectorySeparatorChar;
             Require(saved.StartsWith(expected, StringComparison.OrdinalIgnoreCase), "Log must be preserved below the fixed user directory.");
             Require(File.ReadAllText(saved).Contains("rollback completed"), "Preservation must read a log still open for writing.");
             text.WriteLine("Additional diagnostic detail.");
@@ -40,14 +40,14 @@ static class DiagnosticsTests
             Require(second != saved && File.ReadAllText(second).Contains("Additional diagnostic detail"), "Repeated preservation must capture new content without replacing old evidence.");
         }
         File.Delete(source);
-        Require(Directory.GetFiles(Path.Combine(local, "com.korvexor.gateway-desktop", "logs", "install")).Length == 2,
+        Require(Directory.GetFiles(Path.Combine(local, "korvexor", "logs", "install")).Length == 2,
             "Logs must survive deletion of MSI temporary evidence.");
         string blocked = Path.Combine(root, "blocked");
         File.WriteAllText(blocked, "existing user data");
         ExpectFailure(delegate { GatewayInstallDiagnostics.Preserve(blocked, blocked); }, "A file must not become a log parent.");
         Require(File.ReadAllText(blocked) == "existing user data", "Existing user files must not be overwritten.");
         ExpectFailure(delegate { GatewayInstallDiagnostics.Preserve(Path.Combine(root, "missing.log"), local); }, "A missing source must fail safely.");
-        Require(Directory.GetFiles(Path.Combine(local, "com.korvexor.gateway-desktop", "logs", "install")).Length == 2,
+        Require(Directory.GetFiles(Path.Combine(local, "korvexor", "logs", "install")).Length == 2,
             "Missing source must not create misleading empty log files.");
         ExpectFailure(delegate { GatewayInstallDiagnostics.Preserve(blocked, args[1]); }, "A junction ancestor must be rejected.");
         Require(Directory.GetFiles(args[2], "*", SearchOption.AllDirectories).Length == 0,

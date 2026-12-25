@@ -1,7 +1,11 @@
 use crate::desktop::installer_jobs::InstallProgress;
 use crate::desktop::settings::{AUTO_CHECK_INTERVAL_SECS, AppSettings};
+use crate::desktop::tray::{self, SystemTray, TrayAction};
 use crate::desktop::updater::{InstallOutcome, PendingUpdate, UpdateUiState};
-use crate::desktop::worker::{AppEvent, SupportDir, Worker, WorkerCommand};
+use crate::desktop::worker::{
+    AUTO_REFRESH_ACTIVE_INTERVAL_SECS, AUTO_REFRESH_HIDDEN_INTERVAL_SECS, AppEvent,
+    FOCUS_REFRESH_DEBOUNCE_SECS, SupportDir, Worker, WorkerCommand,
+};
 use crate::desktop::{Client, Desktop};
 use crate::gateway::GATEWAY_ROOT;
 use crate::ui::components::{
@@ -93,6 +97,8 @@ pub(super) enum UiAction {
     SaveSettings(AppSettings),
     SetLaunchOnStartup(bool),
     OpenSupportDir(SupportDir),
+    #[allow(dead_code)]
+    QuitApp,
 
     CheckUpdateManual,
     DownloadUpdate(PendingUpdate),
@@ -123,10 +129,16 @@ pub struct GatewayApp {
     model: AppModel,
     worker: Worker,
     rx: mpsc::Receiver<AppEvent>,
+    tray: Option<SystemTray>,
     logo: Option<TextureHandle>,
     welcome_email_expanded: bool,
     last_countdown_tick: Option<Instant>,
     last_auto_check_poll: Instant,
+    last_auto_refresh_instant: Instant,
+    was_focused: bool,
+    hidden_in_tray: bool,
+    pending_start_hidden_frames: u8,
+    allow_exit: bool,
     clipboard_clear_deadline: Option<Instant>,
     closing_for_update: bool,
     install_outcome: Arc<Mutex<Option<InstallOutcome>>>,
@@ -141,15 +153,34 @@ impl GatewayApp {
         desktop: Arc<Mutex<Desktop>>,
         installed_executable: Option<PathBuf>,
         install_outcome: Arc<Mutex<Option<InstallOutcome>>>,
+        initial_settings: AppSettings,
+        start_minimized: bool,
     ) -> Self {
         theme::configure_fonts(&cc.egui_ctx);
         theme::configure_visuals(&cc.egui_ctx);
         let logo = theme::load_logo_texture(&cc.egui_ctx);
 
+        let win32_hwnd = tray::extract_win32_hwnd(cc);
+        let tray = SystemTray::new(cc.egui_ctx.clone(), win32_hwnd).ok();
+
         let (tx, rx) = mpsc::channel();
         let worker = Worker::new(desktop, installed_executable, tx, cc.egui_ctx.clone());
-        let model = AppModel::new();
+        let mut model = AppModel::new();
+        model.settings = initial_settings.normalized();
         let initial_account_epoch = 1;
+
+        let pending_start_hidden_frames = if start_minimized {
+            cc.egui_ctx
+                .send_viewport_cmd(ViewportCommand::Minimized(true));
+            if tray.is_some() {
+                // Hide cleanly into system tray right after eframe's first-frame reveal.
+                2
+            } else {
+                0
+            }
+        } else {
+            0
+        };
 
         worker.dispatch(WorkerCommand::LoadSettings);
         worker.dispatch(WorkerCommand::HydrateStagedUpdate);
@@ -159,20 +190,90 @@ impl GatewayApp {
         });
         worker.dispatch(WorkerCommand::HydrateInstallers);
 
+        let now = Instant::now();
         Self {
             model,
             worker,
             rx,
+            tray,
             logo,
             welcome_email_expanded: false,
             last_countdown_tick: None,
-            last_auto_check_poll: Instant::now(),
+            last_auto_check_poll: now,
+            last_auto_refresh_instant: now,
+            was_focused: !start_minimized,
+            hidden_in_tray: false,
+            pending_start_hidden_frames,
+            allow_exit: false,
             clipboard_clear_deadline: None,
             closing_for_update: false,
             install_outcome,
             account_epoch: initial_account_epoch,
             report_account_errors: false,
             pending_auto_apply_clients: Vec::new(),
+        }
+    }
+
+    fn show_window_from_tray(&mut self, ctx: &egui::Context) {
+        self.hidden_in_tray = false;
+        self.pending_start_hidden_frames = 0;
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        if self.last_auto_refresh_instant.elapsed()
+            >= Duration::from_secs(FOCUS_REFRESH_DEBOUNCE_SECS)
+        {
+            self.trigger_auto_refresh();
+        }
+    }
+
+    fn hide_window_to_tray(&mut self, ctx: &egui::Context) {
+        self.hidden_in_tray = true;
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+    }
+
+    fn request_app_exit(&mut self, ctx: &egui::Context) {
+        if self.worker.in_progress() || self.model.busy {
+            self.show_window_from_tray(ctx);
+            self.model.global_status = "请等待当前操作完成".into();
+            self.model.global_status_error = true;
+            return;
+        }
+        if self.worker.is_update_downloading() {
+            self.worker.cancel_background_update_download();
+        }
+        self.allow_exit = true;
+        self.tray = None;
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+
+    fn trigger_auto_refresh(&mut self) {
+        if self.model.busy || self.worker.in_progress() || self.worker.is_auto_refreshing() {
+            return;
+        }
+        self.last_auto_refresh_instant = Instant::now();
+        self.worker.dispatch(WorkerCommand::AutoRefresh {
+            include_account: self.model.account.signed_in,
+        });
+    }
+
+    fn handle_tray_actions(&mut self, ctx: &egui::Context) {
+        let actions = match &self.tray {
+            Some(tray) => tray.poll_actions(),
+            None => return,
+        };
+        for action in actions {
+            match action {
+                TrayAction::ShowWindow => self.show_window_from_tray(ctx),
+                TrayAction::RefreshNow => self.trigger_auto_refresh(),
+                TrayAction::CheckUpdate => {
+                    self.show_window_from_tray(ctx);
+                    self.model.guest_welcome_dismissed = true;
+                    self.model.navigate_to(WorkspaceRoute::Settings);
+                    self.start_update_check(true);
+                }
+                TrayAction::Quit => self.request_app_exit(ctx),
+            }
         }
     }
 
@@ -204,10 +305,22 @@ impl GatewayApp {
             AppEvent::StatusLoaded(result) => match result {
                 Ok(status) => {
                     self.model.apply_status(status);
+                    self.model.last_auto_refresh_unix = current_unix_secs();
+                    self.last_auto_refresh_instant = Instant::now();
                     self.maybe_load_cursor_key();
                 }
                 Err(error) => self.model.apply_status_error(error),
             },
+
+            AppEvent::AutoRefreshCompleted {
+                status,
+                account,
+                completed_at_unix,
+            } => {
+                self.model
+                    .apply_auto_refresh(status, account.map(|b| *b), completed_at_unix);
+                self.maybe_load_cursor_key();
+            }
 
             AppEvent::ClientOperated {
                 client,
@@ -546,6 +659,8 @@ impl GatewayApp {
                     *slot = Some(outcome);
                 }
                 self.closing_for_update = true;
+                self.allow_exit = true;
+                self.tray = None;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
 
@@ -804,6 +919,9 @@ impl GatewayApp {
             UiAction::OpenSupportDir(dir) => {
                 self.worker.dispatch(WorkerCommand::OpenSupportDir(dir));
             }
+            UiAction::QuitApp => {
+                self.request_app_exit(ctx);
+            }
 
             UiAction::CheckUpdateManual => {
                 self.start_update_check(true);
@@ -927,6 +1045,21 @@ impl GatewayApp {
             {
                 self.start_update_check(false);
             }
+        }
+
+        // 4. Periodic non-intrusive status & config auto-refresh
+        let refresh_interval = Duration::from_secs(if self.hidden_in_tray {
+            AUTO_REFRESH_HIDDEN_INTERVAL_SECS
+        } else {
+            AUTO_REFRESH_ACTIVE_INTERVAL_SECS
+        });
+        let elapsed = self.last_auto_refresh_instant.elapsed();
+        if elapsed >= refresh_interval {
+            self.trigger_auto_refresh();
+            ctx.request_repaint_after(refresh_interval);
+        } else if !self.hidden_in_tray {
+            let remaining = refresh_interval.saturating_sub(elapsed);
+            ctx.request_repaint_after(remaining.max(Duration::from_secs(1)));
         }
     }
 
@@ -1652,17 +1785,48 @@ impl GatewayApp {
 
 impl eframe::App for GatewayApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_tray_actions(ctx);
+
         while let Ok(event) = self.rx.try_recv() {
             self.handle_event(ctx, event);
         }
 
-        if ctx.input(|i| i.viewport().close_requested()) && !self.closing_for_update {
-            if self.worker.in_progress() || self.model.busy {
+        if self.pending_start_hidden_frames > 0 {
+            self.pending_start_hidden_frames -= 1;
+            if self.pending_start_hidden_frames == 0 {
+                self.hide_window_to_tray(ctx);
+            } else {
+                ctx.request_repaint();
+            }
+        }
+
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
+        if focused && !self.was_focused {
+            self.hidden_in_tray = false;
+            if self.last_auto_refresh_instant.elapsed()
+                >= Duration::from_secs(FOCUS_REFRESH_DEBOUNCE_SECS)
+            {
+                self.trigger_auto_refresh();
+            }
+        }
+        self.was_focused = focused;
+
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.closing_for_update
+            && !self.allow_exit
+        {
+            if self.model.settings.close_to_tray && self.tray.is_some() {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.hide_window_to_tray(ctx);
+            } else if self.worker.in_progress() || self.model.busy {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.model.global_status = "请等待当前操作完成".into();
                 self.model.global_status_error = true;
-            } else if self.worker.is_update_downloading() {
-                self.worker.cancel_background_update_download();
+            } else {
+                if self.worker.is_update_downloading() {
+                    self.worker.cancel_background_update_download();
+                }
+                self.tray = None;
             }
         }
 

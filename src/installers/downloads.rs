@@ -114,18 +114,12 @@ fn cleanup_stale_staging(root: &Path) {
 }
 
 pub(crate) fn prepare_download_root(downloads: &Path) -> Result<PathBuf, String> {
-    let root = downloads.join("Korvexor");
     fs::create_dir_all(downloads).map_err(|_| "无法创建下载目录")?;
-    match fs::create_dir(&root) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(_) => return Err("无法创建 Korvexor 下载目录".into()),
-    }
-    if !is_plain_directory(&root)? {
+    if !is_plain_directory(downloads)? {
         return Err("下载目录不是普通文件夹".into());
     }
-    cleanup_stale_staging(&root);
-    Ok(root)
+    cleanup_stale_staging(downloads);
+    Ok(downloads.to_path_buf())
 }
 
 pub(crate) fn create_staging_dir(root: &Path) -> Result<tempfile::TempDir, String> {
@@ -207,15 +201,14 @@ fn has_valid_payload(directory: &Path, receipt: &DownloadReceipt) -> bool {
     })
 }
 
-/// Locate the most recently saved, intact installer directory for `product` under `downloads/Korvexor`.
+/// Locate the most recently saved, intact installer directory for `product` under `downloads`.
 pub fn latest_saved_installer(downloads: &Path, product: &str) -> Option<SavedInstaller> {
-    let root = downloads.join("Korvexor");
-    if !is_plain_directory(&root).ok()? {
+    if !is_plain_directory(downloads).ok()? {
         return None;
     }
     let prefix = format!("{product}-");
     let mut best: Option<(SystemTime, SavedInstaller)> = None;
-    for entry in fs::read_dir(&root).ok()?.flatten() {
+    for entry in fs::read_dir(downloads).ok()?.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
             continue;
@@ -392,7 +385,7 @@ mod tests {
                 .unwrap();
 
         // Staging and corrupt/empty folders must be ignored.
-        let root = downloads.path().join("Korvexor");
+        let root = downloads.path();
         fs::create_dir_all(root.join(".downloading-orphan")).unwrap();
         let incomplete = root.join("claude-9.9.9-broken");
         fs::create_dir_all(&incomplete).unwrap();

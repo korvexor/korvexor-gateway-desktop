@@ -218,42 +218,61 @@ static class GatewayDataFixtures
 {
     static int Main(string[] args)
     {
+        string unified = Path.Combine(args[0], "korvexor");
         string roaming = Path.Combine(args[0], "roaming");
         string local = Path.Combine(args[0], "local");
         string codex = Path.Combine(args[0], "codex");
-        string record = Path.Combine(roaming, "codex-lifecycle.json");
+        string record = Path.Combine(unified, "codex-lifecycle.json");
+        string legacyRecord = Path.Combine(roaming, "claude-lifecycle.json");
         string config = Path.Combine(codex, "config.toml");
         string journal = Path.Combine(codex, ".korvexor-desktop.json");
-        string policy = Path.Combine(roaming, "claude-windows-policy.json");
-        string settings = Path.Combine(roaming, "settings.json");
+        string policy = Path.Combine(unified, "claude-windows-policy.json");
+        string settings = Path.Combine(unified, "settings.json");
+        string legacySettings = Path.Combine(roaming, "settings.json");
         string webview = Path.Combine(local, "EBWebView");
-        string updates = Path.Combine(local, "updates");
+        string updates = Path.Combine(unified, "updates");
+        string logs = Path.Combine(unified, "logs");
+        string downloads = Path.Combine(unified, "downloads");
+        string cache = Path.Combine(unified, "cache");
+        string unknownFile = Path.Combine(unified, "user-notes.txt");
+        Directory.CreateDirectory(unified);
         Directory.CreateDirectory(roaming);
         Directory.CreateDirectory(codex);
         Directory.CreateDirectory(webview);
-        Directory.CreateDirectory(Path.Combine(updates, "0.4.1"));
+        Directory.CreateDirectory(Path.Combine(updates, "0.5.0"));
+        Directory.CreateDirectory(Path.Combine(logs, "install"));
+        Directory.CreateDirectory(Path.Combine(downloads, "claude-1.0.0-abc"));
+        Directory.CreateDirectory(cache);
         File.WriteAllText(Path.Combine(webview, "cache"), "Gateway Desktop fixture");
-        File.WriteAllText(Path.Combine(updates, "0.4.1", "ready.json"), "{\"version\":\"0.4.1\"}");
-        File.WriteAllText(settings, "{\"schema_version\":1,\"launch_on_startup\":true}");
+        File.WriteAllText(Path.Combine(updates, "0.5.0", "ready.json"), "{\"version\":\"0.5.0\"}");
+        File.WriteAllText(Path.Combine(logs, "install", "install.log"), "ok");
+        File.WriteAllText(Path.Combine(downloads, "claude-1.0.0-abc", "download.json"), "{}");
+        File.WriteAllText(Path.Combine(cache, "state.bin"), "cached");
+        File.WriteAllText(settings, "{\"schema_version\":1,\"launch_on_startup\":true,\"close_to_tray\":true}");
+        File.WriteAllText(legacySettings, "{\"schema_version\":1}");
+        File.WriteAllText(legacyRecord, "{\"phase\":\"idle\",\"restart\":\"not_required\",\"manual_import_confirmed\":false,\"verification\":null}");
         File.WriteAllText(config, "model = 'unrelated'");
 
         File.WriteAllText(record, "{\"phase\":\"restore_restart\",\"restart\":\"pending\",\"manual_import_confirmed\":false,\"verification\":null}");
-        Check(!GatewayDataActions.CanRemoveFiles(roaming, local, codex), "pending lifecycle");
-        File.WriteAllText(record, "{\"phase\":\"idle\",\"restart\":\"completed\",\"manual_import_confirmed\":false,\"verification\":null}");
+        Check(!GatewayDataActions.CanRemoveFiles(unified, roaming, local, codex, null, null), "pending lifecycle in unified dir");
+        File.WriteAllText(record, "{\"phase\":\"idle\",\"restart\":\"completed\",\"manual_import_confirmed\":false,\"verification\":null,\"last_latency_ms\":42}");
         File.WriteAllText(config, "model_provider = 'korvexor'");
-        Check(!GatewayDataActions.CanRemoveFiles(roaming, local, codex), "active Codex integration without a journal");
+        Check(!GatewayDataActions.CanRemoveFiles(unified, roaming, local, codex, null, null), "active Codex integration without a journal");
         File.WriteAllText(config, "model_provider = \"korve\\u0078or\"");
-        Check(!GatewayDataActions.CanRemoveFiles(roaming, local, codex), "escaped active Codex integration");
+        Check(!GatewayDataActions.CanRemoveFiles(unified, roaming, local, codex, null, null), "escaped active Codex integration");
         File.WriteAllText(config, "model = 'unrelated'");
         File.WriteAllText(journal, "rollback fixture");
-        Check(!GatewayDataActions.CanRemoveFiles(roaming, local, codex), "Codex rollback");
+        Check(!GatewayDataActions.CanRemoveFiles(unified, roaming, local, codex, null, null), "Codex rollback");
         File.Delete(journal);
         File.WriteAllText(policy, "rollback fixture");
-        Check(!GatewayDataActions.CanRemoveFiles(roaming, local, codex), "Claude rollback record");
+        Check(!GatewayDataActions.CanRemoveFiles(unified, roaming, local, codex, null, null), "Claude rollback record");
         File.Delete(policy);
+        File.WriteAllText(unknownFile, "user data");
+        Check(!GatewayDataActions.CanRemoveFiles(unified, roaming, local, codex, null, null), "unknown user file in unified dir");
+        File.Delete(unknownFile);
 
         File.WriteAllText(config, "# Previously tried Korvexor\nmodel = 'unrelated'");
-        Check(GatewayDataActions.CanRemoveFiles(roaming, local, codex), "settled local data");
+        Check(GatewayDataActions.CanRemoveFiles(unified, roaming, local, codex, null, null), "settled unified and legacy local data");
         var targets = new List<string>();
         GatewayDataActions.RemoveGatewayCredentials(targets.Add);
         Check(targets.Count == 14 &&
@@ -271,8 +290,8 @@ static class GatewayDataFixtures
               targets.Contains("account-refresh.com.korvexor.gateway-desktop") &&
               targets.Contains("account-email.com.korvexor.gateway-desktop") &&
               targets.Contains("account-auth-origin.com.korvexor.gateway-desktop"), "exact credential targets");
-        GatewayDataActions.RemoveData(roaming, local, false);
-        Check(!Directory.Exists(roaming) && !Directory.Exists(local), "app-owned directories removed");
+        GatewayDataActions.RemoveData(unified, roaming, local, false, false);
+        Check(!Directory.Exists(unified) && !Directory.Exists(roaming) && !Directory.Exists(local), "app-owned unified and legacy directories removed");
         Check(File.ReadAllText(config) == "# Previously tried Korvexor\nmodel = 'unrelated'", "Codex config unchanged");
         return 0;
     }

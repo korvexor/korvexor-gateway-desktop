@@ -15,13 +15,27 @@ use crate::desktop::{Action, Client, Desktop, Status};
 use crate::ui::model::{ClientOperation, WEBSITE_URL};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, TryLockError, mpsc};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const AUTO_REFRESH_ACTIVE_INTERVAL_SECS: u64 = 45;
+pub const AUTO_REFRESH_HIDDEN_INTERVAL_SECS: u64 = 300;
+pub const FOCUS_REFRESH_DEBOUNCE_SECS: u64 = 15;
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SupportDir {
     AppData,
     Logs,
     Downloads,
+    Updates,
+    Cache,
 }
 
 #[derive(Clone, Default)]
@@ -55,6 +69,9 @@ impl AppActivity {
 #[derive(Debug)]
 pub enum WorkerCommand {
     RefreshStatus,
+    AutoRefresh {
+        include_account: bool,
+    },
     OperateClient {
         client: Client,
         operation: ClientOperation,
@@ -140,6 +157,11 @@ pub enum WorkerCommand {
 
 pub enum AppEvent {
     StatusLoaded(Result<Status, String>),
+    AutoRefreshCompleted {
+        status: Status,
+        account: Option<Box<AccountSummary>>,
+        completed_at_unix: u64,
+    },
     ClientOperated {
         client: Client,
         operation: ClientOperation,
@@ -249,6 +271,7 @@ pub struct Worker {
     updater: UpdateRuntime,
     update_cancel: UpdateCancel,
     update_download_active: Arc<AtomicBool>,
+    auto_refresh_active: Arc<AtomicBool>,
     oidc_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     activity: AppActivity,
     installed_executable: Option<PathBuf>,
@@ -270,6 +293,7 @@ impl Worker {
             updater: UpdateRuntime::new(),
             update_cancel: UpdateCancel::new(),
             update_download_active: Arc::new(AtomicBool::new(false)),
+            auto_refresh_active: Arc::new(AtomicBool::new(false)),
             oidc_cancel: Arc::new(Mutex::new(None)),
             activity: AppActivity::new(),
             installed_executable,
@@ -284,6 +308,10 @@ impl Worker {
 
     pub fn is_update_downloading(&self) -> bool {
         self.update_download_active.load(Ordering::Acquire)
+    }
+
+    pub fn is_auto_refreshing(&self) -> bool {
+        self.auto_refresh_active.load(Ordering::Acquire)
     }
 
     pub fn cancel_background_update_download(&self) {
@@ -307,6 +335,58 @@ impl Worker {
                         .map_err(|_| "桌面服务不可用".to_string())
                         .map(|d| d.status());
                     Self::emit(&tx, &ctx, AppEvent::StatusLoaded(result));
+                });
+            }
+
+            WorkerCommand::AutoRefresh { include_account } => {
+                // Non-intrusive background refresh: NEVER acquires `AppActivity`, skips silently
+                // when an explicit user operation or another auto-refresh is already running.
+                if self.activity.in_progress() {
+                    return;
+                }
+                if self
+                    .auto_refresh_active
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    return;
+                }
+                let desktop = Arc::clone(&self.desktop);
+                let account = self.account.clone();
+                let active_flag = Arc::clone(&self.auto_refresh_active);
+                let activity = self.activity.clone();
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    struct FlagReset(Arc<AtomicBool>);
+                    impl Drop for FlagReset {
+                        fn drop(&mut self) {
+                            self.0.store(false, Ordering::Release);
+                        }
+                    }
+                    let _reset = FlagReset(active_flag);
+
+                    let status = match desktop.try_lock() {
+                        Ok(service) => service.status(),
+                        Err(TryLockError::WouldBlock) | Err(TryLockError::Poisoned(_)) => return,
+                    };
+                    if activity.in_progress() {
+                        return;
+                    }
+                    let account_summary = if include_account {
+                        account.summary(&desktop).ok().map(Box::new)
+                    } else {
+                        None
+                    };
+                    Self::emit(
+                        &tx,
+                        &ctx,
+                        AppEvent::AutoRefreshCompleted {
+                            status,
+                            account: account_summary,
+                            completed_at_unix: unix_now_secs(),
+                        },
+                    );
                 });
             }
 
@@ -869,38 +949,25 @@ impl Worker {
                 let tx = self.tx.clone();
                 let ctx = self.ctx.clone();
                 std::thread::spawn(move || {
+                    let open_dir = |subdir: Result<PathBuf, String>, err_msg: &str| {
+                        let root = paths::data_root_dir().ok();
+                        subdir.and_then(|path| {
+                            let target = if path.exists() {
+                                path
+                            } else if let Some(root) = root.filter(|r| r.exists()) {
+                                root
+                            } else {
+                                path.parent().unwrap_or(&path).to_path_buf()
+                            };
+                            open::that_detached(&target).map_err(|_| err_msg.to_string())
+                        })
+                    };
                     let result = match dir {
-                        SupportDir::AppData => paths::app_data_dir().and_then(|p| {
-                            let target = if p.exists() {
-                                p
-                            } else {
-                                p.parent().unwrap_or(&p).to_path_buf()
-                            };
-                            open::that_detached(&target)
-                                .map_err(|_| "无法打开应用数据目录".to_string())
-                        }),
-                        SupportDir::Logs => paths::app_local_data_dir().and_then(|local| {
-                            let logs = local.join("logs");
-                            let target = if logs.exists() {
-                                logs
-                            } else if local.exists() {
-                                local
-                            } else {
-                                local.parent().unwrap_or(&local).to_path_buf()
-                            };
-                            open::that_detached(&target)
-                                .map_err(|_| "无法打开日志目录".to_string())
-                        }),
-                        SupportDir::Downloads => paths::download_dir().and_then(|downloads| {
-                            let korvexor = downloads.join("Korvexor");
-                            let target = if korvexor.is_dir() {
-                                korvexor
-                            } else {
-                                downloads
-                            };
-                            open::that_detached(&target)
-                                .map_err(|_| "无法打开下载目录".to_string())
-                        }),
+                        SupportDir::AppData => open_dir(paths::data_root_dir(), "无法打开应用数据目录"),
+                        SupportDir::Logs => open_dir(paths::logs_dir(), "无法打开日志目录"),
+                        SupportDir::Downloads => open_dir(paths::downloads_dir(), "无法打开下载目录"),
+                        SupportDir::Updates => open_dir(paths::updates_staging_dir(), "无法打开更新目录"),
+                        SupportDir::Cache => open_dir(paths::cache_dir(), "无法打开缓存目录"),
                     };
                     Self::emit(
                         &tx,
@@ -1170,5 +1237,42 @@ mod tests {
         assert!(activity.in_progress());
         drop(second);
         assert!(!activity.in_progress());
+    }
+
+    #[test]
+    fn auto_refresh_emits_event_without_holding_activity_and_skips_when_busy() {
+        let desktop = Arc::new(Mutex::new(Desktop::sandbox().expect("sandbox desktop")));
+        let (tx, rx) = mpsc::channel();
+        let worker = Worker::new(desktop, None, tx, egui::Context::default());
+
+        // When AppActivity is held, AutoRefresh must silently skip.
+        let guard = worker.activity.begin().expect("acquire activity");
+        worker.dispatch(WorkerCommand::AutoRefresh {
+            include_account: false,
+        });
+        assert!(!worker.is_auto_refreshing());
+        assert!(rx.try_recv().is_err());
+        drop(guard);
+
+        // When idle, AutoRefresh emits AutoRefreshCompleted with timestamp and does not lock AppActivity.
+        worker.dispatch(WorkerCommand::AutoRefresh {
+            include_account: true,
+        });
+        let event = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("auto refresh should complete");
+        match event {
+            AppEvent::AutoRefreshCompleted {
+                status,
+                account,
+                completed_at_unix,
+            } => {
+                assert!(status.sandbox);
+                assert!(account.is_some());
+                assert!(completed_at_unix > 0);
+            }
+            _ => panic!("expected AutoRefreshCompleted event"),
+        }
+        assert!(!worker.in_progress());
     }
 }

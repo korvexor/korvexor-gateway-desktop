@@ -1,17 +1,63 @@
 use std::ffi::OsStr;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
+/// Stable reverse-DNS identifier retained for OS credentials, macOS CFBundleIdentifier,
+/// single-instance mutex naming, and legacy v0.4.0 data directory migration.
 pub const APP_IDENTIFIER: &str = "com.korvexor.gateway-desktop";
 
-pub fn resolve_windows_app_data_dir(roaming_app_data: &Path) -> PathBuf {
-    roaming_app_data.join(APP_IDENTIFIER)
+/// Unified runtime data root folder name (`%LOCALAPPDATA%\korvexor` on Windows,
+/// `~/Library/Application Support/korvexor` on macOS).
+pub const DATA_DIR_NAME: &str = "korvexor";
+
+const MIGRATABLE_FILES: &[&str] = &[
+    "settings.json",
+    "codex-lifecycle.json",
+    "claude-lifecycle.json",
+    "claude-code-lifecycle.json",
+    "cursor-lifecycle.json",
+    "opencode-lifecycle.json",
+    "Korvexor-Claude-3P.json",
+    "claude-windows-policy.json",
+];
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MigrationReport {
+    pub copied_files: Vec<String>,
+}
+
+pub fn resolve_windows_data_dir(local_app_data: &Path) -> PathBuf {
+    local_app_data.join(DATA_DIR_NAME)
+}
+
+pub fn resolve_macos_data_dir(home: &Path) -> PathBuf {
+    home.join("Library")
+        .join("Application Support")
+        .join(DATA_DIR_NAME)
+}
+
+pub fn resolve_windows_app_data_dir(local_app_data: &Path) -> PathBuf {
+    resolve_windows_data_dir(local_app_data)
 }
 
 pub fn resolve_windows_local_app_data_dir(local_app_data: &Path) -> PathBuf {
-    local_app_data.join(APP_IDENTIFIER)
+    resolve_windows_data_dir(local_app_data)
 }
 
 pub fn resolve_macos_app_data_dir(home: &Path) -> PathBuf {
+    resolve_macos_data_dir(home)
+}
+
+pub fn resolve_legacy_windows_roaming_dir(roaming_app_data: &Path) -> PathBuf {
+    roaming_app_data.join(APP_IDENTIFIER)
+}
+
+pub fn resolve_legacy_windows_local_dir(local_app_data: &Path) -> PathBuf {
+    local_app_data.join(APP_IDENTIFIER)
+}
+
+pub fn resolve_legacy_macos_app_data_dir(home: &Path) -> PathBuf {
     home.join("Library")
         .join("Application Support")
         .join(APP_IDENTIFIER)
@@ -61,7 +107,75 @@ pub fn home_dir() -> Result<PathBuf, String> {
     }
 }
 
+/// Unified runtime data root directory for all Korvexor Gateway Desktop state:
+/// - Windows: `%LOCALAPPDATA%\korvexor`
+/// - macOS: `~/Library/Application Support/korvexor`
+/// - Other Unix: `$XDG_DATA_HOME/korvexor` or `~/.local/share/korvexor`
+pub fn data_root_dir() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        #[cfg(feature = "desktop")]
+        if let Some(local) = directories::BaseDirs::new()
+            .map(|dirs| dirs.data_local_dir().to_path_buf())
+            .filter(|dir| dir.is_absolute())
+        {
+            return Ok(resolve_windows_data_dir(&local));
+        }
+        if let Some(local) = env_path("LOCALAPPDATA") {
+            return Ok(resolve_windows_data_dir(&local));
+        }
+        Err("无法定位应用数据目录".into())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        Ok(resolve_macos_data_dir(&home_dir()?))
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        if let Some(xdg) = env_path("XDG_DATA_HOME") {
+            return Ok(xdg.join(DATA_DIR_NAME));
+        }
+        #[cfg(feature = "desktop")]
+        if let Some(dirs) = directories::BaseDirs::new()
+            && dirs.data_dir().is_absolute()
+        {
+            return Ok(dirs.data_dir().join(DATA_DIR_NAME));
+        }
+        Ok(home_dir()?.join(".local").join("share").join(DATA_DIR_NAME))
+    }
+}
+
 pub fn app_data_dir() -> Result<PathBuf, String> {
+    data_root_dir()
+}
+
+pub fn app_local_data_dir() -> Result<PathBuf, String> {
+    data_root_dir()
+}
+
+pub fn logs_dir() -> Result<PathBuf, String> {
+    Ok(data_root_dir()?.join("logs"))
+}
+
+pub fn downloads_dir() -> Result<PathBuf, String> {
+    Ok(data_root_dir()?.join("downloads"))
+}
+
+pub fn download_dir() -> Result<PathBuf, String> {
+    downloads_dir()
+}
+
+pub fn updates_staging_dir() -> Result<PathBuf, String> {
+    Ok(data_root_dir()?.join("updates"))
+}
+
+pub fn cache_dir() -> Result<PathBuf, String> {
+    Ok(data_root_dir()?.join("cache"))
+}
+
+pub fn legacy_app_data_dir() -> Result<PathBuf, String> {
     #[cfg(windows)]
     {
         #[cfg(feature = "desktop")]
@@ -69,17 +183,17 @@ pub fn app_data_dir() -> Result<PathBuf, String> {
             .map(|dirs| dirs.data_dir().to_path_buf())
             .filter(|dir| dir.is_absolute())
         {
-            return Ok(resolve_windows_app_data_dir(&roaming));
+            return Ok(resolve_legacy_windows_roaming_dir(&roaming));
         }
         if let Some(roaming) = env_path("APPDATA") {
-            return Ok(resolve_windows_app_data_dir(&roaming));
+            return Ok(resolve_legacy_windows_roaming_dir(&roaming));
         }
-        Err("无法定位应用数据目录".into())
+        Err("无法定位旧版应用数据目录".into())
     }
 
     #[cfg(target_os = "macos")]
     {
-        Ok(resolve_macos_app_data_dir(&home_dir()?))
+        Ok(resolve_legacy_macos_app_data_dir(&home_dir()?))
     }
 
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -97,7 +211,7 @@ pub fn app_data_dir() -> Result<PathBuf, String> {
     }
 }
 
-pub fn app_local_data_dir() -> Result<PathBuf, String> {
+pub fn legacy_app_local_data_dir() -> Result<PathBuf, String> {
     #[cfg(windows)]
     {
         #[cfg(feature = "desktop")]
@@ -105,48 +219,131 @@ pub fn app_local_data_dir() -> Result<PathBuf, String> {
             .map(|dirs| dirs.data_local_dir().to_path_buf())
             .filter(|dir| dir.is_absolute())
         {
-            return Ok(resolve_windows_local_app_data_dir(&local));
+            return Ok(resolve_legacy_windows_local_dir(&local));
         }
         if let Some(local) = env_path("LOCALAPPDATA") {
-            return Ok(resolve_windows_local_app_data_dir(&local));
+            return Ok(resolve_legacy_windows_local_dir(&local));
         }
-        Err("无法定位应用本地数据目录".into())
+        Err("无法定位旧版应用本地数据目录".into())
     }
 
     #[cfg(not(windows))]
     {
-        app_data_dir()
+        legacy_app_data_dir()
     }
 }
 
-pub fn updates_staging_dir() -> Result<PathBuf, String> {
-    #[cfg(target_os = "macos")]
-    {
-        Ok(home_dir()?
-            .join("Library")
-            .join("Caches")
-            .join(APP_IDENTIFIER)
-            .join("updates"))
+fn is_plain_dir(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return false;
     }
-
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     {
-        Ok(app_local_data_dir()?.join("updates"))
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return false;
+        }
     }
+    true
 }
 
-pub fn download_dir() -> Result<PathBuf, String> {
-    #[cfg(feature = "desktop")]
-    if let Some(dir) = directories::UserDirs::new()
-        .and_then(|dirs| dirs.download_dir().map(Path::to_path_buf))
-        .filter(|dir| dir.is_absolute())
+fn is_plain_file(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
     {
-        return Ok(dir);
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Safely copies known v0.4.0 state files (`settings.json`, `*-lifecycle.json`,
+/// `Korvexor-Claude-3P.json`, `claude-windows-policy.json`) from legacy
+/// `com.korvexor.gateway-desktop` directories into `target_root`.
+///
+/// Never overwrites existing files in `target_root`, ignores symlinks/reparse points,
+/// and never fails startup if legacy directories are missing or unreadable.
+pub fn migrate_legacy_data_between(
+    legacy_roaming: Option<&Path>,
+    legacy_local: Option<&Path>,
+    target_root: &Path,
+) -> MigrationReport {
+    let mut report = MigrationReport::default();
+    let mut sources: Vec<&Path> = Vec::new();
+    if let Some(dir) = legacy_roaming
+        && dir != target_root
+        && is_plain_dir(dir)
+    {
+        sources.push(dir);
+    }
+    if let Some(dir) = legacy_local
+        && dir != target_root
+        && !sources.contains(&dir)
+        && is_plain_dir(dir)
+    {
+        sources.push(dir);
+    }
+    if sources.is_empty() {
+        return report;
     }
 
-    home_dir()
-        .map(|home| home.join("Downloads"))
-        .map_err(|_| "无法定位系统下载文件夹".into())
+    let mut target_ready = is_plain_dir(target_root);
+    for filename in MIGRATABLE_FILES {
+        let dest = target_root.join(filename);
+        if fs::symlink_metadata(&dest).is_ok() {
+            continue;
+        }
+        let Some(src) = sources
+            .iter()
+            .map(|dir| dir.join(filename))
+            .find(|candidate| is_plain_file(candidate))
+        else {
+            continue;
+        };
+        let Ok(bytes) = fs::read(&src) else {
+            continue;
+        };
+        if !target_ready {
+            if fs::create_dir_all(target_root).is_err() || !is_plain_dir(target_root) {
+                return report;
+            }
+            target_ready = true;
+        }
+        let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(&dest) else {
+            continue;
+        };
+        if file.write_all(&bytes).and_then(|_| file.sync_all()).is_ok() {
+            report.copied_files.push((*filename).to_string());
+        } else {
+            let _ = fs::remove_file(&dest);
+        }
+    }
+    report
+}
+
+/// Best-effort one-time startup migration from legacy `com.korvexor.gateway-desktop`
+/// directories into the unified `korvexor` data root. Only call in live (non-sandbox) mode.
+pub fn migrate_legacy_data_if_needed() -> MigrationReport {
+    let Ok(target_root) = data_root_dir() else {
+        return MigrationReport::default();
+    };
+    let legacy_roaming = legacy_app_data_dir().ok();
+    let legacy_local = legacy_app_local_data_dir().ok();
+    migrate_legacy_data_between(
+        legacy_roaming.as_deref(),
+        legacy_local.as_deref(),
+        &target_root,
+    )
 }
 
 #[cfg(test)]
@@ -154,29 +351,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn windows_app_data_dirs_split_roaming_and_local() {
-        let roaming = Path::new(r"C:\Users\Alice\AppData\Roaming");
+    fn windows_data_dirs_unify_under_local_korvexor() {
         let local = Path::new(r"C:\Users\Alice\AppData\Local");
-        assert_eq!(
-            resolve_windows_app_data_dir(roaming),
-            roaming.join("com.korvexor.gateway-desktop")
-        );
-        assert_eq!(
-            resolve_windows_local_app_data_dir(local),
-            local.join("com.korvexor.gateway-desktop")
-        );
-        assert_ne!(
-            resolve_windows_app_data_dir(roaming),
-            resolve_windows_local_app_data_dir(local)
-        );
+        let expected = local.join("korvexor");
+        assert_eq!(resolve_windows_data_dir(local), expected);
+        assert_eq!(resolve_windows_app_data_dir(local), expected);
+        assert_eq!(resolve_windows_local_app_data_dir(local), expected);
     }
 
     #[test]
-    fn macos_app_data_dir_matches_identifier() {
+    fn macos_data_dir_unifies_under_korvexor() {
         let home = Path::new("/Users/alice");
+        let expected = home
+            .join("Library")
+            .join("Application Support")
+            .join("korvexor");
+        assert_eq!(resolve_macos_data_dir(home), expected);
+        assert_eq!(resolve_macos_app_data_dir(home), expected);
+    }
+
+    #[test]
+    fn legacy_dir_resolvers_retain_v040_identifier() {
+        let roaming = Path::new(r"C:\Users\Alice\AppData\Roaming");
+        let local = Path::new(r"C:\Users\Alice\AppData\Local");
         assert_eq!(
-            resolve_macos_app_data_dir(home),
-            home.join("Library")
+            resolve_legacy_windows_roaming_dir(roaming),
+            roaming.join("com.korvexor.gateway-desktop")
+        );
+        assert_eq!(
+            resolve_legacy_windows_local_dir(local),
+            local.join("com.korvexor.gateway-desktop")
+        );
+        assert_eq!(
+            resolve_legacy_macos_app_data_dir(Path::new("/Users/alice")),
+            Path::new("/Users/alice")
+                .join("Library")
                 .join("Application Support")
                 .join("com.korvexor.gateway-desktop")
         );
@@ -189,39 +398,132 @@ mod tests {
         assert_eq!(parse_absolute_path(OsStr::new(".")), None);
 
         #[cfg(windows)]
-        let absolute = OsStr::new(r"C:\Users\Alice\AppData\Roaming");
+        let absolute = OsStr::new(r"C:\Users\Alice\AppData\Local");
         #[cfg(not(windows))]
         let absolute = OsStr::new("/Users/alice");
         assert_eq!(parse_absolute_path(absolute), Some(PathBuf::from(absolute)));
     }
 
     #[test]
-    fn runtime_dirs_resolve_expected_app_data_and_downloads() {
+    fn runtime_dirs_all_live_under_unified_korvexor_root() {
         let home = home_dir().expect("home_dir should resolve");
         assert!(home.is_absolute());
 
+        let root = data_root_dir().expect("data_root_dir should resolve");
         let app_data = app_data_dir().expect("app_data_dir should resolve");
         let app_local = app_local_data_dir().expect("app_local_data_dir should resolve");
-        assert!(app_data.is_absolute());
-        assert!(app_local.is_absolute());
+        assert!(root.is_absolute());
+        assert_eq!(root, app_data);
+        assert_eq!(root, app_local);
         assert_eq!(
-            app_data.file_name().and_then(|name| name.to_str()),
-            Some(APP_IDENTIFIER)
-        );
-        assert_eq!(
-            app_local.file_name().and_then(|name| name.to_str()),
-            Some(APP_IDENTIFIER)
+            root.file_name().and_then(|name| name.to_str()),
+            Some(DATA_DIR_NAME)
         );
 
-        #[cfg(windows)]
-        assert_ne!(
-            app_data, app_local,
-            "Windows Roaming app_data_dir and Local app_local_data_dir must differ"
+        assert_eq!(logs_dir().expect("logs_dir"), root.join("logs"));
+        assert_eq!(downloads_dir().expect("downloads_dir"), root.join("downloads"));
+        assert_eq!(download_dir().expect("download_dir"), root.join("downloads"));
+        assert_eq!(
+            updates_staging_dir().expect("updates_staging_dir"),
+            root.join("updates")
         );
-        #[cfg(not(windows))]
-        assert_eq!(app_data, app_local);
+        assert_eq!(cache_dir().expect("cache_dir"), root.join("cache"));
+    }
 
-        let downloads = download_dir().expect("download_dir should resolve");
-        assert!(downloads.is_absolute());
+    #[test]
+    fn legacy_migration_copies_known_files_without_overwriting_existing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy_roaming = tmp.path().join("roaming").join(APP_IDENTIFIER);
+        let legacy_local = tmp.path().join("local").join(APP_IDENTIFIER);
+        let target = tmp.path().join("local").join(DATA_DIR_NAME);
+
+        fs::create_dir_all(&legacy_roaming).unwrap();
+        fs::create_dir_all(&legacy_local).unwrap();
+        fs::create_dir_all(&target).unwrap();
+
+        fs::write(
+            legacy_roaming.join("settings.json"),
+            br#"{"launch_on_startup":true}"#,
+        )
+        .unwrap();
+        fs::write(
+            legacy_roaming.join("codex-lifecycle.json"),
+            br#"{"phase":"idle"}"#,
+        )
+        .unwrap();
+        fs::write(
+            legacy_local.join("cursor-lifecycle.json"),
+            br#"{"phase":"idle","from":"local"}"#,
+        )
+        .unwrap();
+        // Unknown files must NOT be migrated.
+        fs::write(legacy_roaming.join("unrelated.txt"), b"ignore me").unwrap();
+        // Existing file in target must NEVER be overwritten.
+        fs::write(
+            target.join("claude-lifecycle.json"),
+            br#"{"phase":"idle","existing":true}"#,
+        )
+        .unwrap();
+        fs::write(
+            legacy_roaming.join("claude-lifecycle.json"),
+            br#"{"phase":"idle","existing":false}"#,
+        )
+        .unwrap();
+
+        let report = migrate_legacy_data_between(
+            Some(&legacy_roaming),
+            Some(&legacy_local),
+            &target,
+        );
+
+        assert_eq!(
+            report.copied_files,
+            vec![
+                "settings.json".to_string(),
+                "codex-lifecycle.json".to_string(),
+                "cursor-lifecycle.json".to_string(),
+            ]
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("settings.json")).unwrap(),
+            r#"{"launch_on_startup":true}"#
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("codex-lifecycle.json")).unwrap(),
+            r#"{"phase":"idle"}"#
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("cursor-lifecycle.json")).unwrap(),
+            r#"{"phase":"idle","from":"local"}"#
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("claude-lifecycle.json")).unwrap(),
+            r#"{"phase":"idle","existing":true}"#
+        );
+        assert!(!target.join("unrelated.txt").exists());
+
+        // Second run is a complete no-op.
+        let second = migrate_legacy_data_between(
+            Some(&legacy_roaming),
+            Some(&legacy_local),
+            &target,
+        );
+        assert!(second.copied_files.is_empty());
+    }
+
+    #[test]
+    fn legacy_migration_is_noop_when_legacy_dirs_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_roaming = tmp.path().join("missing-roaming");
+        let missing_local = tmp.path().join("missing-local");
+        let target = tmp.path().join("korvexor");
+
+        let report = migrate_legacy_data_between(
+            Some(&missing_roaming),
+            Some(&missing_local),
+            &target,
+        );
+        assert!(report.copied_files.is_empty());
+        assert!(!target.exists());
     }
 }

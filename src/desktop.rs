@@ -35,6 +35,8 @@ mod platform;
 pub mod settings;
 #[cfg(feature = "desktop")]
 pub mod single_instance;
+#[cfg(feature = "desktop")]
+pub mod tray;
 #[cfg(all(feature = "live", windows, not(debug_assertions)))]
 mod windows_policy;
 pub mod update_policy;
@@ -322,6 +324,28 @@ impl Desktop {
 
     pub fn is_sandbox(&self) -> bool {
         matches!(self.location, Location::Sandbox { .. })
+    }
+
+    /// Fast, subprocess-free check used during startup to detect whether the user already has
+    /// persisted local client lifecycle state or an active saved account session.
+    pub fn has_local_workspace_hint(&self) -> bool {
+        let has_lifecycle = Client::ALL.into_iter().any(|client| {
+            self.data()
+                .join(format!("{}-lifecycle.json", client.id()))
+                .is_file()
+        });
+        if has_lifecycle {
+            return true;
+        }
+        #[cfg(all(
+            feature = "live",
+            any(windows, target_os = "macos"),
+            not(debug_assertions)
+        ))]
+        if !self.is_sandbox() && read_account_session().ok().flatten().is_some() {
+            return true;
+        }
+        false
     }
 
     pub fn ensure_update_safe(&self) -> Result<(), String> {

@@ -26,7 +26,12 @@ fn main() -> ExitCode {
 
     let mut instance_guard = match InstanceGuard::acquire() {
         Ok(Some(guard)) => Some(guard),
-        Ok(None) => return ExitCode::SUCCESS,
+        Ok(None) => {
+            if !is_autostart_launch() {
+                gateway_desktop::desktop::single_instance::wake_existing_window();
+            }
+            return ExitCode::SUCCESS;
+        }
         Err(error) => {
             eprintln!("{error}");
             return ExitCode::FAILURE;
@@ -74,15 +79,13 @@ fn main() -> ExitCode {
         "Korvexor Gateway",
         options,
         Box::new(move |cc| {
-            if start_minimized {
-                cc.egui_ctx
-                    .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-            }
             Ok(Box::new(GatewayApp::new(
                 cc,
                 desktop,
                 installed_executable,
                 outcome_for_app,
+                initial_settings,
+                start_minimized,
             )))
         }),
     );
@@ -197,8 +200,9 @@ fn init_desktop() -> Result<(Desktop, Option<PathBuf>), String> {
         not(debug_assertions)
     ))]
     if let Some(executable) = bundled_executable() {
+        let _ = gateway_desktop::desktop::paths::migrate_legacy_data_if_needed();
         let home = gateway_desktop::desktop::paths::home_dir()?;
-        let data = gateway_desktop::desktop::paths::app_data_dir()?;
+        let data = gateway_desktop::desktop::paths::data_root_dir()?;
         let desktop = Desktop::installed(home, data, executable.clone())?;
         return Ok((desktop, Some(executable)));
     }

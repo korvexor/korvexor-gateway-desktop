@@ -1,6 +1,6 @@
 param([string] $Msi, [switch] $Quiet)
 $ErrorActionPreference = 'Stop'
-$directory = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'com.korvexor.gateway-desktop/logs/install'
+$directory = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'korvexor/logs/install'
 New-Item -ItemType Directory -Path $directory -Force | Out-Null
 $log = Join-Path $directory ('install-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [Guid]::NewGuid().ToString('N') + '.log')
 $package = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot $Msi)).Path

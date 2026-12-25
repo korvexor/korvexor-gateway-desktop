@@ -13,6 +13,7 @@ using FileAttributes = System.IO.FileAttributes;
 public static class GatewayDataActions
 {
     private const string AppId = "com.korvexor.gateway-desktop";
+    private const string UnifiedDirName = "korvexor";
     private const string OperationLock = "desktop-operation.lock";
     private const string SettingsFile = "settings.json";
     private const string PolicyPath = @"SOFTWARE\Policies\Claude";
@@ -21,6 +22,7 @@ public static class GatewayDataActions
     private const string AutostartValueName = "KorvexorGatewayDesktop";
     private static readonly string[] Clients = { "codex", "claude", "claude-code", "cursor", "opencode" };
     private static readonly string[] AccountCredentials = { "account-access", "account-refresh", "account-email", "account-auth-origin" };
+    private static readonly string[] WhitelistedSubdirs = { "EBWebView", "logs", "downloads", "updates", "cache" };
 
     [CustomAction]
     public static ActionResult CheckGatewayData(Session session)
@@ -75,17 +77,19 @@ public static class GatewayDataActions
         {
             if (identity.User == null || identity.User.Value != userSid)
                 throw new IOException("Windows Installer user differs from the cleanup user");
-            string roaming = AppData(Environment.SpecialFolder.ApplicationData, identity.Token);
-            string local = AppData(Environment.SpecialFolder.LocalApplicationData, identity.Token);
+            string unified = AppFolder(Environment.SpecialFolder.LocalApplicationData, UnifiedDirName, identity.Token);
+            string legacyRoaming = AppFolder(Environment.SpecialFolder.ApplicationData, AppId, identity.Token);
+            string legacyLocal = AppFolder(Environment.SpecialFolder.LocalApplicationData, AppId, identity.Token);
             string userProfile = KnownFolder(Environment.SpecialFolder.UserProfile, identity.Token);
             string codex = Path.Combine(userProfile, ".codex");
             string claudeCode = Path.Combine(userProfile, ".claude");
             string openCode = Path.Combine(userProfile, ".config", "opencode");
 
             // Deny concurrent lifecycle changes using the same Windows file lock as Desktop.
-            using (FileStream operation = LockDesktopOperation(roaming))
+            using (FileStream unifiedLock = LockDesktopOperation(unified))
+            using (FileStream legacyLock = LockDesktopOperation(legacyRoaming))
             {
-                if (!CanRemoveFiles(roaming, local, codex, claudeCode, openCode) || HasClaudePolicy(userSid))
+                if (!CanRemoveFiles(unified, legacyRoaming, legacyLocal, codex, claudeCode, openCode) || HasClaudePolicy(userSid))
                 {
                     session.Log("Gateway Desktop retained local data because its safe removal could not be verified.");
                     return false;
@@ -94,11 +98,14 @@ public static class GatewayDataActions
 
                 RemoveGatewayCredentials(DeleteCredential);
                 RemoveAutostartRegistration(userSid);
-                RemoveData(roaming, local, operation != null);
+                RemoveData(unified, legacyRoaming, legacyLocal, unifiedLock != null, legacyLock != null);
             }
-            if (OperationFileIsPresent(roaming))
-                File.Delete(Path.Combine(roaming, OperationLock));
-            RemoveEmptyFolder(roaming);
+            if (OperationFileIsPresent(unified))
+                File.Delete(Path.Combine(unified, OperationLock));
+            RemoveEmptyFolder(unified);
+            if (OperationFileIsPresent(legacyRoaming))
+                File.Delete(Path.Combine(legacyRoaming, OperationLock));
+            RemoveEmptyFolder(legacyRoaming);
             session.Log("Gateway Desktop removed its local data and saved Gateway keys.");
             return true;
         }
@@ -118,9 +125,9 @@ public static class GatewayDataActions
         return path.ToString();
     }
 
-    private static string AppData(Environment.SpecialFolder folder, IntPtr token)
+    private static string AppFolder(Environment.SpecialFolder folder, string childName, IntPtr token)
     {
-        string path = Path.Combine(KnownFolder(folder, token), AppId);
+        string path = Path.Combine(KnownFolder(folder, token), childName);
         for (DirectoryInfo part = new DirectoryInfo(path); part != null; part = part.Parent)
             Attributes(part.FullName);
         return path;
@@ -141,16 +148,17 @@ public static class GatewayDataActions
 
     private static bool IsDirectory(string path)
     {
+        if (string.IsNullOrEmpty(path)) return false;
         FileAttributes? attributes = Attributes(path);
         if (!attributes.HasValue) return false;
         if ((attributes.Value & FileAttributes.Directory) == 0) throw new IOException("Expected a directory");
         return true;
     }
 
-    private static FileStream LockDesktopOperation(string roaming)
+    private static FileStream LockDesktopOperation(string dataDir)
     {
-        if (!IsDirectory(roaming) || !OperationFileIsPresent(roaming)) return null;
-        var stream = new FileStream(Path.Combine(roaming, OperationLock), FileMode.Open,
+        if (!IsDirectory(dataDir) || !OperationFileIsPresent(dataDir)) return null;
+        var stream = new FileStream(Path.Combine(dataDir, OperationLock), FileMode.Open,
             FileAccess.ReadWrite, FileShare.ReadWrite);
         try
         {
@@ -164,17 +172,46 @@ public static class GatewayDataActions
         }
     }
 
-    private static bool OperationFileIsPresent(string roaming)
+    private static bool OperationFileIsPresent(string dataDir)
     {
-        return Attributes(Path.Combine(roaming, OperationLock)).HasValue;
+        return !string.IsNullOrEmpty(dataDir) && Attributes(Path.Combine(dataDir, OperationLock)).HasValue;
+    }
+
+    private static bool IsWhitelistedSubdir(string name)
+    {
+        foreach (string subdir in WhitelistedSubdirs)
+        {
+            if (name == subdir) return true;
+        }
+        return false;
+    }
+
+    private static bool IsClientLifecycleFile(string name)
+    {
+        foreach (string client in Clients)
+        {
+            if (name == client + "-lifecycle.json") return true;
+        }
+        return false;
     }
 
     internal static bool CanRemoveFiles(string roaming, string local, string codex)
     {
-        return CanRemoveFiles(roaming, local, codex, null, null);
+        return CanRemoveFiles(null, roaming, local, codex, null, null);
     }
 
     internal static bool CanRemoveFiles(string roaming, string local, string codex, string claudeCode, string openCode)
+    {
+        return CanRemoveFiles(null, roaming, local, codex, claudeCode, openCode);
+    }
+
+    internal static bool CanRemoveFiles(
+        string unified,
+        string legacyRoaming,
+        string legacyLocal,
+        string codex,
+        string claudeCode,
+        string openCode)
     {
         if (IsDirectory(codex))
         {
@@ -190,9 +227,9 @@ public static class GatewayDataActions
         {
             if (Attributes(Path.Combine(openCode, ".korvexor-opencode.json")).HasValue) return false;
         }
-        if (IsDirectory(roaming))
+        if (IsDirectory(unified))
         {
-            foreach (string path in Directory.EnumerateFileSystemEntries(roaming))
+            foreach (string path in Directory.EnumerateFileSystemEntries(unified))
             {
                 string name = Path.GetFileName(path);
                 if (name == OperationLock || name == SettingsFile)
@@ -200,25 +237,40 @@ public static class GatewayDataActions
                     if (IsDirectoryOrMissing(path)) return false;
                     continue;
                 }
-                bool allowedLifecycle = false;
-                foreach (string client in Clients)
+                if (IsClientLifecycleFile(name))
                 {
-                    if (name == client + "-lifecycle.json")
-                    {
-                        allowedLifecycle = true;
-                        break;
-                    }
+                    if (IsDirectoryOrMissing(path) || !RestoredRecord(path)) return false;
+                    continue;
                 }
-                if (!allowedLifecycle) return false;
+                if (IsWhitelistedSubdir(name))
+                {
+                    if (!IsDirectory(path)) return false;
+                    CheckTree(path);
+                    continue;
+                }
+                return false;
+            }
+        }
+        if (IsDirectory(legacyRoaming))
+        {
+            foreach (string path in Directory.EnumerateFileSystemEntries(legacyRoaming))
+            {
+                string name = Path.GetFileName(path);
+                if (name == OperationLock || name == SettingsFile)
+                {
+                    if (IsDirectoryOrMissing(path)) return false;
+                    continue;
+                }
+                if (!IsClientLifecycleFile(name)) return false;
                 if (IsDirectoryOrMissing(path) || !RestoredRecord(path)) return false;
             }
         }
-        if (IsDirectory(local))
+        if (IsDirectory(legacyLocal))
         {
-            foreach (string path in Directory.EnumerateFileSystemEntries(local))
+            foreach (string path in Directory.EnumerateFileSystemEntries(legacyLocal))
             {
                 string name = Path.GetFileName(path);
-                if ((name != "EBWebView" && name != "logs" && name != "updates") || !IsDirectory(path)) return false;
+                if (!IsWhitelistedSubdir(name) || !IsDirectory(path)) return false;
                 CheckTree(path);
             }
         }
@@ -249,11 +301,14 @@ public static class GatewayDataActions
     private static bool RestoredRecord(string path)
     {
         var record = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(File.ReadAllText(path));
+        if (record == null) return false;
+        int expectedCount = record.ContainsKey("last_latency_ms") ? 5 : 4;
         // An idle transaction can have past verification metadata even after its client was manually disconnected.
-        return record != null && record.Count == 4 &&
-            Equals(record["phase"], "idle") &&
-            (Equals(record["restart"], "completed") || Equals(record["restart"], "not_required")) &&
-            Equals(record["manual_import_confirmed"], false) && record.ContainsKey("verification");
+        return record.Count == expectedCount &&
+            record.ContainsKey("phase") && Equals(record["phase"], "idle") &&
+            record.ContainsKey("restart") && (Equals(record["restart"], "completed") || Equals(record["restart"], "not_required")) &&
+            record.ContainsKey("manual_import_confirmed") && Equals(record["manual_import_confirmed"], false) &&
+            record.ContainsKey("verification");
     }
 
     private static void CheckTree(string directory)
@@ -268,21 +323,52 @@ public static class GatewayDataActions
 
     internal static void RemoveData(string roaming, string local, bool haveOperationLock)
     {
-        string webView = Path.Combine(local, "EBWebView");
-        if (IsDirectory(webView)) Directory.Delete(webView, true);
-        string logs = Path.Combine(local, "logs");
-        if (IsDirectory(logs)) Directory.Delete(logs, true);
-        string updates = Path.Combine(local, "updates");
-        if (IsDirectory(updates)) Directory.Delete(updates, true);
-        RemoveEmptyFolder(local);
-        string settings = Path.Combine(roaming, SettingsFile);
+        RemoveData(null, roaming, local, false, haveOperationLock);
+    }
+
+    internal static void RemoveData(
+        string unified,
+        string legacyRoaming,
+        string legacyLocal,
+        bool haveUnifiedLock,
+        bool haveLegacyLock)
+    {
+        if (!string.IsNullOrEmpty(unified))
+        {
+            RemoveWhitelistedSubdirs(unified);
+            RemoveWhitelistedStateFiles(unified);
+            if (!haveUnifiedLock) RemoveEmptyFolder(unified);
+        }
+        if (!string.IsNullOrEmpty(legacyLocal))
+        {
+            RemoveWhitelistedSubdirs(legacyLocal);
+            RemoveEmptyFolder(legacyLocal);
+        }
+        if (!string.IsNullOrEmpty(legacyRoaming))
+        {
+            RemoveWhitelistedStateFiles(legacyRoaming);
+            if (!haveLegacyLock) RemoveEmptyFolder(legacyRoaming);
+        }
+    }
+
+    private static void RemoveWhitelistedSubdirs(string root)
+    {
+        foreach (string subdir in WhitelistedSubdirs)
+        {
+            string path = Path.Combine(root, subdir);
+            if (IsDirectory(path)) Directory.Delete(path, true);
+        }
+    }
+
+    private static void RemoveWhitelistedStateFiles(string root)
+    {
+        string settings = Path.Combine(root, SettingsFile);
         if (Attributes(settings).HasValue) File.Delete(settings);
         foreach (string client in Clients)
         {
-            string record = Path.Combine(roaming, client + "-lifecycle.json");
+            string record = Path.Combine(root, client + "-lifecycle.json");
             if (Attributes(record).HasValue) File.Delete(record);
         }
-        if (!haveOperationLock) RemoveEmptyFolder(roaming);
     }
 
     internal static void RemoveAutostartRegistration(string userSid)

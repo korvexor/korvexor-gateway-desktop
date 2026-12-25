@@ -1681,10 +1681,7 @@ fn stage_windows_msi(
 fn windows_update_log_path() -> Option<PathBuf> {
     use std::time::UNIX_EPOCH;
 
-    let dir = paths::app_local_data_dir()
-        .ok()?
-        .join("logs")
-        .join("install");
+    let dir = paths::logs_dir().ok()?.join("install");
     fs::create_dir_all(&dir).ok()?;
     let meta = fs::symlink_metadata(&dir).ok()?;
     if !meta.is_dir() || meta.file_type().is_symlink() {
@@ -3016,7 +3013,7 @@ mod tests {
     #[test]
     fn stage_windows_msi_uses_unique_dir_and_cleans_up_on_drop() {
         let root = tempfile::tempdir().unwrap();
-        let app_local_data = root.path().join("com.korvexor.gateway-desktop");
+        let app_local_data = root.path().join("korvexor");
         let sibling_temp = root.path().join("Temp");
         fs::create_dir(&app_local_data).unwrap();
         fs::create_dir(&sibling_temp).unwrap();

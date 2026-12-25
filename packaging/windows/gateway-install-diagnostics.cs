@@ -83,7 +83,7 @@ public static class GatewayInstallDiagnostics
         if (String.IsNullOrEmpty(source) || !Path.IsPathRooted(source) ||
             String.IsNullOrEmpty(local) || !Path.IsPathRooted(local))
             throw new IOException("Installation log path unavailable");
-        string folder = Path.Combine(local, "com.korvexor.gateway-desktop", "logs", "install");
+        string folder = Path.Combine(local, "korvexor", "logs", "install");
         var locks = new List<SafeFileHandle>();
         try
         {

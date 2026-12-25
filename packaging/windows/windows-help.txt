@@ -8,9 +8,9 @@ Program files
   support\open-logs.cmd       Open this Windows user's diagnostic log folder
 
 User data
-  %APPDATA%\com.korvexor.gateway-desktop
-    Per-client state and recovery records
-  %LOCALAPPDATA%\com.korvexor.gateway-desktop\logs\install
+  %LOCALAPPDATA%\korvexor
+    Settings, per-client state, downloads, updates, cache and diagnostics
+  %LOCALAPPDATA%\korvexor\logs\install
     Installer diagnostics
   Gateway keys are stored in Windows Credential Manager.
 

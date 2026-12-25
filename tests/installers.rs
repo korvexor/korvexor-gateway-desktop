@@ -141,7 +141,7 @@ fn verified_downloads_survive_app_shutdown_and_never_publish_corrupt_content() {
     let downloads = tempfile::tempdir().unwrap();
     let expected = grant();
     assert!(save_verified_installer(Cursor::new(b"bad"), &expected, downloads.path()).is_err());
-    assert!(!downloads.path().join("Korvexor").exists());
+    assert!(std::fs::read_dir(downloads.path()).unwrap().next().is_none());
     let saved = save_verified_installer(Cursor::new(b"abc"), &expected, downloads.path()).unwrap();
     let directory = saved.directory.clone();
     drop(saved);

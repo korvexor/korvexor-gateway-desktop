@@ -71,6 +71,7 @@ pub enum WorkerCommand {
     RefreshStatus,
     AutoRefresh {
         include_account: bool,
+        account_epoch: u64,
     },
     OperateClient {
         client: Client,
@@ -160,6 +161,7 @@ pub enum AppEvent {
     AutoRefreshCompleted {
         status: Status,
         account: Option<Box<AccountSummary>>,
+        account_epoch: u64,
         completed_at_unix: u64,
     },
     ClientOperated {
@@ -338,7 +340,10 @@ impl Worker {
                 });
             }
 
-            WorkerCommand::AutoRefresh { include_account } => {
+            WorkerCommand::AutoRefresh {
+                include_account,
+                account_epoch,
+            } => {
                 // Non-intrusive background refresh: NEVER acquires `AppActivity`, skips silently
                 // when an explicit user operation or another auto-refresh is already running.
                 if self.activity.in_progress() {
@@ -384,6 +389,7 @@ impl Worker {
                         AppEvent::AutoRefreshCompleted {
                             status,
                             account: account_summary,
+                            account_epoch,
                             completed_at_unix: unix_now_secs(),
                         },
                     );
@@ -1249,6 +1255,7 @@ mod tests {
         let guard = worker.activity.begin().expect("acquire activity");
         worker.dispatch(WorkerCommand::AutoRefresh {
             include_account: false,
+            account_epoch: 1,
         });
         assert!(!worker.is_auto_refreshing());
         assert!(rx.try_recv().is_err());
@@ -1257,6 +1264,7 @@ mod tests {
         // When idle, AutoRefresh emits AutoRefreshCompleted with timestamp and does not lock AppActivity.
         worker.dispatch(WorkerCommand::AutoRefresh {
             include_account: true,
+            account_epoch: 7,
         });
         let event = rx
             .recv_timeout(std::time::Duration::from_secs(5))
@@ -1265,10 +1273,12 @@ mod tests {
             AppEvent::AutoRefreshCompleted {
                 status,
                 account,
+                account_epoch,
                 completed_at_unix,
             } => {
                 assert!(status.sandbox);
                 assert!(account.is_some());
+                assert_eq!(account_epoch, 7);
                 assert!(completed_at_unix > 0);
             }
             _ => panic!("expected AutoRefreshCompleted event"),

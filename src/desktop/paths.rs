@@ -22,6 +22,10 @@ const MIGRATABLE_FILES: &[&str] = &[
     "claude-windows-policy.json",
 ];
 
+/// One-time migration sentinel stored inside the whitelisted `cache/` directory so
+/// deleted recovery/profile files in `korvexor/` are never resurrected on later launches.
+const LEGACY_MIGRATION_SENTINEL: &str = ".legacy-migration-v05";
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MigrationReport {
     pub copied_files: Vec<String>,
@@ -267,18 +271,46 @@ fn is_plain_file(path: &Path) -> bool {
     true
 }
 
-/// Safely copies known v0.4.0 state files (`settings.json`, `*-lifecycle.json`,
+fn write_migration_sentinel(target_root: &Path) {
+    let cache_dir = target_root.join("cache");
+    if fs::create_dir_all(&cache_dir).is_err() || !is_plain_dir(&cache_dir) {
+        return;
+    }
+    let sentinel = cache_dir.join(LEGACY_MIGRATION_SENTINEL);
+    if fs::symlink_metadata(&sentinel).is_ok() {
+        return;
+    }
+    if let Ok(mut file) = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&sentinel)
+    {
+        let _ = file.write_all(b"v0.5.0\n").and_then(|_| file.sync_all());
+    }
+}
+
+/// Safely migrates known v0.4.0 state files (`settings.json`, `*-lifecycle.json`,
 /// `Korvexor-Claude-3P.json`, `claude-windows-policy.json`) from legacy
 /// `com.korvexor.gateway-desktop` directories into `target_root`.
 ///
-/// Never overwrites existing files in `target_root`, ignores symlinks/reparse points,
-/// and never fails startup if legacy directories are missing or unreadable.
+/// - Guarded by a one-time sentinel (`<target_root>/cache/.legacy-migration-v05`) so
+///   files deleted later in `target_root` are never resurrected.
+/// - Removes migrated plain source files from the legacy directory after durable
+///   write + `sync_all()` so stale legacy policy/profile/lifecycle files do not block
+///   MSI uninstall cleanup.
+/// - Never overwrites existing files in `target_root`, ignores symlinks/reparse points,
+///   and never fails startup if legacy directories are missing or unreadable.
 pub fn migrate_legacy_data_between(
     legacy_roaming: Option<&Path>,
     legacy_local: Option<&Path>,
     target_root: &Path,
 ) -> MigrationReport {
     let mut report = MigrationReport::default();
+    let sentinel = target_root.join("cache").join(LEGACY_MIGRATION_SENTINEL);
+    if fs::symlink_metadata(&sentinel).is_ok() {
+        return report;
+    }
+
     let mut sources: Vec<&Path> = Vec::new();
     if let Some(dir) = legacy_roaming
         && dir != target_root
@@ -298,19 +330,30 @@ pub fn migrate_legacy_data_between(
     }
 
     let mut target_ready = is_plain_dir(target_root);
+    let mut all_migrated_cleanly = true;
     for filename in MIGRATABLE_FILES {
         let dest = target_root.join(filename);
-        if fs::symlink_metadata(&dest).is_ok() {
-            continue;
-        }
-        let Some(src) = sources
+        let matching_sources: Vec<PathBuf> = sources
             .iter()
             .map(|dir| dir.join(filename))
-            .find(|candidate| is_plain_file(candidate))
-        else {
+            .filter(|candidate| is_plain_file(candidate))
+            .collect();
+        if matching_sources.is_empty() {
             continue;
-        };
-        let Ok(bytes) = fs::read(&src) else {
+        }
+        if fs::symlink_metadata(&dest).is_ok() {
+            // Target already has an authoritative copy; remove stale legacy copies so
+            // they cannot resurrect or block MSI uninstall whitelist checks.
+            for legacy_src in &matching_sources {
+                if is_plain_file(legacy_src) {
+                    let _ = fs::remove_file(legacy_src);
+                }
+            }
+            continue;
+        }
+        let primary_src = &matching_sources[0];
+        let Ok(bytes) = fs::read(primary_src) else {
+            all_migrated_cleanly = false;
             continue;
         };
         if !target_ready {
@@ -320,13 +363,26 @@ pub fn migrate_legacy_data_between(
             target_ready = true;
         }
         let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(&dest) else {
+            all_migrated_cleanly = false;
             continue;
         };
-        if file.write_all(&bytes).and_then(|_| file.sync_all()).is_ok() {
+        let write_ok = file.write_all(&bytes).and_then(|_| file.sync_all()).is_ok();
+        drop(file);
+        if write_ok {
             report.copied_files.push((*filename).to_string());
+            for legacy_src in &matching_sources {
+                if is_plain_file(legacy_src) {
+                    let _ = fs::remove_file(legacy_src);
+                }
+            }
         } else {
             let _ = fs::remove_file(&dest);
+            all_migrated_cleanly = false;
         }
+    }
+
+    if all_migrated_cleanly {
+        write_migration_sentinel(target_root);
     }
     report
 }
@@ -452,11 +508,21 @@ mod tests {
         )
         .unwrap();
         fs::write(
+            legacy_roaming.join("Korvexor-Claude-3P.json"),
+            br#"{"profile":"claude"}"#,
+        )
+        .unwrap();
+        fs::write(
+            legacy_roaming.join("claude-windows-policy.json"),
+            br#"{"policy":"claude"}"#,
+        )
+        .unwrap();
+        fs::write(
             legacy_local.join("cursor-lifecycle.json"),
             br#"{"phase":"idle","from":"local"}"#,
         )
         .unwrap();
-        // Unknown files must NOT be migrated.
+        // Unknown files must NOT be migrated or deleted.
         fs::write(legacy_roaming.join("unrelated.txt"), b"ignore me").unwrap();
         // Existing file in target must NEVER be overwritten.
         fs::write(
@@ -482,6 +548,8 @@ mod tests {
                 "settings.json".to_string(),
                 "codex-lifecycle.json".to_string(),
                 "cursor-lifecycle.json".to_string(),
+                "Korvexor-Claude-3P.json".to_string(),
+                "claude-windows-policy.json".to_string(),
             ]
         );
         assert_eq!(
@@ -501,14 +569,37 @@ mod tests {
             r#"{"phase":"idle","existing":true}"#
         );
         assert!(!target.join("unrelated.txt").exists());
+        assert!(legacy_roaming.join("unrelated.txt").exists());
 
-        // Second run is a complete no-op.
+        // Migrated legacy source files must be removed so uninstall cleanup isn't blocked.
+        assert!(!legacy_roaming.join("settings.json").exists());
+        assert!(!legacy_roaming.join("codex-lifecycle.json").exists());
+        assert!(!legacy_roaming.join("claude-lifecycle.json").exists());
+        assert!(!legacy_roaming.join("Korvexor-Claude-3P.json").exists());
+        assert!(!legacy_roaming.join("claude-windows-policy.json").exists());
+        assert!(!legacy_local.join("cursor-lifecycle.json").exists());
+
+        // One-time sentinel inside whitelisted cache/ directory must exist.
+        assert!(target.join("cache").join(LEGACY_MIGRATION_SENTINEL).is_file());
+
+        // Deleting migrated files in target (even if a stale copy somehow remained in legacy)
+        // must NEVER resurrect them on a subsequent startup.
+        fs::remove_file(target.join("Korvexor-Claude-3P.json")).unwrap();
+        fs::remove_file(target.join("claude-windows-policy.json")).unwrap();
+        fs::write(
+            legacy_roaming.join("Korvexor-Claude-3P.json"),
+            br#"{"stale":"should-not-resurrect"}"#,
+        )
+        .unwrap();
+
         let second = migrate_legacy_data_between(
             Some(&legacy_roaming),
             Some(&legacy_local),
             &target,
         );
         assert!(second.copied_files.is_empty());
+        assert!(!target.join("Korvexor-Claude-3P.json").exists());
+        assert!(!target.join("claude-windows-policy.json").exists());
     }
 
     #[test]

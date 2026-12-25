@@ -265,6 +265,7 @@ impl GatewayApp {
         self.last_auto_refresh_instant = Instant::now();
         self.worker.dispatch(WorkerCommand::AutoRefresh {
             include_account: self.model.account.signed_in,
+            account_epoch: self.account_epoch,
         });
     }
 
@@ -326,10 +327,16 @@ impl GatewayApp {
             AppEvent::AutoRefreshCompleted {
                 status,
                 account,
+                account_epoch,
                 completed_at_unix,
             } => {
+                let fresh_account = if account_epoch == self.account_epoch {
+                    account.map(|b| *b)
+                } else {
+                    None
+                };
                 self.model
-                    .apply_auto_refresh(status, account.map(|b| *b), completed_at_unix);
+                    .apply_auto_refresh(status, fresh_account, completed_at_unix);
                 self.maybe_load_cursor_key();
             }
 
@@ -742,6 +749,7 @@ impl GatewayApp {
                 if post_login_route.is_some() {
                     self.model.post_login_route = post_login_route;
                 }
+                let _ = self.next_account_epoch();
                 self.model.begin_oidc_login();
                 self.worker.dispatch(WorkerCommand::StartOidcLogin);
             }
@@ -842,6 +850,7 @@ impl GatewayApp {
                 }
                 match self.model.validate_cdk_input() {
                     Ok(code) => {
+                        let _ = self.next_account_epoch();
                         self.model.begin_cdk_redeem();
                         self.worker.dispatch(WorkerCommand::RedeemCdk { code });
                     }

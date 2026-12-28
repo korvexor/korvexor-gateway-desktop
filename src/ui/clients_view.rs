@@ -614,11 +614,13 @@ fn render_client_detail_pane(
                     }
                 });
         } else if let Some(note) = &card.note
-            && (!note.detail.trim().is_empty() || note.error)
+            && (!note.detail.trim().is_empty() || note.error || note.success)
         {
             ui.add_space(10.0);
             let (bg, border, title_fg) = if note.error {
                 (Palette::ERR_BG, Palette::ERR_BORDER, Palette::ERR_INK)
+            } else if note.success {
+                (Palette::OK_BG, Palette::OK_BORDER, Palette::OK_INK)
             } else {
                 (Palette::SURFACE, Palette::BORDER, Palette::ACCENT_INK)
             };

@@ -191,6 +191,13 @@ impl ClientOperation {
         }
     }
 
+    pub fn in_progress_detail(self) -> &'static str {
+        match self {
+            Self::TestInference => "正在向 Gateway 发送推理探测请求…",
+            _ => "",
+        }
+    }
+
     pub fn error_label(self) -> &'static str {
         match self {
             Self::TestInference => "连接异常",
@@ -204,6 +211,7 @@ pub struct ClientNote {
     pub label: String,
     pub detail: String,
     pub error: bool,
+    pub success: bool,
     pub official_download: bool,
 }
 
@@ -213,6 +221,17 @@ impl ClientNote {
             label: label.into(),
             detail: detail.into(),
             error: false,
+            success: false,
+            official_download: false,
+        }
+    }
+
+    pub fn success(label: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            detail: detail.into(),
+            error: false,
+            success: true,
             official_download: false,
         }
     }
@@ -222,6 +241,7 @@ impl ClientNote {
             label: label.into(),
             detail: detail.into(),
             error: true,
+            success: false,
             official_download: false,
         }
     }
@@ -261,6 +281,7 @@ pub fn installer_note(install: &InstallProgress) -> ClientNote {
         label,
         detail: install.message.clone(),
         error: failed,
+        success: false,
         official_download: failed,
     }
 }
@@ -1286,7 +1307,10 @@ impl AppModel {
         let idx = client_index(client);
         self.busy = true;
         self.pending_confirm = None;
-        self.notes[idx] = Some(ClientNote::info(operation.in_progress_label(), ""));
+        self.notes[idx] = Some(ClientNote::info(
+            operation.in_progress_label(),
+            operation.in_progress_detail(),
+        ));
         self.client_key_forms[idx].error.clear();
         if client == Client::Cursor {
             self.cursor_setup.error.clear();
@@ -1330,7 +1354,11 @@ impl AppModel {
                 _ => operation.default_success_label(),
             }
         };
+        let is_test_success = !is_error
+            && (action.state == "inference_verified"
+                || (operation == ClientOperation::TestInference && action.state == "simulated"));
         let detail = if is_error
+            || is_test_success
             || matches!(
                 action.state,
                 "restart_pending" | "import" | "restore_confirmation"
@@ -1343,6 +1371,7 @@ impl AppModel {
             label: label.to_owned(),
             detail,
             error: is_error,
+            success: is_test_success,
             official_download: false,
         });
         match action.state {
@@ -2329,6 +2358,55 @@ mod tests {
         assert_eq!(
             model.client_card_view(Client::Codex).note.unwrap(),
             ClientNote::error("连接异常", "Key 无效")
+        );
+    }
+
+    #[test]
+    fn test_inference_preserves_loading_and_success_feedback_notes() {
+        let mut model = AppModel::new();
+        model.apply_status(make_status(
+            false,
+            make_client(Client::Codex),
+            make_client(Client::Claude),
+        ));
+
+        model.begin_client_operation(Client::Codex, ClientOperation::TestInference);
+        let loading_note = model.client_card_view(Client::Codex).note.unwrap();
+        assert_eq!(loading_note.label, "正在测试");
+        assert!(!loading_note.detail.trim().is_empty());
+        assert!(!loading_note.error);
+        assert!(!loading_note.success);
+
+        model.apply_client_action(
+            Client::Codex,
+            ClientOperation::TestInference,
+            Action {
+                state: "inference_verified",
+                message: "连接正常（korvexor/auto · 509ms）。".into(),
+                profile_path: None,
+                latency_ms: Some(509),
+                model: Some("korvexor/auto".into()),
+            },
+        );
+        assert_eq!(
+            model.client_card_view(Client::Codex).note.unwrap(),
+            ClientNote::success("连接正常", "连接正常（korvexor/auto · 509ms）。")
+        );
+
+        model.apply_client_action(
+            Client::Claude,
+            ClientOperation::TestInference,
+            Action {
+                state: "simulated",
+                message: "测试连接正常。".into(),
+                profile_path: None,
+                latency_ms: Some(42),
+                model: Some("korvexor/claude-auto".into()),
+            },
+        );
+        assert_eq!(
+            model.client_card_view(Client::Claude).note.unwrap(),
+            ClientNote::success("连接正常", "测试连接正常。")
         );
     }
 

@@ -585,6 +585,7 @@ impl GatewayApp {
                             label: "下载未完成".into(),
                             detail: error.clone(),
                             error: true,
+                            success: false,
                             official_download: true,
                         };
                         self.model.notes[idx] = Some(note);

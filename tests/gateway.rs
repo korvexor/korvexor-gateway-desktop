@@ -118,7 +118,19 @@ fn inference_probe_requests_allocate_reasoning_headroom_for_messages_and_chat() 
     let (resp_path, resp_body) =
         build_inference_probe_request(Protocol::Responses, "korvexor/auto");
     assert_eq!(resp_path, "/v1/responses");
-    assert_eq!(resp_body["max_output_tokens"], 64);
+    assert_eq!(resp_body["max_output_tokens"], 128);
+    assert_eq!(resp_body["store"], false);
+    assert_eq!(
+        resp_body["input"],
+        serde_json::json!([{
+            "type": "message",
+            "role": "user",
+            "content": [{
+                "type": "input_text",
+                "text": "Reply with OK.",
+            }],
+        }])
+    );
 
     let (msg_path, msg_body) =
         build_inference_probe_request(Protocol::Messages, "korvexor/claude-auto");
@@ -130,4 +142,43 @@ fn inference_probe_requests_allocate_reasoning_headroom_for_messages_and_chat() 
     assert_eq!(chat_path, "/v1/chat/completions");
     assert_eq!(chat_body["max_tokens"], 128);
     assert_eq!(chat_body["stream"], false);
+}
+
+#[test]
+fn evaluate_inference_surfaces_sanitized_truncated_json_error_details() {
+    use gateway_desktop::gateway::evaluate_inference;
+
+    let err = evaluate_inference(
+        Protocol::Responses,
+        400,
+        br#"{"error":{"code":"invalid_request_error","message":"Unsupported\nparameter:\t max_tokens"}}"#,
+    )
+    .unwrap_err();
+    assert!(err.contains("HTTP 400"), "got: {err}");
+    assert!(
+        err.contains("invalid_request_error: Unsupported parameter: max_tokens"),
+        "got: {err}"
+    );
+    assert!(!err.contains('\n') && !err.contains('\t'));
+
+    let long_msg = "x".repeat(300);
+    let long_body = serde_json::json!({
+        "error": {
+            "code": "bad_request",
+            "message": long_msg,
+        }
+    })
+    .to_string();
+    let truncated = evaluate_inference(Protocol::Responses, 400, long_body.as_bytes()).unwrap_err();
+    let detail = truncated.split('：').nth(1).expect("detail separator");
+    assert!(
+        detail.chars().count() <= 160,
+        "detail length {} exceeded 160: {detail}",
+        detail.chars().count()
+    );
+    assert!(detail.ends_with('…'));
+
+    // Non-JSON raw bodies must not leak into error strings.
+    let raw_err = evaluate_inference(Protocol::Messages, 401, b"NO_SECRET").unwrap_err();
+    assert!(!raw_err.contains("NO_SECRET"));
 }

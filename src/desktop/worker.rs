@@ -368,6 +368,7 @@ pub enum AppEvent {
     },
     CdkRedeemed {
         result: Result<Box<RedeemOutcome>, String>,
+        session_expired: bool,
     },
     LoggedOut(Result<Box<AccountSummary>, String>),
     AutoApplied {
@@ -771,7 +772,43 @@ impl Worker {
                 let ctx = self.ctx.clone();
                 std::thread::spawn(move || {
                     let result = account.redeem_cdk(&desktop, &code).map(Box::new);
-                    Self::emit(&tx, &ctx, AppEvent::CdkRedeemed { result });
+                    let session_expired = match &result {
+                        Ok(_) => false,
+                        Err(msg) => {
+                            let msg_indicates_expired = msg.contains("登录状态已过期")
+                                || msg.contains("请重新登录")
+                                || msg.contains("请先登录");
+                            let store_cleared = {
+                                #[cfg(all(
+                                    feature = "live",
+                                    any(windows, target_os = "macos"),
+                                    not(debug_assertions)
+                                ))]
+                                {
+                                    desktop.lock().ok().is_some_and(|d| {
+                                        !d.is_sandbox() && d.cached_account_email().is_none()
+                                    })
+                                }
+                                #[cfg(not(all(
+                                    feature = "live",
+                                    any(windows, target_os = "macos"),
+                                    not(debug_assertions)
+                                )))]
+                                {
+                                    false
+                                }
+                            };
+                            msg_indicates_expired || store_cleared
+                        }
+                    };
+                    Self::emit(
+                        &tx,
+                        &ctx,
+                        AppEvent::CdkRedeemed {
+                            result,
+                            session_expired,
+                        },
+                    );
                 });
             }
 

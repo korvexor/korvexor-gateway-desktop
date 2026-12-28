@@ -352,34 +352,11 @@ impl InlineKeyForm {
     }
 }
 
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct InstallerKeyDrawer {
-    pub expanded: bool,
-    pub input: String,
-    pub error: String,
-}
-
-impl fmt::Debug for InstallerKeyDrawer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("InstallerKeyDrawer")
-            .field("expanded", &self.expanded)
-            .field("input", &"[REDACTED]")
-            .field("error", &self.error)
-            .finish()
-    }
-}
-
-impl InstallerKeyDrawer {
-    pub fn submitted_key(&self) -> Option<String> {
-        let trimmed = self.input.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_owned())
-    }
-
-    pub fn close_and_clear(&mut self) {
-        self.expanded = false;
-        self.input.clear();
-        self.error.clear();
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadEligibility {
+    NotSignedIn,
+    NoQuota,
+    Eligible,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -588,7 +565,6 @@ pub struct AppModel {
 
     pub selected_client: Client,
     pub client_key_forms: [InlineKeyForm; Client::COUNT],
-    pub installer_key_drawers: [InstallerKeyDrawer; Client::COUNT],
     pub cursor_setup: CursorSetupState,
     pub claude_path_copied: bool,
     pub pending_confirm: Option<InlineConfirm>,
@@ -636,7 +612,6 @@ impl Default for AppModel {
 
             selected_client: Client::Codex,
             client_key_forms: std::array::from_fn(|_| InlineKeyForm::default()),
-            installer_key_drawers: std::array::from_fn(|_| InstallerKeyDrawer::default()),
             cursor_setup: CursorSetupState::default(),
             claude_path_copied: false,
             pending_confirm: None,
@@ -961,6 +936,17 @@ impl AppModel {
         self.cdk_redeem.feedback_err = Some(error.into());
     }
 
+    pub fn apply_cdk_redeem_error_with_session(
+        &mut self,
+        error: impl Into<String>,
+        session_expired: bool,
+    ) {
+        if session_expired {
+            self.apply_account_summary(AccountSummary::signed_out());
+        }
+        self.apply_cdk_redeem_error(error);
+    }
+
     pub fn begin_all_diagnostics(&mut self) {
         self.diagnostics_running = true;
         self.busy = true;
@@ -1006,9 +992,17 @@ impl AppModel {
         }
     }
 
-    pub fn should_prompt_key_for_installer(&self, client: Client) -> bool {
-        let info = self.client_state(client);
-        non_empty_opt(info.key_mask.as_deref()).is_none() && !self.account.signed_in
+    pub fn download_eligibility(&self) -> DownloadEligibility {
+        let s = &self.account;
+        if !s.signed_in {
+            return DownloadEligibility::NotSignedIn;
+        }
+        let has_trial_quota =
+            s.trial_provisioned && s.trial_remaining_tokens > 0 && !s.trial_exhausted;
+        if !s.degraded && !s.call_ready && s.workspace_mode != "byok" && !has_trial_quota {
+            return DownloadEligibility::NoQuota;
+        }
+        DownloadEligibility::Eligible
     }
 
     pub fn resend_button_label(&self) -> String {
@@ -1208,7 +1202,10 @@ impl AppModel {
             can_restart: !self.busy && info.installed && info.supports_restart,
             can_restore: !self.busy
                 && (info.configured || has_profile || has_error || has_key_mask),
-            can_prepare_installer: !self.busy && !self.sandbox && info.supports_relay_installer,
+            can_prepare_installer: !self.busy
+                && !self.sandbox
+                && info.supports_relay_installer
+                && self.download_eligibility() == DownloadEligibility::Eligible,
             show_cancel_installer: active_cancel,
             can_cancel_installer: active_cancel,
             show_open_installer,
@@ -2140,12 +2137,6 @@ mod tests {
         assert!(!dbg.contains("kvx_secret_codex_123"));
         assert!(dbg.contains("[REDACTED]"));
 
-        model.installer_key_drawers[client_index(Client::Claude)].input =
-            "kvx_secret_installer_456".into();
-        let idbg = format!("{:?}", model.installer_key_drawers[client_index(Client::Claude)]);
-        assert!(!idbg.contains("kvx_secret_installer_456"));
-        assert!(idbg.contains("[REDACTED]"));
-
         model.select_client(Client::Cursor);
         model.cursor_setup.raw_key = Some("kvx_live_cursor_secret_999".into());
         let cdbg = format!("{:?}", model.cursor_setup);
@@ -2425,5 +2416,97 @@ mod tests {
             model.format_last_refresh_label(1_700_000_180).as_deref(),
             Some("自动检测 · 3 分钟前")
         );
+    }
+
+    #[test]
+    fn download_eligibility_gates_on_login_and_quota() {
+        let mut model = AppModel::new();
+        // Not signed in
+        assert_eq!(model.download_eligibility(), DownloadEligibility::NotSignedIn);
+        assert!(!model.client_card_view(Client::Codex).can_prepare_installer);
+
+        // Signed in, no quota (setup_required, trial exhausted)
+        model.apply_account_summary(AccountSummary {
+            signed_in: true,
+            email: Some("empty@korvexor.cn".into()),
+            workspace_mode: "setup_required".into(),
+            call_ready: false,
+            trial_provisioned: true,
+            trial_remaining_tokens: 0,
+            trial_exhausted: true,
+            ..AccountSummary::signed_out()
+        });
+        assert_eq!(model.download_eligibility(), DownloadEligibility::NoQuota);
+        assert!(!model.client_card_view(Client::Codex).can_prepare_installer);
+
+        // Signed in with trial quota
+        model.apply_account_summary(make_trial_summary());
+        assert_eq!(model.download_eligibility(), DownloadEligibility::Eligible);
+        assert!(model.client_card_view(Client::Codex).can_prepare_installer);
+
+        // Signed in with BYOK workspace
+        model.apply_account_summary(AccountSummary {
+            signed_in: true,
+            email: Some("byok@korvexor.cn".into()),
+            workspace_mode: "byok".into(),
+            call_ready: false,
+            trial_provisioned: false,
+            trial_remaining_tokens: 0,
+            trial_exhausted: false,
+            ..AccountSummary::signed_out()
+        });
+        assert_eq!(model.download_eligibility(), DownloadEligibility::Eligible);
+        assert!(model.client_card_view(Client::Codex).can_prepare_installer);
+
+        // Signed in degraded fallback (while refreshing)
+        model.apply_account_summary(AccountSummary::basic_fallback("cached@korvexor.cn"));
+        assert_eq!(model.download_eligibility(), DownloadEligibility::Eligible);
+    }
+
+    #[test]
+    fn cdk_redeem_session_expired_clears_stale_account_and_keeps_error() {
+        let mut model = AppModel::new();
+        model.apply_account_summary(AccountSummary::basic_fallback("stale@korvexor.cn"));
+        model.navigate_to(WorkspaceRoute::PlanCdk);
+        assert!(model.account.signed_in);
+        assert!(model.account.degraded);
+        assert_eq!(model.account_form.panel, AccountPanel::Profile);
+
+        // Non-expired error preserves signed-in state
+        model.begin_cdk_redeem();
+        model.apply_cdk_redeem_error_with_session("无效的兑换码", false);
+        assert!(model.account.signed_in);
+        assert_eq!(model.cdk_redeem.feedback_err.as_deref(), Some("无效的兑换码"));
+
+        // Session-expired error transitions account to signed_out and keeps red error message
+        model.begin_cdk_redeem();
+        model.apply_cdk_redeem_error_with_session("登录状态已过期，请重新登录", true);
+        assert!(!model.account.signed_in);
+        assert!(!model.account.degraded);
+        assert_eq!(model.account.email, None);
+        assert_eq!(model.account_form.panel, AccountPanel::Login);
+        assert_eq!(model.active_route, WorkspaceRoute::PlanCdk);
+        assert_eq!(
+            model.cdk_redeem.feedback_err.as_deref(),
+            Some("登录状态已过期，请重新登录")
+        );
+    }
+
+    #[test]
+    fn ready_update_top_bar_state_transitions_to_installing() {
+        let mut model = AppModel::new();
+        assert_eq!(model.ready_update_version(), None);
+
+        model.apply_staged_update_hydrated(Some(sample_staged_update("0.5.1")));
+        assert_eq!(model.ready_update_version(), Some("0.5.1"));
+        assert!(!model.busy);
+
+        model.begin_apply_staged_update("0.5.1".into());
+        assert!(model.busy);
+        assert_eq!(model.ready_update_version(), None);
+        assert!(matches!(
+            model.update_state,
+            UpdateUiState::Installing { ref version } if version == "0.5.1"
+        ));
     }
 }

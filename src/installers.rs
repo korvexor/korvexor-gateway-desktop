@@ -31,15 +31,41 @@ pub mod transfer;
 
 pub fn installer_authorization_failure(status: u16) -> &'static str {
     match status {
-        401 => "Gateway Key 无效或已撤销，请修改该客户端的 Key 后重试。",
+        401 => "登录状态或下载凭据已失效，请重新登录 Korvexor 账号后再试；也可使用官方下载。",
+        402 => "当前账号暂无可用额度，请先兑换 CDK 或升级套餐后再试；也可使用官方下载。",
         403 => {
-            "Gateway 未开放此 Key 的下载权限（HTTP 403）。若连接测试正常，请联系管理员检查下载设置；也可使用官方下载。"
+            "当前账号或凭据暂无下载权限（HTTP 403），请确认账号已登录且额度有效；也可使用官方下载。"
         }
         404 => "Gateway 暂未提供这个安装包。可以使用官方下载。",
         429 => "下载请求过多，请稍后再试。",
         502 | 504 => "Gateway 下载服务连接失败，请稍后重试，或使用官方下载。",
         503 => "Gateway 下载服务尚未就绪，请联系管理员完成接入；暂时可使用官方下载。",
         _ => "Gateway 下载暂不可用。请稍后重试，或使用官方下载。",
+    }
+}
+
+/// Runs `authorize` with `initial_key`, and on HTTP 401 calls `refresh_key` once to obtain a
+/// fresh Gateway API Key (e.g. minted via the logged-in account session) before retrying once.
+pub fn authorize_with_single_refresh<G, FAuth, FRefresh>(
+    initial_key: &str,
+    mut authorize: FAuth,
+    mut refresh_key: FRefresh,
+) -> Result<(G, String), String>
+where
+    FAuth: FnMut(&str) -> Result<G, (Option<u16>, String)>,
+    FRefresh: FnMut() -> Result<Option<String>, String>,
+{
+    match authorize(initial_key) {
+        Ok(grant) => Ok((grant, initial_key.to_owned())),
+        Err((Some(401), orig_err)) => match refresh_key() {
+            Ok(Some(fresh_key)) if fresh_key != initial_key => match authorize(&fresh_key) {
+                Ok(grant) => Ok((grant, fresh_key)),
+                Err((_, err)) => Err(err),
+            },
+            Ok(_) => Err(orig_err),
+            Err(refresh_err) => Err(refresh_err),
+        },
+        Err((_, err)) => Err(err),
     }
 }
 
@@ -222,4 +248,4 @@ mod live;
     any(windows, target_os = "macos"),
     not(debug_assertions)
 ))]
-pub use live::download_installer;
+pub use live::{download_installer, download_installer_with_refresh};

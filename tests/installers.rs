@@ -165,8 +165,90 @@ fn a_missing_installer_or_download_permission_has_an_official_fallback() {
     assert!(installer_authorization_failure(404).contains("官方下载"));
     assert!(installer_authorization_failure(503).contains("下载服务尚未就绪"));
     assert!(installer_authorization_failure(403).contains("下载权限"));
-    assert!(installer_authorization_failure(401).contains("Key 无效"));
+    assert!(installer_authorization_failure(403).contains("额度"));
+    assert!(installer_authorization_failure(402).contains("额度"));
+    assert!(installer_authorization_failure(401).contains("重新登录"));
     assert!(installer_authorization_failure(502).contains("下载服务连接失败"));
+}
+
+#[test]
+fn authorize_with_single_refresh_retries_once_on_401_and_skips_on_other_errors() {
+    use gateway_desktop::installers::authorize_with_single_refresh;
+
+    // 1. Stale key gets 401 -> refresh yields new key -> retry succeeds
+    let mut seen_keys = Vec::new();
+    let mut refresh_calls = 0usize;
+    let (grant, active_key) = authorize_with_single_refresh(
+        "kvx_stale",
+        |key| {
+            seen_keys.push(key.to_owned());
+            if key == "kvx_stale" {
+                Err((Some(401), "unauthorized".into()))
+            } else {
+                Ok("ok-grant")
+            }
+        },
+        || {
+            refresh_calls += 1;
+            Ok(Some("kvx_fresh".into()))
+        },
+    )
+    .expect("retry with fresh key should succeed");
+    assert_eq!(grant, "ok-grant");
+    assert_eq!(active_key, "kvx_fresh");
+    assert_eq!(seen_keys, vec!["kvx_stale", "kvx_fresh"]);
+    assert_eq!(refresh_calls, 1);
+
+    // 2. Signed out (refresh returns Ok(None)) -> returns original 401 error
+    let err = authorize_with_single_refresh::<(), _, _>(
+        "kvx_stale",
+        |_| Err((Some(401), "orig-401".into())),
+        || Ok(None),
+    )
+    .expect_err("should fail when signed out");
+    assert_eq!(err, "orig-401");
+
+    // 3. Refresh fails (e.g. session expired) -> propagates refresh error
+    let err = authorize_with_single_refresh::<(), _, _>(
+        "kvx_stale",
+        |_| Err((Some(401), "orig-401".into())),
+        || Err("登录状态已过期，请重新登录".into()),
+    )
+    .expect_err("should propagate refresh error");
+    assert_eq!(err, "登录状态已过期，请重新登录");
+
+    // 4. Retry STILL returns 401 -> fails without looping
+    let mut auth_calls = 0usize;
+    let mut refresh_calls = 0usize;
+    let err = authorize_with_single_refresh::<(), _, _>(
+        "kvx_stale",
+        |_| {
+            auth_calls += 1;
+            Err((Some(401), "still-401".into()))
+        },
+        || {
+            refresh_calls += 1;
+            Ok(Some("kvx_fresh".into()))
+        },
+    )
+    .expect_err("second 401 must fail");
+    assert_eq!(err, "still-401");
+    assert_eq!(auth_calls, 2);
+    assert_eq!(refresh_calls, 1);
+
+    // 5. Non-401 (e.g. 402/403) does not trigger refresh
+    let mut refresh_calls = 0usize;
+    let err = authorize_with_single_refresh::<(), _, _>(
+        "kvx_ok",
+        |_| Err((Some(402), "no-quota".into())),
+        || {
+            refresh_calls += 1;
+            Ok(Some("kvx_fresh".into()))
+        },
+    )
+    .expect_err("402 must fail immediately");
+    assert_eq!(err, "no-quota");
+    assert_eq!(refresh_calls, 0);
 }
 
 #[test]

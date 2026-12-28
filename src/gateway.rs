@@ -103,13 +103,85 @@ mod catalog_tests {
     }
 }
 
+const ERROR_DETAIL_MAX_CHARS: usize = 160;
+
+fn sanitize_error_text(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut truncated: String = text.chars().take(keep).collect();
+    truncated.push('…');
+    truncated
+}
+
+fn extract_error_detail(body: &[u8]) -> Option<String> {
+    if body.is_empty() {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let error_obj = value.get("error");
+    let raw_message = error_obj
+        .and_then(|e| e.get("message").and_then(serde_json::Value::as_str))
+        .or_else(|| value.get("message").and_then(serde_json::Value::as_str))
+        .map(sanitize_error_text)
+        .filter(|s| !s.is_empty());
+    let raw_code = error_obj
+        .and_then(|e| {
+            e.get("code")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| e.get("type").and_then(serde_json::Value::as_str))
+        })
+        .or_else(|| value.get("code").and_then(serde_json::Value::as_str))
+        .map(sanitize_error_text)
+        .filter(|s| !s.is_empty());
+
+    let combined = match (raw_code, raw_message) {
+        (Some(code), Some(msg)) => {
+            if msg.contains(&code) {
+                msg
+            } else {
+                format!("{code}: {msg}")
+            }
+        }
+        (None, Some(msg)) => msg,
+        (Some(code), None) => code,
+        (None, None) => return None,
+    };
+    Some(truncate_chars(&combined, ERROR_DETAIL_MAX_CHARS))
+}
+
 pub fn evaluate_inference(protocol: Protocol, status: u16, body: &[u8]) -> Result<(), String> {
     if status != 200 {
-        return Err(match status {
-            401 => "Gateway 推理测试返回 HTTP 401（API Key 无效或已撤销）".into(),
-            402 => "Gateway 推理测试返回 HTTP 402（额度不足，请兑换 CDK 或升级套餐）".into(),
-            429 => "Gateway 推理测试返回 HTTP 429（请求过于频繁，请稍后重试）".into(),
+        let base = match status {
+            401 => "Gateway 推理测试返回 HTTP 401（API Key 无效或已撤销）".to_string(),
+            402 => "Gateway 推理测试返回 HTTP 402（额度不足，请兑换 CDK 或升级套餐）".to_string(),
+            429 => "Gateway 推理测试返回 HTTP 429（请求过于频繁，请稍后重试）".to_string(),
             _ => format!("Gateway 推理测试返回 HTTP {status}"),
+        };
+        return Err(match extract_error_detail(body) {
+            Some(detail) => format!("{base}：{detail}"),
+            None => base,
         });
     }
     let response: serde_json::Value =
@@ -170,8 +242,15 @@ pub fn build_inference_probe_request(
             "/v1/responses",
             serde_json::json!({
                 "model": model,
-                "input": "Reply with OK.",
-                "max_output_tokens": 64,
+                "input": [{
+                    "type": "message",
+                    "role": "user",
+                    "content": [{
+                        "type": "input_text",
+                        "text": "Reply with OK.",
+                    }],
+                }],
+                "max_output_tokens": 128,
                 "store": false,
             }),
         ),
@@ -225,6 +304,7 @@ pub(crate) fn test_inference(
     let response = request
         .send()
         .map_err(|_| "Gateway 推理测试超时或连接失败")?;
+    const ERROR_BODY_LIMIT: u64 = 8_192;
     let status = response.status().as_u16();
     let mut payload = Vec::new();
     if status == 200 {
@@ -235,6 +315,8 @@ pub(crate) fn test_inference(
         if payload.len() > 1_048_576 {
             return Err("Gateway 推理响应超出预期长度".into());
         }
+    } else {
+        let _ = response.take(ERROR_BODY_LIMIT).read_to_end(&mut payload);
     }
     let latency_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     evaluate_inference(protocol, status, &payload)?;

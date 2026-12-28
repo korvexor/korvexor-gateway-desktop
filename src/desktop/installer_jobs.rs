@@ -5,7 +5,7 @@ use crate::desktop::{Client, Desktop};
     any(windows, target_os = "macos"),
     not(debug_assertions)
 ))]
-use crate::installers::download_installer;
+use crate::installers::download_installer_with_refresh;
 #[cfg(all(
     feature = "live",
     any(windows, target_os = "macos"),
@@ -245,9 +245,10 @@ impl InstallerJobs {
                 }
             };
 
-            let result = download_installer(
+            let result = download_installer_with_refresh(
                 client,
                 &key,
+                || account.refresh_live_download_key(client),
                 downloads_dir,
                 Arc::clone(&cancel),
                 |phase, received, total| {

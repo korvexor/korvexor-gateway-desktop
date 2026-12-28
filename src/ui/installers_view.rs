@@ -1,16 +1,15 @@
 use crate::desktop::Client;
 use crate::desktop::worker::SupportDir;
 use crate::ui::components::{
-    accent_soft_button, card_frame, copyable_value_box, format_bytes, horizontal_divider,
-    link_button, pill_chip, primary_button, progress_bar, quiet_button, quiet_button_colored,
-    secondary_button, status_badge,
+    accent_soft_button, card_frame, copyable_value_box, format_bytes, pill_chip, primary_button,
+    progress_bar, quiet_button_colored, secondary_button, status_badge,
 };
 use crate::ui::model::{
-    AccountPanel, AppModel, WorkspaceRoute, clamped_percent, client_index,
+    AccountPanel, AppModel, DownloadEligibility, WorkspaceRoute, clamped_percent, client_index,
 };
 use crate::ui::theme::Palette;
 use crate::ui::view::UiAction;
-use egui::{Align, CornerRadius, Frame, Key, Label, Layout, Margin, RichText, ScrollArea, Stroke, TextEdit, Ui, vec2};
+use egui::{Align, CornerRadius, Frame, Label, Layout, Margin, RichText, ScrollArea, Stroke, Ui, vec2};
 
 pub(super) fn render_installers_view(
     ui: &mut Ui,
@@ -121,7 +120,7 @@ fn render_relay_installer_card(
     let idx = client_index(client);
     let card = model.client_card_view(client);
     let install = model.installs[idx].clone();
-    let needs_guest_key = model.should_prompt_key_for_installer(client);
+    let eligibility = model.download_eligibility();
     let busy = model.busy;
     let sandbox = model.sandbox;
 
@@ -335,23 +334,60 @@ fn render_relay_installer_card(
                     actions.push(UiAction::CancelInstaller(client));
                 }
             } else {
-                let dl_label = if is_ready { "重新下载" } else { "下载" };
-                let dl_btn = ui
-                    .add_enabled_ui(card.can_prepare_installer, |ui| {
-                        primary_button(ui, dl_label, Some(vec2(0.0, 32.0)), 12.5)
-                    })
-                    .inner;
-                let dl_btn = if sandbox {
-                    dl_btn.on_disabled_hover_text("沙盒模式不执行实际下载")
-                } else {
-                    dl_btn
-                };
-                if dl_btn.clicked() {
-                    if needs_guest_key {
-                        model.installer_key_drawers[idx].expanded = true;
-                        model.installer_key_drawers[idx].error.clear();
-                    } else {
-                        actions.push(UiAction::PrepareInstaller { client, key: None });
+                match eligibility {
+                    DownloadEligibility::NotSignedIn => {
+                        if ui
+                            .add_enabled_ui(!busy, |ui| {
+                                primary_button(ui, "登录后下载", Some(vec2(0.0, 32.0)), 12.5)
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            actions.push(UiAction::OpenAccountView {
+                                panel: AccountPanel::Login,
+                                from_welcome: false,
+                                post_login_route: Some(WorkspaceRoute::Installers),
+                            });
+                        }
+                    }
+                    DownloadEligibility::NoQuota => {
+                        let dl_label = if is_ready { "重新下载" } else { "下载" };
+                        ui.add_enabled_ui(false, |ui| {
+                            primary_button(ui, dl_label, Some(vec2(0.0, 32.0)), 12.5)
+                        })
+                        .inner
+                        .on_disabled_hover_text("当前账号暂无可用额度");
+
+                        if ui
+                            .add_enabled_ui(!busy, |ui| {
+                                accent_soft_button(
+                                    ui,
+                                    "去兑换 / 获取额度 →",
+                                    Some(vec2(0.0, 32.0)),
+                                    12.5,
+                                )
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            actions.push(UiAction::Navigate(WorkspaceRoute::PlanCdk));
+                        }
+                    }
+                    DownloadEligibility::Eligible => {
+                        let dl_label = if is_ready { "重新下载" } else { "下载" };
+                        let dl_btn = ui
+                            .add_enabled_ui(card.can_prepare_installer, |ui| {
+                                primary_button(ui, dl_label, Some(vec2(0.0, 32.0)), 12.5)
+                            })
+                            .inner;
+                        let dl_btn = if sandbox {
+                            dl_btn.on_disabled_hover_text("沙盒模式不执行实际下载")
+                        } else {
+                            dl_btn
+                        };
+                        if dl_btn.clicked() {
+                            actions.push(UiAction::PrepareInstaller { client, key: None });
+                        }
                     }
                 }
             }
@@ -383,104 +419,33 @@ fn render_relay_installer_card(
             }
         });
 
-        // Inline Guest Key Drawer (replaces KeyEditorDialog(PrepareInstaller) modal!)
-        if model.installer_key_drawers[idx].expanded {
-            ui.add_space(10.0);
-            horizontal_divider(ui);
-            ui.add_space(10.0);
-
-            Frame::new()
-                .fill(Palette::SURFACE)
-                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(12, 10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new("输入 Gateway API Key 以授权镜像下载")
-                            .size(13.0)
-                            .strong()
-                            .color(Palette::INK),
-                    );
-                    ui.add_space(4.0);
+        // Clear inline eligibility hint when not eligible
+        if !is_active {
+            match eligibility {
+                DownloadEligibility::NotSignedIn => {
+                    ui.add_space(6.0);
                     ui.add(
                         Label::new(
-                            RichText::new(
-                                "镜像下载需要校验你的 Korvexor 账号或有效 API Key；你也可以直接使用上方「官方下载 ↗」。",
-                            )
-                            .size(12.0)
-                            .color(Palette::MUTED),
+                            RichText::new("登录 Korvexor 账号且有可用额度即可直接下载")
+                                .size(11.5)
+                                .color(Palette::MUTED),
                         )
                         .wrap(),
                     );
-                    ui.add_space(8.0);
-
-                    let drawer = &mut model.installer_key_drawers[idx];
-                    let resp = ui
-                        .add_enabled_ui(!busy, |ui| {
-                            ui.add(
-                                TextEdit::singleline(&mut drawer.input)
-                                    .password(true)
-                                    .hint_text("粘贴 Gateway API Key (kvx_...)")
-                                    .desired_width(f32::INFINITY)
-                                    .margin(Margin::symmetric(10, 7)),
-                            )
-                        })
-                        .inner;
-                    if resp.changed() {
-                        drawer.error.clear();
-                    }
-                    let submitted_via_enter = resp.lost_focus()
-                        && ui.input(|i| i.key_pressed(Key::Enter))
-                        && !busy
-                        && drawer.submitted_key().is_some();
-
-                    if !drawer.error.is_empty() {
-                        ui.add_space(6.0);
-                        ui.add(
-                            Label::new(
-                                RichText::new(&drawer.error)
-                                    .size(12.0)
-                                    .color(Palette::ERR_INK),
-                            )
-                            .wrap(),
-                        );
-                    }
-
-                    let key_to_send = drawer.submitted_key();
-                    let can_start = !busy && key_to_send.is_some();
-                    ui.add_space(8.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                        if ui
-                            .add_enabled_ui(can_start, |ui| {
-                                primary_button(ui, "下载", Some(vec2(0.0, 30.0)), 12.5)
-                            })
-                            .inner
-                            .clicked()
-                            || submitted_via_enter
-                        {
-                            actions.push(UiAction::PrepareInstaller {
-                                client,
-                                key: key_to_send,
-                            });
-                        }
-                        if ui
-                            .add_enabled_ui(!busy, |ui| quiet_button(ui, "收起", 12.0))
-                            .inner
-                            .clicked()
-                        {
-                            model.installer_key_drawers[idx].close_and_clear();
-                        }
-                        if link_button(ui, "登录账号 →", 12.0).clicked() {
-                            actions.push(UiAction::OpenAccountView {
-                                panel: AccountPanel::Login,
-                                from_welcome: false,
-                                post_login_route: Some(WorkspaceRoute::Installers),
-                            });
-                        }
-                    });
-                });
+                }
+                DownloadEligibility::NoQuota => {
+                    ui.add_space(6.0);
+                    ui.add(
+                        Label::new(
+                            RichText::new("当前账号暂无可用额度，兑换 CDK 或获取额度后即可直接下载。")
+                                .size(11.5)
+                                .color(Palette::WARN_INK),
+                        )
+                        .wrap(),
+                    );
+                }
+                DownloadEligibility::Eligible => {}
+            }
         }
     });
 }

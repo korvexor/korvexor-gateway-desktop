@@ -138,12 +138,17 @@ pub fn resend_code(email: &str) -> Result<ResendResponse, String> {
     parse_resend_response(email, status, &body)
 }
 
-pub fn login(email: &str, password: &str) -> Result<ParsedLogin, String> {
-    let url = format!("{ACCOUNTS_ROOT}/v1/auth/login");
-    let payload = json!({
+fn login_request_payload(email: &str, password: &str) -> serde_json::Value {
+    json!({
         "email": email,
         "password": password,
-    });
+        "remember": true,
+    })
+}
+
+pub fn login(email: &str, password: &str) -> Result<ParsedLogin, String> {
+    let url = format!("{ACCOUNTS_ROOT}/v1/auth/login");
+    let payload = login_request_payload(email, password);
     let (status, body) = send_json("Korvexor 账号服务", &url, None, &payload)?;
     parse_login_response(email, status, &body)
 }
@@ -246,4 +251,17 @@ pub fn create_desktop_api_key(access_token: &str, label: &str) -> Result<KeyCrea
     });
     let (status, body) = send_json("Korvexor 控制台服务", &url, Some(access_token), &payload)?;
     parse_key_create_response(status, &body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_payload_requests_persistent_remember_session() {
+        let payload = login_request_payload("user@example.com", "secret-pass");
+        assert_eq!(payload["email"], "user@example.com");
+        assert_eq!(payload["password"], "secret-pass");
+        assert_eq!(payload["remember"], true);
+    }
 }

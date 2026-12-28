@@ -531,6 +531,15 @@ impl<B: AccountBackend, S: SessionStore> AccountService<B, S> {
         self.store.save_session(session)
     }
 
+    fn clear_broken_session(&self) -> Result<(), String> {
+        let _store = self
+            .store_lock
+            .lock()
+            .map_err(|_| "账号状态同步不可用".to_string())?;
+        self.session_epoch.fetch_add(1, Ordering::AcqRel);
+        self.store.clear_session()
+    }
+
     fn refresh_once(&self, stale: &AccountSession) -> Result<RefreshOutcome, String> {
         let _refresh = self
             .refresh_lock
@@ -625,7 +634,10 @@ impl<B: AccountBackend, S: SessionStore> AccountService<B, S> {
                     SummaryFetch::Ok(summary) | SummaryFetch::NotFoundFallback(summary) => Ok(
                         self.enrich_summary_with_subscription(&new_session.access_token, summary),
                     ),
-                    SummaryFetch::Unauthorized => Err("登录状态已过期，请重新登录".into()),
+                    SummaryFetch::Unauthorized => {
+                        self.clear_broken_session()?;
+                        Ok(AccountSummary::signed_out())
+                    }
                 },
             },
         }
@@ -702,7 +714,13 @@ impl<B: AccountBackend, S: SessionStore> AccountService<B, S> {
         match self.backend.login(&email, password)? {
             ParsedLogin::Authenticated(session) => {
                 self.save_new_session(&session)?;
-                let summary = self.fetch_summary_best_effort(&session);
+                let summary = match self.summary_for_session(&session) {
+                    Ok(summary) if !summary.signed_in => {
+                        return Err("登录凭据校验失败，请重试".into());
+                    }
+                    Ok(summary) => summary,
+                    Err(_) => AccountSummary::basic_fallback(&session.email),
+                };
                 Ok(LoginResponse {
                     status: "signed_in".into(),
                     email: session.email,
@@ -816,6 +834,7 @@ impl<B: AccountBackend, S: SessionStore> AccountService<B, S> {
                     match self.backend.redeem_cdk(&new_session.access_token, &code)? {
                         RedeemFetch::Redeemed(parsed) => parsed,
                         RedeemFetch::Unauthorized => {
+                            self.clear_broken_session()?;
                             return Err("登录状态已过期，请重新登录".into());
                         }
                     }
@@ -877,7 +896,10 @@ impl<B: AccountBackend, S: SessionStore> AccountService<B, S> {
                     .create_desktop_api_key(&new_session.access_token, label)?
                 {
                     KeyCreateFetch::Created(secret) => Ok(secret),
-                    KeyCreateFetch::Unauthorized => Err("登录状态已过期，请重新登录".into()),
+                    KeyCreateFetch::Unauthorized => {
+                        self.clear_broken_session()?;
+                        Err("登录状态已过期，请重新登录".into())
+                    }
                 },
             },
         }
@@ -1026,5 +1048,13 @@ impl<B: AccountBackend, S: SessionStore> AccountService<B, S> {
         let secret = self.issue_gateway_api_key(client_key_label(client))?;
         let _ = cache_if_absent(client, &secret);
         Ok(secret)
+    }
+
+    pub fn refresh_download_key(&self, client: Client) -> Result<Option<String>, String> {
+        if self.store.read_session()?.is_none() {
+            return Ok(None);
+        }
+        let secret = self.issue_gateway_api_key(client_key_label(client))?;
+        Ok(Some(secret))
     }
 }

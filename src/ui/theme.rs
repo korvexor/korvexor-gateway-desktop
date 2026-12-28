@@ -59,6 +59,9 @@ impl Palette {
     pub const OK_INK: Color32 = Color32::from_rgb(0x04, 0x6c, 0x4e);
     pub const OK_DOT: Color32 = Color32::from_rgb(0x10, 0xb9, 0x81);
     pub const OK_BORDER: Color32 = Color32::from_rgb(0xa7, 0xf3, 0xd0);
+    pub const OK_SOLID: Color32 = Color32::from_rgb(0x05, 0x96, 0x69);
+    pub const OK_SOLID_HOVER: Color32 = Color32::from_rgb(0x04, 0x78, 0x57);
+    pub const OK_SOLID_ACTIVE: Color32 = Color32::from_rgb(0x06, 0x5f, 0x46);
 
     pub const WARN_BG: Color32 = Color32::from_rgb(0xff, 0xfb, 0xeb);
     pub const WARN_INK: Color32 = Color32::from_rgb(0x9a, 0x42, 0x07);
@@ -603,6 +606,9 @@ mod tests {
         assert_eq!(Palette::INK, Color32::from_rgb(0x0f, 0x17, 0x2a));
         assert_eq!(Palette::INK_SUB, Color32::from_rgb(0x33, 0x41, 0x55));
         assert_eq!(Palette::ACCENT, Color32::from_rgb(0x0e, 0x74, 0x90));
+        assert_eq!(Palette::OK_SOLID, Color32::from_rgb(0x05, 0x96, 0x69));
+        assert_eq!(Palette::OK_SOLID_HOVER, Color32::from_rgb(0x04, 0x78, 0x57));
+        assert_eq!(Palette::OK_SOLID_ACTIVE, Color32::from_rgb(0x06, 0x5f, 0x46));
         assert_eq!(Palette::CLOSE_HOVER, Color32::from_rgb(0xdc, 0x26, 0x26));
 
         // Verify WCAG AA (>= 4.5:1) contrast on both white cards and canvas surface

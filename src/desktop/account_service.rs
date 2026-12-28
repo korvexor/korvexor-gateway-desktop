@@ -224,6 +224,15 @@ impl AccountRuntime {
             .resolve_download_key_with(client, supplied, read_saved, cache_if_absent)
     }
 
+    #[cfg(all(
+        feature = "live",
+        any(windows, target_os = "macos"),
+        not(debug_assertions)
+    ))]
+    pub fn refresh_live_download_key(&self, client: Client) -> Result<Option<String>, String> {
+        self.live.refresh_download_key(client)
+    }
+
     #[cfg(feature = "desktop")]
     pub fn open_account_link(url: &str) -> Result<(), String> {
         open_account_link(url)

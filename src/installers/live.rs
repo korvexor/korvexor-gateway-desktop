@@ -54,13 +54,13 @@ fn http(io_timeout: Duration) -> Result<Http, String> {
         .map_err(|_| "无法建立安全下载连接".into())
 }
 
-fn authorization(client: Client, key: &str) -> Result<InstallerGrant, String> {
-    validate_key(key)?;
+fn authorization(client: Client, key: &str) -> Result<InstallerGrant, (Option<u16>, String)> {
+    validate_key(key).map_err(|err| (None, err))?;
     let platform = if cfg!(windows) { "windows" } else { "macos" };
     let arch = match std::env::consts::ARCH {
         "x86_64" => "x64",
         "aarch64" => "arm64",
-        _ => return Err("当前处理器架构暂不提供安装包".into()),
+        _ => return Err((None, "当前处理器架构暂不提供安装包".into())),
     };
     let request = serde_json::json!({
         "product": client.id(),
@@ -68,42 +68,56 @@ fn authorization(client: Client, key: &str) -> Result<InstallerGrant, String> {
         "arch": arch,
     });
     let deadline = Instant::now() + AUTH_TIMEOUT;
-    let mut response = http(AUTH_TIMEOUT)?
+    let mut response = http(AUTH_TIMEOUT)
+        .map_err(|err| (None, err))?
         .post(format!("{GATEWAY_ROOT}/v1/desktop/download-authorizations"))
         .bearer_auth(key)
         .header("Content-Type", "application/json")
         .body(request.to_string())
         .send()
-        .map_err(|_| "无法连接 Gateway 下载授权服务，请检查网络或代理设置")?;
+        .map_err(|_| {
+            (
+                None,
+                "无法连接 Gateway 下载授权服务，请检查网络或代理设置".into(),
+            )
+        })?;
     let status = response.status().as_u16();
     if !matches!(status, 200 | 201) {
-        return Err(super::installer_authorization_failure(status).into());
+        return Err((
+            Some(status),
+            super::installer_authorization_failure(status).into(),
+        ));
     }
     let mut body = Vec::new();
     let mut buffer = [0u8; AUTH_READ_BUFFER_BYTES];
     loop {
         if Instant::now() >= deadline {
-            return Err("无法连接 Gateway 下载授权服务，请检查网络或代理设置".into());
+            return Err((
+                None,
+                "无法连接 Gateway 下载授权服务，请检查网络或代理设置".into(),
+            ));
         }
         match response.read(&mut buffer) {
             Ok(0) => break,
             Ok(count) => {
                 if body.len() + count > MAX_AUTH_BYTES {
-                    return Err("Gateway 下载授权响应无效".into());
+                    return Err((None, "Gateway 下载授权响应无效".into()));
                 }
                 body.extend_from_slice(&buffer[..count]);
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => return Err("Gateway 下载授权响应无效".into()),
+            Err(_) => return Err((None, "Gateway 下载授权响应无效".into())),
         }
     }
     let authorization: Authorization =
-        serde_json::from_slice(&body).map_err(|_| "Gateway 下载授权响应无效")?;
+        serde_json::from_slice(&body).map_err(|_| (None, "Gateway 下载授权响应无效".into()))?;
     let grant = authorization
         .data
         .filter(|_| authorization.code == 0)
-        .ok_or("Gateway 暂未提供这个安装包。可以使用官方下载。")?;
-    grant.validate(client.id(), platform, arch)?;
+        .ok_or_else(|| (None, "Gateway 暂未提供这个安装包。可以使用官方下载。".into()))?;
+    grant
+        .validate(client.id(), platform, arch)
+        .map_err(|err| (None, err))?;
     Ok(grant)
 }
 
@@ -114,13 +128,31 @@ pub fn download_installer(
     key: &str,
     downloads: &Path,
     cancel: Arc<AtomicBool>,
+    progress: impl FnMut(&str, u64, Option<u64>),
+) -> Result<SavedInstaller, String> {
+    download_installer_with_refresh(client, key, || Ok(None), downloads, cancel, progress)
+}
+
+/// Same as `download_installer`, except if download authorization returns HTTP 401 with the
+/// initial (e.g. locally cached) Gateway API Key, invokes `refresh_key` once to obtain a fresh
+/// key from the signed-in account session and retries authorization once before failing.
+pub fn download_installer_with_refresh(
+    client: Client,
+    key: &str,
+    mut refresh_key: impl FnMut() -> Result<Option<String>, String>,
+    downloads: &Path,
+    cancel: Arc<AtomicBool>,
     mut progress: impl FnMut(&str, u64, Option<u64>),
 ) -> Result<SavedInstaller, String> {
     if cancel.load(Ordering::Acquire) {
         return Err(CANCELLED_ERROR.into());
     }
     progress("authorizing", 0, None);
-    let mut grant = authorization(client, key)?;
+    let (mut grant, mut active_key) = super::authorize_with_single_refresh(
+        key,
+        |candidate| authorization(client, candidate),
+        &mut refresh_key,
+    )?;
     if cancel.load(Ordering::Acquire) {
         return Err(CANCELLED_ERROR.into());
     }
@@ -181,7 +213,12 @@ pub fn download_installer(
                 if renewals >= MAX_TOKEN_RENEWALS {
                     return Err("下载授权续期次数已达上限，请重新下载".into());
                 }
-                let refreshed = authorization(client, key)?;
+                let (refreshed, updated_key) = super::authorize_with_single_refresh(
+                    &active_key,
+                    |candidate| authorization(client, candidate),
+                    &mut refresh_key,
+                )?;
+                active_key = updated_key;
                 if !grant.same_artifact(&refreshed) {
                     return Err("下载目录已更新，已停止混用文件，请重新下载".into());
                 }

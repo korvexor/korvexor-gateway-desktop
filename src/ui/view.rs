@@ -172,6 +172,11 @@ impl GatewayApp {
         let worker = Worker::new(desktop, installed_executable, tx, cc.egui_ctx.clone());
         let mut model = AppModel::new();
         let start_minimized = hydration.start_minimized;
+        let has_cached_email = hydration
+            .cached_email
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|e| !e.is_empty());
         model.apply_startup_hydration(
             hydration.sandbox,
             hydration.settings,
@@ -179,6 +184,7 @@ impl GatewayApp {
             hydration.cached_email,
             hydration.data_dir_display,
         );
+        model.account_loading = has_cached_email;
         let initial_account_epoch = 1;
 
         let pending_start_hidden_frames = if start_minimized {
@@ -226,15 +232,17 @@ impl GatewayApp {
     }
 
     fn show_window_from_tray(&mut self, ctx: &egui::Context) {
+        let was_hidden = self.hidden_in_tray;
         self.hidden_in_tray = false;
         self.pending_start_hidden_frames = 0;
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
-        if self.last_auto_refresh_instant.elapsed()
-            >= Duration::from_secs(FOCUS_REFRESH_DEBOUNCE_SECS)
+        if was_hidden
+            || self.last_auto_refresh_instant.elapsed()
+                >= Duration::from_secs(FOCUS_REFRESH_DEBOUNCE_SECS)
         {
-            self.trigger_auto_refresh();
+            self.trigger_auto_refresh_with_account(true);
         }
     }
 
@@ -259,12 +267,16 @@ impl GatewayApp {
     }
 
     fn trigger_auto_refresh(&mut self) {
+        self.trigger_auto_refresh_with_account(self.model.account.signed_in);
+    }
+
+    fn trigger_auto_refresh_with_account(&mut self, include_account: bool) {
         if self.model.busy || self.worker.in_progress() || self.worker.is_auto_refreshing() {
             return;
         }
         self.last_auto_refresh_instant = Instant::now();
         self.worker.dispatch(WorkerCommand::AutoRefresh {
-            include_account: self.model.account.signed_in,
+            include_account,
             account_epoch: self.account_epoch,
         });
     }
@@ -277,7 +289,7 @@ impl GatewayApp {
         for action in actions {
             match action {
                 TrayAction::ShowWindow => self.show_window_from_tray(ctx),
-                TrayAction::RefreshNow => self.trigger_auto_refresh(),
+                TrayAction::RefreshNow => self.trigger_auto_refresh_with_account(true),
                 TrayAction::CheckUpdate => {
                     self.show_window_from_tray(ctx);
                     self.model.guest_welcome_dismissed = true;
@@ -452,9 +464,14 @@ impl GatewayApp {
                 }
             }
 
-            AppEvent::CdkRedeemed { result } => match result {
+            AppEvent::CdkRedeemed {
+                result,
+                session_expired,
+            } => match result {
                 Ok(outcome) => self.model.apply_cdk_redeem_success(*outcome),
-                Err(error) => self.model.apply_cdk_redeem_error(error),
+                Err(error) => self
+                    .model
+                    .apply_cdk_redeem_error_with_session(error, session_expired),
             },
 
             AppEvent::DiagnosticClientFinished { client, result } => {
@@ -557,22 +574,13 @@ impl GatewayApp {
                         self.model
                             .apply_installer_progress(client, Some(progress.clone()));
                         if failed {
-                            if self.model.installer_key_drawers[idx].expanded {
-                                self.model.installer_key_drawers[idx].error =
-                                    progress.message.clone();
-                            }
                             self.model.global_status = installer_note(&progress).detail;
                             self.model.global_status_error = true;
-                        } else {
-                            self.model.installer_key_drawers[idx].close_and_clear();
                         }
                     }
                     Err(error) => {
                         self.model
                             .apply_installer_progress(client, fallback_progress);
-                        if self.model.installer_key_drawers[idx].expanded {
-                            self.model.installer_key_drawers[idx].error = error.clone();
-                        }
                         let note = ClientNote {
                             label: "下载未完成".into(),
                             detail: error.clone(),
@@ -689,12 +697,8 @@ impl GatewayApp {
                 }
             }
 
-            AppEvent::ExternalLinkOpened { client, result } => match result {
-                Ok(()) => {
-                    if let Some(target) = client {
-                        self.model.installer_key_drawers[client_index(target)].close_and_clear();
-                    }
-                }
+            AppEvent::ExternalLinkOpened { client: _, result } => match result {
+                Ok(()) => {}
                 Err(error) => {
                     if self.model.active_route == WorkspaceRoute::Account {
                         self.model.account_form.error = error;
@@ -739,7 +743,7 @@ impl GatewayApp {
                 self.start_account_refresh(report_errors);
             }
             UiAction::TriggerAutoRefresh => {
-                self.trigger_auto_refresh();
+                self.trigger_auto_refresh_with_account(true);
             }
 
             UiAction::StartOidcLogin { post_login_route } => {
@@ -1111,9 +1115,6 @@ impl GatewayApp {
             return;
         }
         self.model.busy = true;
-        self.model.installer_key_drawers[client_index(client)]
-            .error
-            .clear();
         self.model.apply_installer_progress(
             client,
             Some(InstallProgress {
@@ -1233,6 +1234,8 @@ impl GatewayApp {
     fn render_top_bar(&mut self, ctx: &egui::Context) {
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let ready_version = self.model.ready_update_version().map(str::to_owned);
+        let is_installing_update =
+            matches!(self.model.update_state, UpdateUiState::Installing { .. });
         let can_close = !self.model.busy;
         let close_tip = if self.model.settings.close_to_tray && self.tray.is_some() {
             "最小化到托盘"
@@ -1372,33 +1375,76 @@ impl GatewayApp {
                             Stroke::new(1.0_f32, Palette::DIVIDER),
                         );
 
-                        // Non-intrusive Ready-to-Install Update Pill (jumps straight to Settings)
-                        if let Some(ver) = &ready_version {
+                        // Quick-Update Action Button (next to 控制台 ↗)
+                        if is_installing_update {
                             let pill_resp = ui
-                                .scope(|ui| {
-                                    let w = &mut ui.visuals_mut().widgets;
-                                    w.inactive.weak_bg_fill = Palette::OK_BG;
-                                    w.inactive.bg_fill = Palette::OK_BG;
-                                    w.inactive.bg_stroke = Stroke::new(1.0_f32, Palette::OK_BORDER);
-                                    w.hovered.weak_bg_fill = Palette::OK_BG;
-                                    w.hovered.bg_fill = Palette::OK_BG;
-                                    w.hovered.bg_stroke = Stroke::new(1.0_f32, Palette::OK_INK);
-                                    ui.add(
-                                        Button::new(
-                                            RichText::new(format!("● v{ver} 可安装"))
-                                                .size(11.5)
-                                                .strong()
-                                                .color(Palette::OK_INK),
+                                .add_enabled_ui(false, |ui| {
+                                    ui.scope(|ui| {
+                                        let w = &mut ui.visuals_mut().widgets;
+                                        w.noninteractive.weak_bg_fill = Palette::OK_SOLID;
+                                        w.noninteractive.bg_fill = Palette::OK_SOLID;
+                                        w.noninteractive.bg_stroke =
+                                            Stroke::new(1.0_f32, Palette::OK_SOLID_HOVER);
+                                        w.noninteractive.fg_stroke =
+                                            Stroke::new(1.0_f32, Color32::WHITE);
+                                        ui.add(
+                                            Button::new(
+                                                RichText::new("正在安装…")
+                                                    .size(11.5)
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .corner_radius(CornerRadius::same(6))
+                                            .min_size(vec2(0.0, 25.0)),
                                         )
-                                        .corner_radius(CornerRadius::same(12))
-                                        .min_size(vec2(0.0, 25.0)),
-                                    )
+                                    })
+                                    .inner
+                                })
+                                .inner;
+                            control_rects.push(pill_resp.rect);
+                        } else if let Some(ver) = &ready_version {
+                            let btn_resp = ui
+                                .add_enabled_ui(!self.model.busy, |ui| {
+                                    ui.scope(|ui| {
+                                        let w = &mut ui.visuals_mut().widgets;
+                                        w.inactive.weak_bg_fill = Palette::OK_SOLID;
+                                        w.inactive.bg_fill = Palette::OK_SOLID;
+                                        w.inactive.bg_stroke =
+                                            Stroke::new(1.0_f32, Palette::OK_SOLID_HOVER);
+                                        w.inactive.fg_stroke =
+                                            Stroke::new(1.0_f32, Color32::WHITE);
+                                        w.hovered.weak_bg_fill = Palette::OK_SOLID_HOVER;
+                                        w.hovered.bg_fill = Palette::OK_SOLID_HOVER;
+                                        w.hovered.bg_stroke =
+                                            Stroke::new(1.0_f32, Palette::OK_SOLID_ACTIVE);
+                                        w.hovered.fg_stroke =
+                                            Stroke::new(1.0_f32, Color32::WHITE);
+                                        w.active.weak_bg_fill = Palette::OK_SOLID_ACTIVE;
+                                        w.active.bg_fill = Palette::OK_SOLID_ACTIVE;
+                                        w.active.bg_stroke =
+                                            Stroke::new(1.0_f32, Palette::OK_SOLID_ACTIVE);
+                                        w.active.fg_stroke =
+                                            Stroke::new(1.0_f32, Color32::WHITE);
+                                        ui.add(
+                                            Button::new(
+                                                RichText::new(format!("↑ 更新 v{ver}"))
+                                                    .size(11.5)
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .corner_radius(CornerRadius::same(6))
+                                            .min_size(vec2(0.0, 25.0)),
+                                        )
+                                    })
+                                    .inner
                                 })
                                 .inner
-                                .on_hover_text("更新包已校验完成，前往设置安装重启");
-                            control_rects.push(pill_resp.rect);
-                            if pill_resp.clicked() {
-                                self.model.navigate_to(WorkspaceRoute::Settings);
+                                .on_hover_text(format!(
+                                    "v{ver} 已下载并校验完成，点击立即安装并重启"
+                                ));
+                            control_rects.push(btn_resp.rect);
+                            if btn_resp.clicked() {
+                                self.start_apply_staged_update(ver.clone());
                             }
                         }
 
@@ -1850,11 +1896,13 @@ impl eframe::App for GatewayApp {
 
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
         if focused && !self.was_focused {
+            let was_hidden = self.hidden_in_tray;
             self.hidden_in_tray = false;
-            if self.last_auto_refresh_instant.elapsed()
-                >= Duration::from_secs(FOCUS_REFRESH_DEBOUNCE_SECS)
+            if was_hidden
+                || self.last_auto_refresh_instant.elapsed()
+                    >= Duration::from_secs(FOCUS_REFRESH_DEBOUNCE_SECS)
             {
-                self.trigger_auto_refresh();
+                self.trigger_auto_refresh_with_account(true);
             }
         }
         self.was_focused = focused;

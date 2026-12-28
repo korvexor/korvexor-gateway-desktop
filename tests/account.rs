@@ -680,13 +680,24 @@ fn double_401_stops_after_single_refresh_retry_without_looping() {
     }
 
     let service = AccountService::new(backend.clone(), store.clone());
-    let summary_err = service.summary().unwrap_err();
-    assert_eq!(summary_err, "登录状态已过期，请重新登录");
+    let summary = service.summary().expect("double 401 should transition to signed_out");
+    assert!(!summary.signed_in);
+    assert_eq!(summary.workspace_mode, "signed_out");
+    assert_eq!(store.read_session().unwrap(), None);
     {
         let s = backend.state();
         assert_eq!(s.summary_tokens, vec!["acc_1", "acc_2"]);
         assert_eq!(s.refresh_tokens, vec!["ref_1"]);
     }
+
+    store
+        .save_session(&AccountSession {
+            access_token: "acc_2".into(),
+            refresh_token: "ref_2".into(),
+            email: "loop@example.com".into(),
+            auth_origin: AuthOrigin::Direct,
+        })
+        .unwrap();
 
     {
         let mut s = backend.state();
@@ -719,10 +730,7 @@ fn double_401_stops_after_single_refresh_retry_without_looping() {
         );
         assert_eq!(s.refresh_tokens, vec!["ref_1", "ref_2"]);
     }
-    assert_eq!(
-        store.read_session().unwrap().map(|s| s.access_token),
-        Some("acc_3".into())
-    );
+    assert_eq!(store.read_session().unwrap(), None);
 }
 
 #[test]
@@ -924,4 +932,155 @@ fn oidc_session_resolves_email_via_userinfo_and_refreshes_via_oauth_token_not_v1
             ("oidc_acc_2".to_owned(), "KVX-TEST-0001".to_owned()),
         ]
     );
+}
+
+#[test]
+fn post_refresh_unauthorized_clears_broken_session_across_summary_redeem_and_key_issue() {
+    // 1. summary_for_session: 401 -> refreshed -> still 401 => clears store & returns signed_out()
+    let backend = MockBackend::default();
+    let store = MemorySessionStore::with_session(AccountSession {
+        access_token: "acc_stale".into(),
+        refresh_token: "ref_1".into(),
+        email: "broken@example.com".into(),
+        auth_origin: AuthOrigin::Direct,
+    });
+    {
+        let mut s = backend.state();
+        s.summary_responses.push_back(Ok(SummaryFetch::Unauthorized));
+        s.refresh_responses.push_back(Ok(RefreshFetch::Refreshed(
+            AccountSession {
+                access_token: "acc_still_bad".into(),
+                refresh_token: "ref_2".into(),
+                email: "broken@example.com".into(),
+                auth_origin: AuthOrigin::Direct,
+            },
+        )));
+        s.summary_responses.push_back(Ok(SummaryFetch::Unauthorized));
+    }
+    let service = AccountService::new(backend.clone(), store.clone());
+    let summary = service.summary().expect("summary should transition cleanly to signed_out");
+    assert!(!summary.signed_in);
+    assert_eq!(summary.workspace_mode, "signed_out");
+    assert_eq!(store.read_session().unwrap(), None);
+
+    // 2. redeem_cdk: 401 -> refreshed -> still 401 => clears store & returns expired error
+    store
+        .save_session(&AccountSession {
+            access_token: "acc_stale".into(),
+            refresh_token: "ref_1".into(),
+            email: "broken@example.com".into(),
+            auth_origin: AuthOrigin::Direct,
+        })
+        .unwrap();
+    {
+        let mut s = backend.state();
+        s.redeem_responses.push_back(Ok(RedeemFetch::Unauthorized));
+        s.refresh_responses.push_back(Ok(RefreshFetch::Refreshed(
+            AccountSession {
+                access_token: "acc_still_bad".into(),
+                refresh_token: "ref_2".into(),
+                email: "broken@example.com".into(),
+                auth_origin: AuthOrigin::Direct,
+            },
+        )));
+        s.redeem_responses.push_back(Ok(RedeemFetch::Unauthorized));
+    }
+    let err = service
+        .redeem_cdk("KVX-TEST-0001")
+        .expect_err("post-refresh 401 must fail redeem_cdk");
+    assert!(err.contains("已过期"));
+    assert_eq!(store.read_session().unwrap(), None);
+
+    // 3. issue_gateway_api_key: 401 -> refreshed -> still 401 => clears store & returns expired error
+    store
+        .save_session(&AccountSession {
+            access_token: "acc_stale".into(),
+            refresh_token: "ref_1".into(),
+            email: "broken@example.com".into(),
+            auth_origin: AuthOrigin::Direct,
+        })
+        .unwrap();
+    {
+        let mut s = backend.state();
+        s.key_create_responses
+            .push_back(Ok(KeyCreateFetch::Unauthorized));
+        s.refresh_responses.push_back(Ok(RefreshFetch::Refreshed(
+            AccountSession {
+                access_token: "acc_still_bad".into(),
+                refresh_token: "ref_2".into(),
+                email: "broken@example.com".into(),
+                auth_origin: AuthOrigin::Direct,
+            },
+        )));
+        s.key_create_responses
+            .push_back(Ok(KeyCreateFetch::Unauthorized));
+    }
+    let err = service
+        .issue_gateway_api_key("Korvexor Desktop (Codex)")
+        .expect_err("post-refresh 401 must fail issue_gateway_api_key");
+    assert!(err.contains("已过期"));
+    assert_eq!(store.read_session().unwrap(), None);
+}
+
+#[test]
+fn login_rejects_when_newly_issued_session_fails_summary_auth_check() {
+    let backend = MockBackend::default();
+    let store = MemorySessionStore::default();
+    {
+        let mut s = backend.state();
+        s.login_responses
+            .push_back(Ok(ParsedLogin::Authenticated(AccountSession {
+                access_token: "bad_acc".into(),
+                refresh_token: "bad_ref".into(),
+                email: "alice@example.com".into(),
+                auth_origin: AuthOrigin::Direct,
+            })));
+        s.summary_responses.push_back(Ok(SummaryFetch::Unauthorized));
+        s.refresh_responses.push_back(Ok(RefreshFetch::Unauthorized));
+    }
+    let service = AccountService::new(backend, store.clone());
+    let err = service
+        .login("alice@example.com", "strongpass123")
+        .expect_err("login must not report signed_in when summary auth fails");
+    assert_eq!(err, "登录凭据校验失败，请重试");
+    assert_eq!(store.read_session().unwrap(), None);
+}
+
+#[test]
+fn refresh_download_key_mints_fresh_key_with_jwt_refresh_when_signed_in() {
+    let backend = MockBackend::default();
+    let store = MemorySessionStore::default();
+    let service = AccountService::new(backend.clone(), store.clone());
+
+    assert_eq!(service.refresh_download_key(Client::Codex).unwrap(), None);
+
+    store
+        .save_session(&AccountSession {
+            access_token: "acc_old".into(),
+            refresh_token: "ref_old".into(),
+            email: "alice@example.com".into(),
+            auth_origin: AuthOrigin::Direct,
+        })
+        .unwrap();
+    {
+        let mut s = backend.state();
+        s.key_create_responses
+            .push_back(Ok(KeyCreateFetch::Unauthorized));
+        s.refresh_responses.push_back(Ok(RefreshFetch::Refreshed(
+            AccountSession {
+                access_token: "acc_fresh".into(),
+                refresh_token: "ref_fresh".into(),
+                email: "alice@example.com".into(),
+                auth_origin: AuthOrigin::Direct,
+            },
+        )));
+        s.key_create_responses
+            .push_back(Ok(KeyCreateFetch::Created("kvx_live_fresh_download_key".into())));
+    }
+
+    let fresh = service
+        .refresh_download_key(Client::Codex)
+        .expect("refresh_download_key should succeed")
+        .expect("signed in user should get fresh key");
+    assert_eq!(fresh, "kvx_live_fresh_download_key");
 }

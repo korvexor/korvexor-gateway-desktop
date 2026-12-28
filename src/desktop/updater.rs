@@ -1970,7 +1970,7 @@ try {
         $exitCode = $proc.ExitCode
     }
 } catch {
-    if ($exitCode -eq 1603 -and $_.Exception.Message -eq 'The operation was canceled by the user') {
+    if ($exitCode -eq 1603 -and ($_.Exception.NativeErrorCode -eq 1223 -or ($_.Exception.InnerException -and $_.Exception.InnerException.NativeErrorCode -eq 1223) -or $_.Exception.Message -eq 'The operation was canceled by the user')) {
         $exitCode = 1223
     }
 } finally {
@@ -1986,7 +1986,15 @@ if (($exitCode -in @(0, 3010, 1602, 1223)) -and $exePath -and (Test-Path -Litera
 }
 "#;
 
-/// Spawns a detached, non-elevated Windows helper that waits for this process to exit,
+#[cfg(windows)]
+const WINDOWS_HANDOFF_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const WINDOWS_HANDOFF_CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+#[cfg(windows)]
+const WINDOWS_HANDOFF_CREATION_FLAGS: u32 =
+    WINDOWS_HANDOFF_CREATE_NO_WINDOW | WINDOWS_HANDOFF_CREATE_NEW_PROCESS_GROUP;
+
+/// Spawns a background, non-elevated Windows helper that waits for this process to exit,
 /// locks the staged MSI with `FileShare.Read`, verifies its SHA-256 on the locked stream,
 /// runs `msiexec /i <staged_msi> /passive REBOOT=ReallySuppress` while keeping the handle locked,
 /// cleans up the temp staging dir, and relaunches `korvexor-gateway-desktop.exe` on success
@@ -1994,9 +2002,7 @@ if (($exitCode -in @(0, 3010, 1602, 1223)) -and $exePath -and (Test-Path -Litera
 #[cfg(windows)]
 pub fn launch_windows_installer_handoff(handoff: &WindowsHandoff) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    use std::process::Stdio;
 
     if !is_valid_sha256_hex(&handoff.sha256) {
         return Err("更新包校验失败，已停止更新".into());
@@ -2015,12 +2021,15 @@ pub fn launch_windows_installer_handoff(handoff: &WindowsHandoff) -> Result<(), 
             "-Command",
             WINDOWS_HANDOFF_SCRIPT,
         ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .env("KORVEXOR_UPDATE_PARENT_PID", std::process::id().to_string())
         .env("KORVEXOR_UPDATE_MSI", &handoff.msi_path)
         .env("KORVEXOR_UPDATE_SHA256", &handoff.sha256)
         .env("KORVEXOR_UPDATE_STAGE_DIR", &handoff.staging_dir)
         .env("KORVEXOR_UPDATE_EXE", &handoff.executable)
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        .creation_flags(WINDOWS_HANDOFF_CREATION_FLAGS);
     if let Some(log_path) = &handoff.log_path {
         command.env("KORVEXOR_UPDATE_LOG", log_path);
     } else {
@@ -3756,7 +3765,45 @@ mod tests {
             assert!(WINDOWS_HANDOFF_SCRIPT.contains("[IO.FileShare]::Read"));
             assert!(WINDOWS_HANDOFF_SCRIPT.contains("ComputeHash($msiStream)"));
             assert!(WINDOWS_HANDOFF_SCRIPT.contains("GetFolderPath('System')"));
+            assert!(WINDOWS_HANDOFF_SCRIPT.contains("NativeErrorCode -eq 1223"));
+            assert!(WINDOWS_HANDOFF_SCRIPT.contains("InnerException.NativeErrorCode -eq 1223"));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_handoff_powershell_executes_with_creation_flags() {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("handoff-ran.txt");
+        let system_root = paths::system_windows_dir().expect("system windows dir");
+        let powershell = system_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+
+        let mut child = std::process::Command::new(powershell)
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "Set-Content -LiteralPath $env:KORVEXOR_TEST_MARKER -Value 'executed' -NoNewline",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .env("KORVEXOR_TEST_MARKER", &marker)
+            .creation_flags(WINDOWS_HANDOFF_CREATION_FLAGS)
+            .spawn()
+            .expect("spawn powershell handoff test");
+
+        let status = child.wait().expect("wait powershell handoff test");
+        assert!(status.success(), "powershell exited with {status}");
+        let content = fs::read_to_string(&marker)
+            .expect("powershell must actually execute -Command with CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP");
+        assert_eq!(content, "executed");
     }
 
     #[test]

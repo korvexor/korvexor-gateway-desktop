@@ -512,7 +512,7 @@ fn render_cdk_redeem_card(ui: &mut Ui, model: &mut AppModel, actions: &mut Vec<U
             } else if sandbox {
                 ui.label(
                     RichText::new(
-                        "沙盒演示码：输入 KVX-SANDBOX-PRO 模拟升级 Pro 30 天，输入 KVX-FORBIDDEN 模拟 403 权限提示。",
+                        "沙盒演示码：输入 KVX-SANDBOX-PRO 模拟升级进阶托管版（30天），输入 KVX-FORBIDDEN 模拟 403 权限提示。",
                     )
                     .size(11.5)
                     .color(Palette::MUTED),
@@ -670,7 +670,11 @@ fn render_buy_cdk_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction
             );
             ui.add_space(12.0);
 
-            let cols = store_items.len().min(3).max(1);
+            let cols = if store_items.len() == 4 {
+                2
+            } else {
+                store_items.len().clamp(1, 3)
+            };
             let gap = 10.0;
             let card_w = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32)
                 .floor()
@@ -911,7 +915,7 @@ fn render_buy_cdk_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for (num, title, desc) in [
-                    ("1", "选体验卡或月卡", "在控制台浏览体验卡、标准版与企业版方案"),
+                    ("1", "选体验卡或月卡", "在控制台浏览 7天体验卡、自有 Key 版、轻量托管版与进阶托管版"),
                     ("2", "获取官方 CDK", "通过微店官方商店或团队管理员获取兑换码"),
                     ("3", "粘贴立即开通", "点击「粘贴兑换码」并兑换，额度立即生效"),
                 ] {

@@ -246,9 +246,9 @@ impl AccountBackend for SandboxAccountBackend {
             .lock()
             .map_err(|_| "沙盒账号状态不可用".to_string())?;
         let (tier, mode) = if state.redeemed_pro {
-            ("pro", "byok")
+            ("std_monthly", "byok")
         } else {
-            ("trial", "trial")
+            ("trial_7d", "trial")
         };
         Ok(SummaryFetch::Ok(AccountSummary {
             signed_in: true,
@@ -270,7 +270,9 @@ impl AccountBackend for SandboxAccountBackend {
             requests_30d: 0,
             saved_tokens_30d: 0,
             saved_pct_30d: 0.0,
-            subscription_plan_name: state.redeemed_pro.then(|| "Pro 专业版".into()),
+            subscription_plan_name: state
+                .redeemed_pro
+                .then(|| "进阶托管版（30天）".into()),
             subscription_ends_at: state.subscription_ends_at.clone(),
             ..AccountSummary::signed_out()
         }))
@@ -286,8 +288,8 @@ impl AccountBackend for SandboxAccountBackend {
             .map_err(|_| "沙盒账号状态不可用".to_string())?;
         if state.redeemed_pro {
             Ok(SubscriptionFetch::Ok(SubscriptionSnapshot {
-                plan_display_name: Some("Pro 专业版".into()),
-                target_tier: Some("pro".into()),
+                plan_display_name: Some("进阶托管版（30天）".into()),
+                target_tier: Some("std_monthly".into()),
                 ends_at: state.subscription_ends_at.clone(),
             }))
         } else {
@@ -326,9 +328,9 @@ impl AccountBackend for SandboxAccountBackend {
             effect: effect.into(),
             duration_days: 30,
             current_period_end: state.subscription_ends_at.clone(),
-            plan_display_name: Some("Pro 专业版".into()),
+            plan_display_name: Some("进阶托管版（30天）".into()),
             code_prefix: Some("KVX-SANDBOX".into()),
-            target_tier: Some("pro".into()),
+            target_tier: Some("std_monthly".into()),
             trial_tokens_granted: None,
             trial_grant_skipped_reason: None,
         }))

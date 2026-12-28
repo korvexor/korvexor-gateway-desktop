@@ -316,8 +316,8 @@ mod tests {
             .expect("sandbox CDK redeem should succeed");
         assert_eq!(redeemed.effect, "ACTIVATED");
         assert_eq!(redeemed.duration_days, 30);
-        assert_eq!(redeemed.summary.tier.as_deref(), Some("pro"));
-        assert!(redeemed.message.contains("Pro 专业版"));
+        assert_eq!(redeemed.summary.tier.as_deref(), Some("std_monthly"));
+        assert!(redeemed.message.contains("进阶托管版（30天）"));
     }
 
     #[test]

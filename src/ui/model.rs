@@ -94,14 +94,12 @@ pub fn format_tier(tier: Option<&str>) -> String {
         return "Korvexor".into();
     }
     match raw.to_ascii_lowercase().as_str() {
-        "free" => "基础版".into(),
-        "trial" => "体验卡".into(),
-        "standard" => "标准版".into(),
-        "starter" => "Starter".into(),
-        "pro" => "Pro".into(),
-        "team" => "Team".into(),
-        "enterprise" => "企业版".into(),
-        "byok" => "BYOK".into(),
+        "free" | "free_default" | "gateway_free_default" => "待激活".into(),
+        "trial" | "trial_7d" | "gateway_trial_7d" => "7天体验卡".into(),
+        "byok" | "byok_30d" | "gateway_byok_30d" => "自有 Key 版".into(),
+        "starter" | "starter_30d" | "gateway_starter_30d" => "轻量托管版".into(),
+        "standard" | "std_monthly" | "gateway_std_monthly" | "pro" => "进阶托管版".into(),
+        "enterprise" | "ent_monthly" | "gateway_ent_monthly" => "企业定制".into(),
         _ => {
             let mut chars = raw.chars();
             match chars.next() {
@@ -2098,14 +2096,23 @@ mod tests {
 
         assert_eq!(format_tier(None), "Korvexor");
         assert_eq!(format_tier(Some("   ")), "Korvexor");
-        assert_eq!(format_tier(Some("free")), "基础版");
-        assert_eq!(format_tier(Some("TRIAL")), "体验卡");
-        assert_eq!(format_tier(Some("standard")), "标准版");
-        assert_eq!(format_tier(Some("starter")), "Starter");
-        assert_eq!(format_tier(Some("Pro")), "Pro");
-        assert_eq!(format_tier(Some("team")), "Team");
-        assert_eq!(format_tier(Some("enterprise")), "企业版");
-        assert_eq!(format_tier(Some("byok")), "BYOK");
+        assert_eq!(format_tier(Some("free")), "待激活");
+        assert_eq!(format_tier(Some("free_default")), "待激活");
+        assert_eq!(format_tier(Some("gateway_free_default")), "待激活");
+        assert_eq!(format_tier(Some("TRIAL")), "7天体验卡");
+        assert_eq!(format_tier(Some("trial_7d")), "7天体验卡");
+        assert_eq!(format_tier(Some("gateway_trial_7d")), "7天体验卡");
+        assert_eq!(format_tier(Some("byok")), "自有 Key 版");
+        assert_eq!(format_tier(Some("byok_30d")), "自有 Key 版");
+        assert_eq!(format_tier(Some("gateway_byok_30d")), "自有 Key 版");
+        assert_eq!(format_tier(Some("starter")), "轻量托管版");
+        assert_eq!(format_tier(Some("starter_30d")), "轻量托管版");
+        assert_eq!(format_tier(Some("gateway_starter_30d")), "轻量托管版");
+        assert_eq!(format_tier(Some("standard")), "进阶托管版");
+        assert_eq!(format_tier(Some("std_monthly")), "进阶托管版");
+        assert_eq!(format_tier(Some("gateway_std_monthly")), "进阶托管版");
+        assert_eq!(format_tier(Some("Pro")), "进阶托管版");
+        assert_eq!(format_tier(Some("enterprise")), "企业定制");
         assert_eq!(format_tier(Some("custom")), "Custom");
 
         assert_eq!(client_index(Client::Codex), 0);
@@ -2424,17 +2431,17 @@ mod tests {
             Some("需要工作区管理员权限")
         );
         let mut upgraded = make_trial_summary();
-        upgraded.tier = Some("pro".into());
-        upgraded.subscription_plan_name = Some("Pro 专业版".into());
+        upgraded.tier = Some("std_monthly".into());
+        upgraded.subscription_plan_name = Some("进阶托管版（30天）".into());
         model.apply_cdk_redeem_success(RedeemOutcome {
             effect: "activated".into(),
             duration_days: 30,
             current_period_end: Some("2026-06-01T00:00:00Z".into()),
-            plan_display_name: Some("Pro 专业版".into()),
+            plan_display_name: Some("进阶托管版（30天）".into()),
             code_prefix: Some("KVX-SANDBOX".into()),
             trial_tokens_granted: None,
             trial_grant_skipped_reason: Some("TRIAL_CDK_GRANT_LIMIT_REACHED".into()),
-            message: "兑换成功：已开通 Pro 专业版".into(),
+            message: "兑换成功：已开通 进阶托管版（30天）".into(),
             summary: upgraded,
         });
         assert!(
@@ -2453,7 +2460,7 @@ mod tests {
                 .feedback_ok
                 .as_deref()
                 .unwrap()
-                .contains("Pro 专业版")
+                .contains("进阶托管版（30天）")
         );
     }
 

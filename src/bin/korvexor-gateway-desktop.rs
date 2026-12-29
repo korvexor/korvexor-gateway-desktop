@@ -71,8 +71,8 @@ fn main() -> ExitCode {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Korvexor Gateway")
-        .with_inner_size([1040.0, 680.0])
-        .with_min_inner_size([900.0, 600.0])
+        .with_inner_size([1040.0, 720.0])
+        .with_min_inner_size([900.0, 640.0])
         .with_resizable(true)
         .with_decorations(false)
         .with_maximize_button(true);

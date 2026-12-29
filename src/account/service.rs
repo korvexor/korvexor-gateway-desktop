@@ -2,13 +2,21 @@ use super::{
     ACCOUNTS_ROOT, AccountSession, AccountSummary, AuthOrigin, KeyCreateFetch, LoginResponse,
     OidcTokenFetch, ParsedLogin, ParsedRegister, ParsedRedeem, RedeemFetch, RedeemOutcome,
     RefreshFetch, RegisterResponse, ResendResponse, SubscriptionFetch, SubscriptionSnapshot,
-    SummaryFetch, format_redeem_message, validate_cdk_code, validate_email, validate_password,
-    validate_verify_code,
+    SummaryFetch, format_redeem_message, token_needs_proactive_refresh, validate_cdk_code,
+    validate_email, validate_password, validate_verify_code,
 };
 use crate::desktop::{Action, Client, Desktop, Status};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 const SANDBOX_VERIFY_CODE: &str = "123456";
 const SANDBOX_RETRY_AFTER_SECONDS: u64 = 60;
@@ -652,7 +660,29 @@ impl<B: AccountBackend, S: SessionStore> AccountService<B, S> {
         }
     }
 
+    /// Proactively refreshes the stored access token when its remaining TTL is `<= 2h`
+    /// or `<= 20%` of its lifetime. Serialized via `refresh_lock`. Never clears the stored
+    /// session on transient network/timeout errors — only on explicit `401`/`Unauthorized`
+    /// from the refresh endpoint.
+    pub fn refresh_if_expiring_soon(&self) -> Result<bool, String> {
+        self.refresh_if_expiring_soon_at(unix_now_secs())
+    }
+
+    pub(crate) fn refresh_if_expiring_soon_at(&self, now_unix: u64) -> Result<bool, String> {
+        let Some(session) = self.store.read_session()? else {
+            return Ok(false);
+        };
+        if !token_needs_proactive_refresh(&session.access_token, now_unix) {
+            return Ok(false);
+        }
+        match self.refresh_once(&session)? {
+            RefreshOutcome::Refreshed(_) => Ok(true),
+            RefreshOutcome::SignedOut => Ok(false),
+        }
+    }
+
     pub fn summary(&self) -> Result<AccountSummary, String> {
+        let _ = self.refresh_if_expiring_soon();
         let Some(session) = self.store.read_session()? else {
             return Ok(AccountSummary::signed_out());
         };
@@ -1058,5 +1088,165 @@ impl<B: AccountBackend, S: SessionStore> AccountService<B, S> {
         }
         let secret = self.issue_gateway_api_key(client_key_label(client))?;
         Ok(Some(secret))
+    }
+}
+
+#[cfg(test)]
+mod proactive_refresh_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn make_jwt(iat: u64, exp: u64) -> String {
+        fn b64url(bytes: &[u8]) -> String {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let mut out = String::new();
+            let mut chunks = bytes.chunks_exact(3);
+            for c in &mut chunks {
+                let n = ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | (c[2] as u32);
+                out.push(TABLE[((n >> 18) & 63) as usize] as char);
+                out.push(TABLE[((n >> 12) & 63) as usize] as char);
+                out.push(TABLE[((n >> 6) & 63) as usize] as char);
+                out.push(TABLE[(n & 63) as usize] as char);
+            }
+            match chunks.remainder() {
+                [a] => {
+                    let n = (*a as u32) << 16;
+                    out.push(TABLE[((n >> 18) & 63) as usize] as char);
+                    out.push(TABLE[((n >> 12) & 63) as usize] as char);
+                }
+                [a, b] => {
+                    let n = ((*a as u32) << 16) | ((*b as u32) << 8);
+                    out.push(TABLE[((n >> 18) & 63) as usize] as char);
+                    out.push(TABLE[((n >> 12) & 63) as usize] as char);
+                    out.push(TABLE[((n >> 6) & 63) as usize] as char);
+                }
+                _ => {}
+            }
+            out
+        }
+        let payload = format!(r#"{{"iat":{iat},"exp":{exp}}}"#);
+        format!("{}.{}.sig", b64url(br#"{"alg":"RS256"}"#), b64url(payload.as_bytes()))
+    }
+
+    enum RefreshBehavior {
+        Success(String),
+        TransientError,
+        Unauthorized,
+    }
+
+    struct StubBackend {
+        behavior: RefreshBehavior,
+        refresh_calls: AtomicUsize,
+    }
+
+    impl AccountBackend for StubBackend {
+        fn register_personal(&self, _: &str, _: &str) -> Result<ParsedRegister, String> {
+            unimplemented!()
+        }
+        fn verify_email(&self, _: &str, _: &str) -> Result<AccountSession, String> {
+            unimplemented!()
+        }
+        fn resend_code(&self, _: &str) -> Result<ResendResponse, String> {
+            unimplemented!()
+        }
+        fn login(&self, _: &str, _: &str) -> Result<ParsedLogin, String> {
+            unimplemented!()
+        }
+        fn refresh(&self, email: &str, _: &str) -> Result<RefreshFetch, String> {
+            self.refresh_calls.fetch_add(1, Ordering::AcqRel);
+            match &self.behavior {
+                RefreshBehavior::Success(new_token) => Ok(RefreshFetch::Refreshed(AccountSession {
+                    access_token: new_token.clone(),
+                    refresh_token: "new_refresh".into(),
+                    email: email.to_owned(),
+                    auth_origin: AuthOrigin::Direct,
+                })),
+                RefreshBehavior::TransientError => Err("连接超时".into()),
+                RefreshBehavior::Unauthorized => Ok(RefreshFetch::Unauthorized),
+            }
+        }
+        fn fetch_desktop_summary(&self, email: &str, _: &str) -> Result<SummaryFetch, String> {
+            Ok(SummaryFetch::Ok(AccountSummary {
+                signed_in: true,
+                email: Some(email.to_owned()),
+                ..AccountSummary::signed_out()
+            }))
+        }
+        fn create_desktop_api_key(&self, _: &str, _: &str) -> Result<KeyCreateFetch, String> {
+            unimplemented!()
+        }
+    }
+
+    #[test]
+    fn proactive_refresh_triggers_only_when_within_threshold_and_preserves_session_on_network_error() {
+        let fresh_token = make_jwt(1_000_000, 1_100_000);
+        let refreshed_token = make_jwt(1_080_000, 1_180_000);
+
+        // 1. Not expiring soon -> no refresh call.
+        let store = MemorySessionStore::with_session(AccountSession {
+            access_token: fresh_token.clone(),
+            refresh_token: "ref_1".into(),
+            email: "alice@example.com".into(),
+            auth_origin: AuthOrigin::Direct,
+        });
+        let service = AccountService::new(
+            StubBackend {
+                behavior: RefreshBehavior::Success(refreshed_token.clone()),
+                refresh_calls: AtomicUsize::new(0),
+            },
+            store.clone(),
+        );
+        assert_eq!(service.refresh_if_expiring_soon_at(1_050_000).unwrap(), false);
+        assert_eq!(service.backend.refresh_calls.load(Ordering::Acquire), 0);
+
+        // 2. Within 20% threshold -> refreshes and persists new session.
+        assert_eq!(service.refresh_if_expiring_soon_at(1_080_000).unwrap(), true);
+        assert_eq!(service.backend.refresh_calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            store.read_session().unwrap().unwrap().access_token,
+            refreshed_token
+        );
+
+        // 3. Transient network error -> returns Err and NEVER clears session!
+        let store_err = MemorySessionStore::with_session(AccountSession {
+            access_token: fresh_token.clone(),
+            refresh_token: "ref_2".into(),
+            email: "alice@example.com".into(),
+            auth_origin: AuthOrigin::Direct,
+        });
+        let service_err = AccountService::new(
+            StubBackend {
+                behavior: RefreshBehavior::TransientError,
+                refresh_calls: AtomicUsize::new(0),
+            },
+            store_err.clone(),
+        );
+        assert!(service_err.refresh_if_expiring_soon_at(1_095_000).is_err());
+        let preserved = store_err
+            .read_session()
+            .unwrap()
+            .expect("session must NOT be cleared on transient network error");
+        assert_eq!(preserved.access_token, fresh_token);
+
+        // 4. Explicit 401 Unauthorized -> clears session.
+        let store_unauth = MemorySessionStore::with_session(AccountSession {
+            access_token: fresh_token,
+            refresh_token: "ref_3".into(),
+            email: "alice@example.com".into(),
+            auth_origin: AuthOrigin::Direct,
+        });
+        let service_unauth = AccountService::new(
+            StubBackend {
+                behavior: RefreshBehavior::Unauthorized,
+                refresh_calls: AtomicUsize::new(0),
+            },
+            store_unauth.clone(),
+        );
+        assert_eq!(
+            service_unauth.refresh_if_expiring_soon_at(1_095_000).unwrap(),
+            false
+        );
+        assert!(store_unauth.read_session().unwrap().is_none());
     }
 }

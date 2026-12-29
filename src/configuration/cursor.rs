@@ -1,4 +1,5 @@
 use crate::gateway::{AUTO_MODEL, GATEWAY_ROOT};
+use crate::ui::i18n::Locale;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -9,18 +10,31 @@ pub struct CursorSetupGuide {
     pub checklist: Vec<&'static str>,
 }
 
+pub fn cursor_setup_checklist(locale: Locale) -> Vec<&'static str> {
+    match locale {
+        Locale::ZhCn => vec![
+            "1. 打开 Cursor，按 Ctrl+Shift+J（macOS 为 Cmd+Shift+J）进入 Settings → Models",
+            "2. 在 Models 列表点击 + Add Model，添加 korvexor/auto",
+            "3. 展开 API Keys，开启 OpenAI API Key 与 Override OpenAI Base URL",
+            "4. 粘贴上方 Base URL（必须含 /v1）与 API Key，点击 Verify 确认连通",
+            "5. 回到本工具点击「已完成」（自定义端点用于 Chat / Agent，Tab 补全仍走 Cursor 内置服务）",
+        ],
+        Locale::EnUs => vec![
+            "1. Open Cursor, press Ctrl+Shift+J (Cmd+Shift+J on macOS) → Settings → Models",
+            "2. Click + Add Model and add korvexor/auto",
+            "3. Expand API Keys, enable OpenAI API Key & Override OpenAI Base URL",
+            "4. Paste Base URL (must end with /v1) and API Key, then click Verify",
+            "5. Return here and click Done (custom endpoint is for Chat/Agent; Tab uses Cursor built-in)",
+        ],
+    }
+}
+
 pub fn cursor_setup_guide(gateway_root: &str) -> CursorSetupGuide {
     CursorSetupGuide {
         base_url: format!("{}/v1", gateway_root.trim_end_matches('/')),
         recommended_model: AUTO_MODEL.to_owned(),
         virtual_models: vec!["gpt-4o".into(), "o3".into()],
-        checklist: vec![
-            "1. 打开 Cursor，按 Ctrl+Shift+J（macOS 为 Cmd+Shift+J）进入 Settings → Models",
-            "2. 在 Models 列表点击 + Add Model，添加 korvexor/auto",
-            "3. 展开 API Keys，开启 OpenAI API Key 与 Override OpenAI Base URL",
-            "4. 粘贴上方 Base URL（必须含 /v1）与 API Key，点击 Verify 确认连通",
-            "5. 回到本工具点击「我已完成配置」（自定义端点用于 Chat / Agent，Tab 补全仍走 Cursor 内置服务）",
-        ],
+        checklist: cursor_setup_checklist(Locale::ZhCn),
     }
 }
 
@@ -74,6 +88,11 @@ mod tests {
         assert_eq!(guide.recommended_model, "korvexor/auto");
         assert!(guide.checklist.iter().any(|step| step.contains("+ Add Model")));
         assert!(guide.checklist.iter().any(|step| step.contains("korvexor/auto")));
+
+        let en_steps = cursor_setup_checklist(Locale::EnUs);
+        assert_eq!(en_steps.len(), 5);
+        assert!(en_steps.iter().any(|step| step.contains("+ Add Model")));
+        assert!(en_steps.iter().any(|step| step.contains("Override OpenAI Base URL")));
     }
 
     #[test]

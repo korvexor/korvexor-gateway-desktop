@@ -16,12 +16,14 @@ use crate::ui::model::{ClientOperation, WEBSITE_URL};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, TryLockError, mpsc};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, TryLockError, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const AUTO_REFRESH_ACTIVE_INTERVAL_SECS: u64 = 45;
 pub const AUTO_REFRESH_HIDDEN_INTERVAL_SECS: u64 = 300;
 pub const FOCUS_REFRESH_DEBOUNCE_SECS: u64 = 15;
+pub const PROACTIVE_TOKEN_REFRESH_INTERVAL_SECS: u64 = 15 * 60;
 
 fn unix_now_secs() -> u64 {
     SystemTime::now()
@@ -147,9 +149,6 @@ pub enum WorkerCommand {
     OpenAccountLink {
         url: String,
     },
-    OpenPurchaseLink {
-        url: String,
-    },
     OpenDownload {
         client: Client,
     },
@@ -267,10 +266,6 @@ impl fmt::Debug for WorkerCommand {
             Self::OpenAccountLink { url } => {
                 f.debug_struct("OpenAccountLink").field("url", url).finish()
             }
-            Self::OpenPurchaseLink { url } => f
-                .debug_struct("OpenPurchaseLink")
-                .field("url", url)
-                .finish(),
             Self::OpenDownload { client } => f
                 .debug_struct("OpenDownload")
                 .field("client", client)
@@ -454,6 +449,8 @@ pub struct Worker {
     installed_executable: Option<PathBuf>,
     tx: mpsc::Sender<AppEvent>,
     ctx: egui::Context,
+    token_refresh_stop: Arc<(Mutex<bool>, Condvar)>,
+    token_refresh_handle: Option<JoinHandle<()>>,
 }
 
 impl Worker {
@@ -463,9 +460,17 @@ impl Worker {
         tx: mpsc::Sender<AppEvent>,
         ctx: egui::Context,
     ) -> Self {
+        let account = AccountRuntime::new();
+        let token_refresh_stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let token_refresh_handle = Self::spawn_proactive_token_refresher(
+            Arc::clone(&desktop),
+            account.clone(),
+            Arc::clone(&token_refresh_stop),
+            Duration::from_secs(PROACTIVE_TOKEN_REFRESH_INTERVAL_SECS),
+        );
         Self {
             desktop,
-            account: AccountRuntime::new(),
+            account,
             installers: InstallerJobs::new(),
             updater: UpdateRuntime::new(),
             update_cancel: UpdateCancel::new(),
@@ -476,7 +481,36 @@ impl Worker {
             installed_executable,
             tx,
             ctx,
+            token_refresh_stop,
+            token_refresh_handle,
         }
+    }
+
+    fn spawn_proactive_token_refresher(
+        desktop: Arc<Mutex<Desktop>>,
+        account: AccountRuntime,
+        stop_signal: Arc<(Mutex<bool>, Condvar)>,
+        interval: Duration,
+    ) -> Option<JoinHandle<()>> {
+        std::thread::Builder::new()
+            .name("korvexor-token-refresh".into())
+            .spawn(move || {
+                let (lock, cvar) = &*stop_signal;
+                let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*stopped {
+                    let (guard, _) = cvar
+                        .wait_timeout(stopped, interval)
+                        .unwrap_or_else(|e| e.into_inner());
+                    stopped = guard;
+                    if *stopped {
+                        break;
+                    }
+                    drop(stopped);
+                    let _ = account.refresh_if_expiring_soon(&desktop);
+                    stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                }
+            })
+            .ok()
     }
 
     pub fn in_progress(&self) -> bool {
@@ -1375,22 +1409,6 @@ impl Worker {
                 });
             }
 
-            WorkerCommand::OpenPurchaseLink { url } => {
-                let tx = self.tx.clone();
-                let ctx = self.ctx.clone();
-                std::thread::spawn(move || {
-                    let result = AccountRuntime::open_purchase_link(&url);
-                    Self::emit(
-                        &tx,
-                        &ctx,
-                        AppEvent::ExternalLinkOpened {
-                            client: None,
-                            result,
-                        },
-                    );
-                });
-            }
-
             WorkerCommand::OpenDownload { client } => {
                 let tx = self.tx.clone();
                 let ctx = self.ctx.clone();
@@ -1424,6 +1442,19 @@ impl Worker {
                     );
                 });
             }
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.token_refresh_stop;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+        }
+        cvar.notify_all();
+        if let Some(handle) = self.token_refresh_handle.take() {
+            let _ = handle.join();
         }
     }
 }

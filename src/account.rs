@@ -40,21 +40,6 @@ const ALLOWED_EXTERNAL_HOSTS: &[&str] = &[
     "console.korvexor.cn",
     "accounts.korvexor.cn",
 ];
-const ALLOWED_PURCHASE_HOST_SUFFIXES: &[&str] = &["weidian.com", "korvexor.cn", "korvexor.com"];
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CdkStoreItem {
-    pub sku: String,
-    pub title: String,
-    #[serde(default)]
-    pub price_label: String,
-    #[serde(default)]
-    pub quota_label: String,
-    #[serde(default)]
-    pub badge: String,
-    pub url: String,
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -125,10 +110,6 @@ pub struct AccountSummary {
     #[serde(default = "default_redeem_url")]
     pub redeem_url: String,
     #[serde(default)]
-    pub cdk_purchase_url: Option<String>,
-    #[serde(default)]
-    pub cdk_store_items: Vec<CdkStoreItem>,
-    #[serde(default)]
     pub subscription_plan_name: Option<String>,
     #[serde(default)]
     pub subscription_ends_at: Option<String>,
@@ -165,8 +146,6 @@ impl AccountSummary {
             console_url: CONSOLE_ROOT.into(),
             upgrade_url: UPGRADE_URL.into(),
             redeem_url: REDEEM_URL.into(),
-            cdk_purchase_url: resolve_cdk_purchase_url(None),
-            cdk_store_items: Vec::new(),
             subscription_plan_name: None,
             subscription_ends_at: None,
             bind_provider_url: BIND_PROVIDER_URL.into(),
@@ -462,96 +441,6 @@ pub fn extract_cdk_code_from_text(raw: &str) -> Option<String> {
     None
 }
 
-fn is_allowed_purchase_host(domain: &str) -> bool {
-    let lower = domain.trim().to_ascii_lowercase();
-    if lower.is_empty() || lower.starts_with('.') || lower.ends_with('.') || lower.contains("..") {
-        return false;
-    }
-    ALLOWED_PURCHASE_HOST_SUFFIXES
-        .iter()
-        .any(|suffix| lower == *suffix || lower.ends_with(&format!(".{suffix}")))
-}
-
-/// Validates a CDK purchase URL against the pinned store domain allowlist
-/// (`weidian.com`, `*.weidian.com`, `korvexor.cn`, `*.korvexor.cn`, `korvexor.com`, `*.korvexor.com`).
-pub fn validate_purchase_url(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace())
-    {
-        return Err("购买链接格式无效".into());
-    }
-    let parsed = Url::parse(trimmed).map_err(|_| "购买链接格式无效".to_string())?;
-    if parsed.scheme() != "https"
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.port().is_some()
-    {
-        return Err("购买链接仅支持标准 HTTPS 地址".into());
-    }
-    match parsed.host() {
-        Some(url::Host::Domain(domain)) if is_allowed_purchase_host(domain) => Ok(parsed.into()),
-        _ => Err("购买链接仅允许受信任的官方商店域名".into()),
-    }
-}
-
-pub fn resolve_cdk_purchase_url(server_link: Option<&str>) -> Option<String> {
-    if let Some(url) = server_link.and_then(|raw| validate_purchase_url(raw).ok()) {
-        return Some(url);
-    }
-    // Never honor runtime env override in release builds to prevent local phishing redirection.
-    if cfg!(debug_assertions)
-        && let Ok(env_val) = std::env::var("KORVEXOR_CDK_PURCHASE_URL")
-        && let Ok(url) = validate_purchase_url(&env_val)
-    {
-        return Some(url);
-    }
-    option_env!("KORVEXOR_CDK_PURCHASE_URL")
-        .and_then(|raw| validate_purchase_url(raw).ok())
-}
-
-fn parse_cdk_store_items(links: Option<&Value>) -> Vec<CdkStoreItem> {
-    let Some(items) = links.and_then(|l| {
-        l.get("cdkStoreItems")
-            .or_else(|| l.get("cdk_store_items"))
-            .and_then(Value::as_array)
-    }) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for entry in items.iter().take(12) {
-        let Some(obj) = entry.as_object() else {
-            continue;
-        };
-        let get_str = |keys: &[&str]| -> String {
-            keys.iter()
-                .find_map(|k| obj.get(*k).and_then(Value::as_str))
-                .map(str::trim)
-                .unwrap_or("")
-                .to_owned()
-        };
-        let title = get_str(&["title"]);
-        let raw_url = get_str(&["url"]);
-        let Ok(url) = validate_purchase_url(&raw_url) else {
-            continue;
-        };
-        if title.is_empty() {
-            continue;
-        }
-        out.push(CdkStoreItem {
-            sku: get_str(&["sku"]),
-            title,
-            price_label: get_str(&["priceLabel", "price_label"]),
-            quota_label: get_str(&["quotaLabel", "quota_label"]),
-            badge: get_str(&["badge"]),
-            url,
-        });
-    }
-    out
-}
-
 #[derive(Default)]
 struct ErrorMeta {
     code: Option<String>,
@@ -796,6 +685,104 @@ fn is_verify_required(status: u16, meta: &ErrorMeta) -> bool {
 
 pub(crate) fn is_valid_token(token: &str) -> bool {
     !token.is_empty() && token.chars().all(|c| c.is_ascii_graphic())
+}
+
+/// Minimum remaining access-token TTL (2 hours) below which we proactively refresh.
+pub const PROACTIVE_REFRESH_MIN_TTL_SECS: u64 = 2 * 60 * 60;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JwtClaims {
+    pub exp: u64,
+    pub iat: Option<u64>,
+}
+
+fn decode_base64url_char(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'-' => Some(62),
+        b'_' => Some(63),
+        _ => None,
+    }
+}
+
+fn base64url_decode(input: &str) -> Option<Vec<u8>> {
+    let trimmed = input.trim_end_matches('=');
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
+    let mut chunks = bytes.chunks_exact(4);
+    for chunk in &mut chunks {
+        let a = decode_base64url_char(chunk[0])?;
+        let b = decode_base64url_char(chunk[1])?;
+        let c = decode_base64url_char(chunk[2])?;
+        let d = decode_base64url_char(chunk[3])?;
+        out.push((a << 2) | (b >> 4));
+        out.push((b << 4) | (c >> 2));
+        out.push((c << 6) | d);
+    }
+    let rem = chunks.remainder();
+    match rem.len() {
+        0 => {}
+        2 => {
+            let a = decode_base64url_char(rem[0])?;
+            let b = decode_base64url_char(rem[1])?;
+            out.push((a << 2) | (b >> 4));
+        }
+        3 => {
+            let a = decode_base64url_char(rem[0])?;
+            let b = decode_base64url_char(rem[1])?;
+            let c = decode_base64url_char(rem[2])?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// Parses `exp` (required) and `iat` (optional) from a JWT access token payload without
+/// verifying its signature. Returns `None` for non-JWT / opaque tokens or malformed payloads.
+pub fn parse_jwt_claims(token: &str) -> Option<JwtClaims> {
+    let mut parts = token.split('.');
+    let (Some(header), Some(payload), Some(sig), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    if header.is_empty() || payload.is_empty() || sig.is_empty() {
+        return None;
+    }
+    let decoded = base64url_decode(payload)?;
+    let value: Value = serde_json::from_slice(&decoded).ok()?;
+    let obj = value.as_object()?;
+    let exp = obj.get("exp").and_then(Value::as_u64)?;
+    let iat = obj.get("iat").and_then(Value::as_u64);
+    Some(JwtClaims { exp, iat })
+}
+
+/// Returns `true` when `token` is a JWT whose remaining TTL is `<= 2h (7200s)` or
+/// `<= 20%` of its total lifetime (`exp - iat`). Opaque/non-JWT tokens return `false`.
+pub fn token_needs_proactive_refresh(token: &str, now_unix: u64) -> bool {
+    let Some(claims) = parse_jwt_claims(token) else {
+        return false;
+    };
+    let remaining = claims.exp.saturating_sub(now_unix);
+    if remaining <= PROACTIVE_REFRESH_MIN_TTL_SECS {
+        return true;
+    }
+    if let Some(iat) = claims.iat
+        && claims.exp > iat
+    {
+        let lifetime = claims.exp - iat;
+        if remaining.saturating_mul(5) <= lifetime {
+            return true;
+        }
+    }
+    false
 }
 
 fn resolve_auth_email(fallback_email: &str, payload: &Value) -> String {
@@ -1169,10 +1156,6 @@ pub fn parse_summary_response(
             links.and_then(|l| non_empty_str(l, &["redeemUrl", "redeem_url"])),
             REDEEM_URL,
         ),
-        cdk_purchase_url: resolve_cdk_purchase_url(
-            links.and_then(|l| non_empty_str(l, &["cdkPurchaseUrl", "cdk_purchase_url"])),
-        ),
-        cdk_store_items: parse_cdk_store_items(links),
         subscription_plan_name: None,
         subscription_ends_at: None,
         bind_provider_url: sanitize_link(
@@ -2139,9 +2122,9 @@ mod tests {
         assert!(session_debug.contains("[REDACTED]"));
     }
 
-    // Group 8: CDK normalization, redemption, purchase URLs & OIDC tokens
+    // Group 8: CDK normalization, redemption & OIDC tokens
     #[test]
-    fn normalizes_and_validates_cdk_codes_and_purchase_urls() {
+    fn normalizes_and_validates_cdk_codes() {
         assert_eq!(
             normalize_cdk_code("　ｋｖｘ—１２３４－ａｂｃｄ　"),
             "KVX-1234-ABCD"
@@ -2161,79 +2144,6 @@ mod tests {
             extract_cdk_code_from_text("  kvx－sandbox－pro  "),
             Some("KVX-SANDBOX-PRO".into())
         );
-
-        for good in [
-            "https://weidian.com/item.html?itemID=12345",
-            "https://k.weidian.com/abcdef",
-            "https://shop123.weidian.com/item.html?itemID=99",
-            "https://console.korvexor.cn/plan",
-            "https://www.korvexor.com/pricing",
-        ] {
-            assert_eq!(validate_purchase_url(good).unwrap(), good);
-        }
-        for bad in [
-            "",
-            "http://weidian.com/item.html?itemID=12345",
-            "https://shop.partner.example.com/cdk?ref=desktop",
-            "https://weidian.com.evil.example/item.html",
-            "https://notweidian.com/item.html",
-            "https://localhost/cdk",
-            "https://127.0.0.1/cdk",
-            "https://weidian.com:8443/cdk",
-            "https://user:pass@weidian.com/cdk",
-            "https://intranet/cdk",
-        ] {
-            assert!(
-                validate_purchase_url(bad).is_err(),
-                "expected purchase URL to be rejected: {bad}"
-            );
-        }
-    }
-
-    #[test]
-    fn parses_summary_cdk_store_items_and_filters_untrusted_urls() {
-        let payload = r#"{
-            "code": 0,
-            "data": {
-                "account": { "email": "new@korvexor.cn", "tier": "free" },
-                "workspace": { "mode": "setup_required", "callReady": false },
-                "trial": { "enabled": true, "provisioned": false, "totalTokens": 0, "remainingTokens": 0, "exhausted": false },
-                "links": {
-                    "cdkPurchaseUrl": "https://weidian.com/?userid=123",
-                    "cdkStoreItems": [
-                        {
-                            "sku": "gateway_trial_7d",
-                            "title": "7天新手体验卡",
-                            "priceLabel": "¥9.9",
-                            "quotaLabel": "50万托管额度 · 开箱即用",
-                            "badge": "推荐试水",
-                            "url": "https://weidian.com/item.html?itemID=1001"
-                        },
-                        {
-                            "sku": "evil_phish",
-                            "title": "钓鱼商品",
-                            "priceLabel": "¥1",
-                            "quotaLabel": "假额度",
-                            "badge": "",
-                            "url": "https://evil.example.com/pay"
-                        }
-                    ]
-                }
-            }
-        }"#
-        .as_bytes();
-        let SummaryFetch::Ok(summary) = parse_summary_response("new@korvexor.cn", 200, payload).unwrap() else {
-            panic!("expected Ok summary");
-        };
-        assert_eq!(
-            summary.cdk_purchase_url.as_deref(),
-            Some("https://weidian.com/?userid=123")
-        );
-        assert_eq!(summary.cdk_store_items.len(), 1);
-        assert_eq!(summary.cdk_store_items[0].sku, "gateway_trial_7d");
-        assert_eq!(summary.cdk_store_items[0].title, "7天新手体验卡");
-        assert_eq!(summary.cdk_store_items[0].price_label, "¥9.9");
-        assert_eq!(summary.cdk_store_items[0].badge, "推荐试水");
     }
 
     #[test]
@@ -2301,5 +2211,95 @@ mod tests {
             parse_userinfo_email(200, br#"{"sub":"u1","email":"sso@korvexor.cn"}"#).unwrap(),
             Some("sso@korvexor.cn".into())
         );
+    }
+
+    // Group 9: JWT exp/iat parsing & proactive refresh threshold
+    fn make_test_jwt(payload_json: &str) -> String {
+        fn b64url(bytes: &[u8]) -> String {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let mut out = String::new();
+            let mut chunks = bytes.chunks_exact(3);
+            for c in &mut chunks {
+                let n = ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | (c[2] as u32);
+                out.push(TABLE[((n >> 18) & 63) as usize] as char);
+                out.push(TABLE[((n >> 12) & 63) as usize] as char);
+                out.push(TABLE[((n >> 6) & 63) as usize] as char);
+                out.push(TABLE[(n & 63) as usize] as char);
+            }
+            match chunks.remainder() {
+                [a] => {
+                    let n = (*a as u32) << 16;
+                    out.push(TABLE[((n >> 18) & 63) as usize] as char);
+                    out.push(TABLE[((n >> 12) & 63) as usize] as char);
+                }
+                [a, b] => {
+                    let n = ((*a as u32) << 16) | ((*b as u32) << 8);
+                    out.push(TABLE[((n >> 18) & 63) as usize] as char);
+                    out.push(TABLE[((n >> 12) & 63) as usize] as char);
+                    out.push(TABLE[((n >> 6) & 63) as usize] as char);
+                }
+                _ => {}
+            }
+            out
+        }
+        format!(
+            "{}.{}.sig",
+            b64url(br#"{"alg":"RS256","typ":"JWT"}"#),
+            b64url(payload_json.as_bytes())
+        )
+    }
+
+    #[test]
+    fn parses_jwt_claims_and_evaluates_proactive_refresh_thresholds() {
+        let token = make_test_jwt(r#"{"sub":"u1","iat":1000000,"exp":1100000}"#);
+        let claims = parse_jwt_claims(&token).expect("valid JWT claims");
+        assert_eq!(
+            claims,
+            JwtClaims {
+                exp: 1_100_000,
+                iat: Some(1_000_000),
+            }
+        );
+
+        // Lifetime = 100,000s; 20% = 20,000s (> 7,200s).
+        // Remaining = 50,000s -> no refresh needed.
+        assert!(!token_needs_proactive_refresh(&token, 1_050_000));
+        // Remaining = 20,001s -> no refresh needed.
+        assert!(!token_needs_proactive_refresh(&token, 1_079_999));
+        // Remaining = 20,000s (exact 20%) -> refresh needed.
+        assert!(token_needs_proactive_refresh(&token, 1_080_000));
+        // Already expired -> refresh needed.
+        assert!(token_needs_proactive_refresh(&token, 1_200_000));
+
+        // Token without iat: only the 2h (7200s) rule applies.
+        let no_iat = make_test_jwt(r#"{"exp":100000}"#);
+        assert_eq!(
+            parse_jwt_claims(&no_iat),
+            Some(JwtClaims {
+                exp: 100_000,
+                iat: None,
+            })
+        );
+        assert!(!token_needs_proactive_refresh(&no_iat, 100_000 - 7_201));
+        assert!(token_needs_proactive_refresh(&no_iat, 100_000 - 7_200));
+        assert!(token_needs_proactive_refresh(&no_iat, 100_000 - 60));
+
+        // Short-lived token (e.g. 1h): always <= 2h, so refreshes proactively.
+        let short_lived = make_test_jwt(r#"{"iat":1000,"exp":4600}"#);
+        assert!(token_needs_proactive_refresh(&short_lived, 1_000));
+
+        // Opaque / malformed tokens return None and do not trigger proactive refresh.
+        for invalid in [
+            "",
+            "sandbox-access-token",
+            "only.two",
+            "a.b.c.d",
+            "hdr.!!!.sig",
+            &make_test_jwt(r#"{"sub":"no-exp"}"#),
+        ] {
+            assert_eq!(parse_jwt_claims(invalid), None);
+            assert!(!token_needs_proactive_refresh(invalid, 1_000_000));
+        }
     }
 }

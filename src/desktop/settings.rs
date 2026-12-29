@@ -1,5 +1,6 @@
 use crate::configuration::atomic_write;
 use crate::desktop::paths;
+use crate::ui::i18n::Locale;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
@@ -25,6 +26,8 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
     pub show_claude_desktop: bool,
+    #[serde(default)]
+    pub locale: Option<Locale>,
 }
 
 impl Default for AppSettings {
@@ -39,6 +42,7 @@ impl Default for AppSettings {
             start_minimized_on_autostart: true,
             close_to_tray: true,
             show_claude_desktop: false,
+            locale: None,
         }
     }
 }
@@ -61,7 +65,12 @@ impl AppSettings {
             start_minimized_on_autostart: self.start_minimized_on_autostart,
             close_to_tray: self.close_to_tray,
             show_claude_desktop: self.show_claude_desktop,
+            locale: self.locale,
         }
+    }
+
+    pub fn effective_locale(&self) -> Locale {
+        self.locale.unwrap_or_else(Locale::detect_system)
     }
 
     pub fn is_version_skipped(&self, version: &str) -> bool {
@@ -161,6 +170,7 @@ mod tests {
             start_minimized_on_autostart: false,
             close_to_tray: false,
             show_claude_desktop: true,
+            locale: Some(Locale::EnUs),
         };
         let saved = save_settings_to_dir(dir.path(), &settings).expect("save ok");
         assert_eq!(saved.schema_version, SETTINGS_SCHEMA_VERSION);
@@ -196,6 +206,22 @@ mod tests {
         assert!(loaded.start_minimized_on_autostart);
         assert!(loaded.close_to_tray);
         assert!(!loaded.show_claude_desktop);
+        assert_eq!(loaded.locale, None);
+        assert_eq!(loaded.effective_locale(), Locale::detect_system());
+    }
+
+    #[test]
+    fn explicit_locale_overrides_system_detection_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = AppSettings {
+            locale: Some(Locale::EnUs),
+            ..AppSettings::default()
+        };
+        assert_eq!(settings.effective_locale(), Locale::EnUs);
+        save_settings_to_dir(dir.path(), &settings).expect("save ok");
+        let loaded = load_settings_from_dir(dir.path());
+        assert_eq!(loaded.locale, Some(Locale::EnUs));
+        assert_eq!(loaded.effective_locale(), Locale::EnUs);
     }
 
     #[test]

@@ -12,10 +12,11 @@ use crate::gateway::GATEWAY_ROOT;
 use crate::ui::components::{
     ellipsize_to_width, horizontal_divider, quiet_button, quiet_button_colored, sidebar_nav_item,
 };
+use crate::ui::i18n::Locale;
 use crate::ui::model::{
     AccountPanel, AppModel, ClientNote, ClientOperation, InlineConfirm, WorkspaceRoute,
-    client_index, format_number, format_tier, installer_note, validate_login_inputs,
-    validate_register_inputs, validate_verify_code,
+    client_index, format_number, format_tier_localized, installer_note,
+    validate_login_inputs_localized, validate_register_inputs_localized, validate_verify_code,
 };
 use crate::ui::theme::{self, Metrics, Palette};
 use crate::ui::{
@@ -36,6 +37,7 @@ const AUTO_CHECK_POLL_SECS: u64 = 60;
 
 pub(super) enum UiAction {
     Navigate(WorkspaceRoute),
+    SetLocale(Locale),
     SelectClient(Client),
     ToggleShowClaudeDesktop(bool),
     RefreshStatus,
@@ -70,7 +72,6 @@ pub(super) enum UiAction {
 
     RedeemCdk,
     OpenExternal(String),
-    OpenPurchase(String),
 
     AutoApply(Option<Client>),
     ApplyClientKey {
@@ -166,8 +167,9 @@ impl GatewayApp {
         theme::configure_visuals(&cc.egui_ctx);
         let logo = theme::load_logo_texture(&cc.egui_ctx);
 
+        let initial_locale = hydration.settings.effective_locale();
         let win32_hwnd = tray::extract_win32_hwnd(cc);
-        let tray = SystemTray::new(cc.egui_ctx.clone(), win32_hwnd).ok();
+        let tray = SystemTray::new(cc.egui_ctx.clone(), win32_hwnd, initial_locale).ok();
 
         let (tx, rx) = mpsc::channel();
         let worker = Worker::new(desktop, installed_executable, tx, cc.egui_ctx.clone());
@@ -255,7 +257,11 @@ impl GatewayApp {
     fn request_app_exit(&mut self, ctx: &egui::Context) {
         if self.worker.in_progress() || self.model.busy {
             self.show_window_from_tray(ctx);
-            self.model.global_status = "请等待当前操作完成".into();
+            self.model.global_status = self
+                .model
+                .locale
+                .t("请等待当前操作完成", "Please wait for the current operation to finish")
+                .into();
             self.model.global_status_error = true;
             return;
         }
@@ -510,7 +516,7 @@ impl GatewayApp {
                     let idx = client_index(target);
                     if self.model.notes[idx]
                         .as_ref()
-                        .is_some_and(|n| n.label == "正在处理")
+                        .is_some_and(|n| matches!(n.label.as_str(), "正在处理" | "Working"))
                     {
                         self.model.notes[idx] = None;
                     }
@@ -540,8 +546,9 @@ impl GatewayApp {
                         }
                         if let Some(target) = client {
                             let idx = client_index(target);
+                            let err_label = self.model.locale.t("操作未完成", "Action Failed");
                             self.model.client_key_forms[idx].error = error.clone();
-                            self.model.notes[idx] = Some(ClientNote::error("操作未完成", error));
+                            self.model.notes[idx] = Some(ClientNote::error(err_label, error));
                         } else {
                             self.model.global_status = error;
                             self.model.global_status_error = true;
@@ -569,13 +576,14 @@ impl GatewayApp {
                     self.model.apply_status(status);
                 }
                 let idx = client_index(client);
+                let loc = self.model.locale;
                 match result {
                     Ok(progress) => {
                         let failed = progress.phase == "failed";
                         self.model
                             .apply_installer_progress(client, Some(progress.clone()));
                         if failed {
-                            self.model.global_status = installer_note(&progress).detail;
+                            self.model.global_status = installer_note(&progress, loc).detail;
                             self.model.global_status_error = true;
                         }
                     }
@@ -583,7 +591,7 @@ impl GatewayApp {
                         self.model
                             .apply_installer_progress(client, fallback_progress);
                         let note = ClientNote {
-                            label: "下载未完成".into(),
+                            label: loc.t("下载未完成", "Download Failed").into(),
                             detail: error.clone(),
                             error: true,
                             success: false,
@@ -598,8 +606,13 @@ impl GatewayApp {
 
             AppEvent::InstallerCancelled { client, result } => match result {
                 Ok(true) => {
+                    let msg = self
+                        .model
+                        .locale
+                        .t("正在取消下载", "Cancelling download")
+                        .to_owned();
                     if let Some(progress) = &mut self.model.installs[client_index(client)] {
-                        progress.message = "正在取消下载".into();
+                        progress.message = msg;
                     }
                 }
                 Ok(false) => {}
@@ -625,6 +638,9 @@ impl GatewayApp {
                 autostart,
             } => {
                 self.model.apply_settings_loaded(settings, autostart);
+                if let Some(tray) = &mut self.tray {
+                    tray.set_locale(self.model.locale);
+                }
                 let now = current_unix_secs();
                 if self
                     .model
@@ -728,6 +744,17 @@ impl GatewayApp {
                 }
                 self.maybe_load_cursor_key();
             }
+            UiAction::SetLocale(locale) => {
+                if self.model.locale != locale || self.model.settings.locale != Some(locale) {
+                    self.model.locale = locale;
+                    self.model.settings.locale = Some(locale);
+                    if let Some(tray) = &mut self.tray {
+                        tray.set_locale(locale);
+                    }
+                    self.worker
+                        .dispatch(WorkerCommand::SaveSettings(self.model.settings.clone()));
+                }
+            }
             UiAction::SelectClient(client) => {
                 self.model.select_client(client);
                 self.maybe_load_cursor_key();
@@ -788,7 +815,12 @@ impl GatewayApp {
                 if self.model.busy || self.model.account_loading {
                     return;
                 }
-                match validate_register_inputs(&email, &password, terms_accepted) {
+                match validate_register_inputs_localized(
+                    &email,
+                    &password,
+                    terms_accepted,
+                    self.model.locale,
+                ) {
                     Ok((email, password)) => {
                         let _ = self.next_account_epoch();
                         self.model.account_form.clear_notices();
@@ -810,7 +842,14 @@ impl GatewayApp {
                     Ok(code) => {
                         let email = self.model.pending_verify_email.trim().to_owned();
                         if email.is_empty() {
-                            self.model.account_form.error = "缺少待验证邮箱，请返回重试".into();
+                            self.model.account_form.error = self
+                                .model
+                                .locale
+                                .t(
+                                    "缺少待验证邮箱，请返回重试",
+                                    "Missing verification email. Please go back and try again.",
+                                )
+                                .into();
                             return;
                         }
                         let _ = self.next_account_epoch();
@@ -839,7 +878,7 @@ impl GatewayApp {
                 if self.model.busy || self.model.account_loading {
                     return;
                 }
-                match validate_login_inputs(&email, &password) {
+                match validate_login_inputs_localized(&email, &password, self.model.locale) {
                     Ok((email, password)) => {
                         let _ = self.next_account_epoch();
                         self.model.account_form.clear_notices();
@@ -871,10 +910,6 @@ impl GatewayApp {
             }
             UiAction::OpenExternal(url) => {
                 self.worker.dispatch(WorkerCommand::OpenAccountLink { url });
-            }
-            UiAction::OpenPurchase(url) => {
-                self.worker
-                    .dispatch(WorkerCommand::OpenPurchaseLink { url });
             }
 
             UiAction::AutoApply(client) => {
@@ -956,7 +991,11 @@ impl GatewayApp {
                 self.start_update_download(update);
             }
             UiAction::CancelUpdateDownload => {
-                self.model.update_status = "正在取消下载…".into();
+                self.model.update_status = self
+                    .model
+                    .locale
+                    .t("正在取消下载…", "Cancelling download…")
+                    .into();
                 self.model.update_status_error = false;
                 self.worker.dispatch(WorkerCommand::CancelUpdateDownload);
             }
@@ -997,9 +1036,15 @@ impl GatewayApp {
                 ctx.copy_text(text);
                 self.clipboard_clear_deadline =
                     Some(Instant::now() + Duration::from_secs(CLIPBOARD_SECRET_TTL_SECS));
-                self.model.global_status = format!(
-                    "已复制 API Key，{CLIPBOARD_SECRET_TTL_SECS} 秒后将自动清空剪贴板"
-                );
+                self.model.global_status = if self.model.locale.is_en() {
+                    format!(
+                        "API key copied; clipboard will clear in {CLIPBOARD_SECRET_TTL_SECS}s"
+                    )
+                } else {
+                    format!(
+                        "已复制 API Key，{CLIPBOARD_SECRET_TTL_SECS} 秒后将自动清空剪贴板"
+                    )
+                };
                 self.model.global_status_error = false;
                 ctx.request_repaint_after(Duration::from_secs(1));
             }
@@ -1044,7 +1089,14 @@ impl GatewayApp {
             if now >= deadline {
                 ctx.copy_text(String::new());
                 self.clipboard_clear_deadline = None;
-                self.model.global_status = "剪贴板中的 API Key 已自动清空".into();
+                self.model.global_status = self
+                    .model
+                    .locale
+                    .t(
+                        "剪贴板中的 API Key 已自动清空",
+                        "API key cleared from clipboard",
+                    )
+                    .into();
                 self.model.global_status_error = false;
             } else {
                 let left = deadline.saturating_duration_since(now);
@@ -1121,11 +1173,16 @@ impl GatewayApp {
             return;
         }
         self.model.busy = true;
+        let msg = self
+            .model
+            .locale
+            .t("正在申请下载授权", "Requesting download authorization")
+            .to_owned();
         self.model.apply_installer_progress(
             client,
             Some(InstallProgress {
                 phase: "authorizing".into(),
-                message: "正在申请下载授权".into(),
+                message: msg,
                 received: 0,
                 total: None,
             }),
@@ -1140,6 +1197,7 @@ impl GatewayApp {
         }
         let _ = self.next_account_epoch();
         self.model.busy = true;
+        let working_label = self.model.locale.t("正在处理", "Working");
         let targets: Vec<Client> = match client {
             Some(target) => vec![target],
             None => self
@@ -1153,7 +1211,7 @@ impl GatewayApp {
         for &target in &targets {
             let idx = client_index(target);
             self.model.client_key_forms[idx].error.clear();
-            self.model.notes[idx] = Some(ClientNote::info("正在处理", ""));
+            self.model.notes[idx] = Some(ClientNote::info(working_label, ""));
         }
         self.pending_auto_apply_clients = targets;
         self.worker.dispatch(WorkerCommand::AutoApply { client });
@@ -1213,42 +1271,46 @@ impl GatewayApp {
 
     fn quota_badge_text(&self) -> Option<(String, bool)> {
         let s = &self.model.account;
+        let loc = self.model.locale;
         if !s.signed_in {
             return None;
         }
         if !s.degraded && s.workspace_mode == "trial" {
             if s.trial_exhausted || s.trial_remaining_tokens == 0 {
-                return Some(("额度已用完".into(), true));
+                return Some((loc.t("额度已用完", "Quota Exhausted").into(), true));
             }
-            return Some((
-                format!("余 {} Token", format_number(s.trial_remaining_tokens)),
-                false,
-            ));
+            let text = if loc.is_en() {
+                format!("{} left", format_number(s.trial_remaining_tokens))
+            } else {
+                format!("余 {} Token", format_number(s.trial_remaining_tokens))
+            };
+            return Some((text, false));
         }
         if !s.degraded && s.workspace_mode == "setup_required" {
-            return Some(("待激活".into(), true));
+            return Some((loc.t("待激活", "Inactive").into(), true));
         }
         let label = s
             .subscription_plan_name
             .as_deref()
             .filter(|v| !v.trim().is_empty())
             .map(str::to_owned)
-            .unwrap_or_else(|| format_tier(s.tier.as_deref()));
+            .unwrap_or_else(|| format_tier_localized(s.tier.as_deref(), loc));
         Some((label, false))
     }
 
-    fn render_top_bar(&mut self, ctx: &egui::Context) {
+    fn render_top_bar(&mut self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
+        let loc = self.model.locale;
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let ready_version = self.model.ready_update_version().map(str::to_owned);
         let is_installing_update =
             matches!(self.model.update_state, UpdateUiState::Installing { .. });
         let can_close = !self.model.busy;
         let close_tip = if self.model.settings.close_to_tray && self.tray.is_some() {
-            "最小化到托盘"
+            loc.t("最小化到托盘", "Minimize to tray")
         } else {
-            "关闭"
+            loc.t("关闭", "Close")
         };
-        let mut control_rects: Vec<Rect> = Vec::with_capacity(12);
+        let mut control_rects: Vec<Rect> = Vec::with_capacity(14);
 
         let top_panel_resp = TopBottomPanel::top("top_bar")
             .exact_height(Metrics::HEADER_HEIGHT)
@@ -1324,7 +1386,11 @@ impl GatewayApp {
                         }
 
                         // Maximize / Restore
-                        let max_tip = if is_maximized { "还原" } else { "最大化" };
+                        let max_tip = if is_maximized {
+                            loc.t("还原", "Restore")
+                        } else {
+                            loc.t("最大化", "Maximize")
+                        };
                         let max_resp = ui
                             .scope(|ui| {
                                 let w = &mut ui.visuals_mut().widgets;
@@ -1368,7 +1434,7 @@ impl GatewayApp {
                                 )
                             })
                             .inner
-                            .on_hover_text("最小化");
+                            .on_hover_text(loc.t("最小化", "Minimize"));
                         control_rects.push(min_resp.rect);
                         if min_resp.clicked() {
                             ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
@@ -1381,7 +1447,7 @@ impl GatewayApp {
                             Stroke::new(1.0_f32, Palette::DIVIDER),
                         );
 
-                        // Quick-Update Action Button (next to 控制台 ↗)
+                        // Quick-Update Action Button
                         if is_installing_update {
                             let pill_resp = ui
                                 .add_enabled_ui(false, |ui| {
@@ -1395,7 +1461,7 @@ impl GatewayApp {
                                             Stroke::new(1.0_f32, Color32::WHITE);
                                         ui.add(
                                             Button::new(
-                                                RichText::new("正在安装…")
+                                                RichText::new(loc.t("正在安装…", "Installing…"))
                                                     .size(11.5)
                                                     .strong()
                                                     .color(Color32::WHITE),
@@ -1409,6 +1475,16 @@ impl GatewayApp {
                                 .inner;
                             control_rects.push(pill_resp.rect);
                         } else if let Some(ver) = &ready_version {
+                            let update_btn_text = if loc.is_en() {
+                                format!("↑ Update v{ver}")
+                            } else {
+                                format!("↑ 更新 v{ver}")
+                            };
+                            let update_tip = if loc.is_en() {
+                                format!("v{ver} downloaded and verified. Click to install & restart.")
+                            } else {
+                                format!("v{ver} 已下载并校验完成，点击立即安装并重启")
+                            };
                             let btn_resp = ui
                                 .add_enabled_ui(!self.model.busy, |ui| {
                                     ui.scope(|ui| {
@@ -1433,7 +1509,7 @@ impl GatewayApp {
                                             Stroke::new(1.0_f32, Color32::WHITE);
                                         ui.add(
                                             Button::new(
-                                                RichText::new(format!("↑ 更新 v{ver}"))
+                                                RichText::new(update_btn_text)
                                                     .size(11.5)
                                                     .strong()
                                                     .color(Color32::WHITE),
@@ -1445,16 +1521,44 @@ impl GatewayApp {
                                     .inner
                                 })
                                 .inner
-                                .on_hover_text(format!(
-                                    "v{ver} 已下载并校验完成，点击立即安装并重启"
-                                ));
+                                .on_hover_text(update_tip);
                             control_rects.push(btn_resp.rect);
                             if btn_resp.clicked() {
                                 self.start_apply_staged_update(ver.clone());
                             }
                         }
 
-                        let console_resp = quiet_button(ui, "控制台 ↗", 12.0);
+                        // Compact EN / 中 Language Toggle Button (registered in control_rects!)
+                        let lang_resp = ui
+                            .scope(|ui| {
+                                let w = &mut ui.visuals_mut().widgets;
+                                w.inactive.weak_bg_fill = Palette::SURFACE_2;
+                                w.inactive.bg_fill = Palette::SURFACE_2;
+                                w.inactive.bg_stroke = Stroke::new(1.0_f32, Palette::BORDER);
+                                w.inactive.fg_stroke = Stroke::new(1.0_f32, Palette::INK_SUB);
+                                w.hovered.weak_bg_fill = Palette::ACCENT_SOFT;
+                                w.hovered.bg_fill = Palette::ACCENT_SOFT;
+                                w.hovered.bg_stroke = Stroke::new(1.0_f32, Palette::ACCENT_BORDER);
+                                w.hovered.fg_stroke = Stroke::new(1.0_f32, Palette::ACCENT_INK);
+                                ui.add(
+                                    Button::new(
+                                        RichText::new(loc.short_toggle_label())
+                                            .size(11.5)
+                                            .strong()
+                                            .color(Palette::INK_SUB),
+                                    )
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(vec2(30.0, 24.0)),
+                                )
+                            })
+                            .inner
+                            .on_hover_text(loc.t("Switch to English", "切换为简体中文"));
+                        control_rects.push(lang_resp.rect);
+                        if lang_resp.clicked() {
+                            actions.push(UiAction::SetLocale(loc.toggle()));
+                        }
+
+                        let console_resp = quiet_button(ui, loc.t("控制台 ↗", "Console ↗"), 12.0);
                         control_rects.push(console_resp.rect);
                         if console_resp.clicked() {
                             let url = self.model.console_url();
@@ -1488,7 +1592,10 @@ impl GatewayApp {
                                     )
                                 })
                                 .inner
-                                .on_hover_text("查看套餐额度或兑换 CDK");
+                                .on_hover_text(loc.t(
+                                    "查看套餐额度或兑换 CDK",
+                                    "View plan quota or redeem a CDK",
+                                ));
                             control_rects.push(resp.rect);
                             if resp.clicked() {
                                 self.model.navigate_to(WorkspaceRoute::PlanCdk);
@@ -1521,6 +1628,7 @@ impl GatewayApp {
     }
 
     fn render_sidebar(&mut self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
+        let loc = self.model.locale;
         let configured_cnt = self.model.configured_primary_count();
         let clients_badge = format!("{configured_cnt}/4");
         let active_dl = self.model.active_installer_download_count();
@@ -1558,7 +1666,7 @@ impl GatewayApp {
 
                     if sidebar_nav_item(
                         ui,
-                        "客户端",
+                        loc.t("客户端", "Clients"),
                         active_route == WorkspaceRoute::Clients,
                         Some((&clients_badge, false)),
                     )
@@ -1568,13 +1676,13 @@ impl GatewayApp {
                     }
 
                     let dl_badge = if active_dl > 0 {
-                        Some(("下载中", false))
+                        Some((loc.t("下载中", "Active"), false))
                     } else {
                         None
                     };
                     if sidebar_nav_item(
                         ui,
-                        "下载",
+                        loc.t("下载", "Downloads"),
                         active_route == WorkspaceRoute::Installers,
                         dl_badge,
                     )
@@ -1587,13 +1695,20 @@ impl GatewayApp {
                         let s = &self.model.account;
                         let exhausted = s.trial_exhausted
                             || (s.trial_provisioned && s.trial_remaining_tokens == 0);
-                        Some((if exhausted { "需续费" } else { "待激活" }, true))
+                        Some((
+                            if exhausted {
+                                loc.t("需续费", "Renew")
+                            } else {
+                                loc.t("待激活", "Inactive")
+                            },
+                            true,
+                        ))
                     } else {
                         None
                     };
                     if sidebar_nav_item(
                         ui,
-                        "套餐",
+                        loc.t("套餐", "Plan & CDK"),
                         active_route == WorkspaceRoute::PlanCdk,
                         plan_badge,
                     )
@@ -1604,7 +1719,7 @@ impl GatewayApp {
 
                     if sidebar_nav_item(
                         ui,
-                        "诊断",
+                        loc.t("诊断", "Diagnostics"),
                         active_route == WorkspaceRoute::Diagnostics,
                         None,
                     )
@@ -1618,15 +1733,15 @@ impl GatewayApp {
                     ui.add_space(6.0);
 
                     let settings_badge = if self.model.ready_update_version().is_some() {
-                        Some(("新版本", false))
+                        Some((loc.t("新版本", "Ready"), false))
                     } else if update_notice {
-                        Some(("可更新", false))
+                        Some((loc.t("可更新", "Update"), false))
                     } else {
                         None
                     };
                     if sidebar_nav_item(
                         ui,
-                        "设置",
+                        loc.t("设置", "Settings"),
                         active_route == WorkspaceRoute::Settings,
                         settings_badge,
                     )
@@ -1661,7 +1776,7 @@ impl GatewayApp {
                                     .as_deref()
                                     .filter(|v| !v.trim().is_empty())
                                     .or(s.tenant_name.as_deref())
-                                    .unwrap_or("已登录");
+                                    .unwrap_or(loc.t("已登录", "Signed In"));
                                 let display = ellipsize_to_width(
                                     ui,
                                     label,
@@ -1675,20 +1790,20 @@ impl GatewayApp {
                                         .color(Palette::INK),
                                 );
                                 let sub = if s.degraded {
-                                    "基础模式".to_owned()
+                                    loc.t("基础模式", "Basic Mode").to_owned()
                                 } else {
-                                    format_tier(s.tier.as_deref())
+                                    format_tier_localized(s.tier.as_deref(), loc)
                                 };
                                 ui.label(RichText::new(sub).size(11.0).color(Palette::MUTED));
                             } else {
                                 ui.label(
-                                    RichText::new("登录账号")
+                                    RichText::new(loc.t("登录账号", "Sign In"))
                                         .size(12.5)
                                         .strong()
                                         .color(Palette::ACCENT_INK),
                                 );
                                 ui.label(
-                                    RichText::new("同步配置与套餐")
+                                    RichText::new(loc.t("同步配置与套餐", "Sync plan & keys"))
                                         .size(11.0)
                                         .color(Palette::MUTED),
                                 );
@@ -1716,6 +1831,7 @@ impl GatewayApp {
     }
 
     fn render_status_bar(&self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
+        let loc = self.model.locale;
         let refresh_label = self.model.format_last_refresh_label(current_unix_secs());
         let is_refreshing = self.worker.is_auto_refreshing();
 
@@ -1740,7 +1856,7 @@ impl GatewayApp {
                             11.5,
                             Palette::MUTED,
                         )
-                        .on_hover_text("前往设置查看更新");
+                        .on_hover_text(loc.t("前往设置查看更新", "Open Settings to check updates"));
                         if ver_resp.clicked() {
                             actions.push(UiAction::Navigate(WorkspaceRoute::Settings));
                         }
@@ -1751,13 +1867,20 @@ impl GatewayApp {
                         .add_enabled_ui(!self.model.busy && !is_refreshing, |ui| {
                             quiet_button_colored(
                                 ui,
-                                if is_refreshing { "检测中…" } else { "刷新" },
+                                if is_refreshing {
+                                    loc.t("检测中…", "Checking…")
+                                } else {
+                                    loc.t("刷新", "Refresh")
+                                },
                                 11.5,
                                 Palette::ACCENT_INK,
                             )
                         })
                         .inner
-                        .on_hover_text("立即检测本机客户端与账号状态");
+                        .on_hover_text(loc.t(
+                            "立即检测本机客户端与账号状态",
+                            "Refresh local clients and account status",
+                        ));
                     if refresh_btn.clicked() {
                         actions.push(UiAction::TriggerAutoRefresh);
                     }
@@ -1803,7 +1926,7 @@ impl GatewayApp {
                                     .inner_margin(Margin::symmetric(7, 1))
                                     .show(ui, |ui| {
                                         ui.label(
-                                            RichText::new("沙盒模式")
+                                            RichText::new(loc.t("沙盒模式", "Sandbox"))
                                                 .size(11.0)
                                                 .strong()
                                                 .color(Palette::WARN_INK),
@@ -1827,8 +1950,13 @@ impl GatewayApp {
                                 )
                                 .on_hover_text(&self.model.global_status);
                             } else {
+                                let node_label = if loc.is_en() {
+                                    format!("Gateway {GATEWAY_ROOT}")
+                                } else {
+                                    format!("节点 {GATEWAY_ROOT}")
+                                };
                                 ui.label(
-                                    RichText::new(format!("节点 {GATEWAY_ROOT}"))
+                                    RichText::new(node_label)
                                         .size(11.5)
                                         .color(Palette::MUTED),
                                 );
@@ -1919,14 +2047,28 @@ impl eframe::App for GatewayApp {
         {
             if matches!(self.model.update_state, UpdateUiState::Installing { .. }) {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                self.model.global_status = "正在启动更新安装程序，请稍候".into();
+                self.model.global_status = self
+                    .model
+                    .locale
+                    .t(
+                        "正在启动更新安装程序，请稍候",
+                        "Starting update installer, please wait…",
+                    )
+                    .into();
                 self.model.global_status_error = false;
             } else if self.model.settings.close_to_tray && self.tray.is_some() {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.hide_window_to_tray(ctx);
             } else if self.worker.in_progress() || self.model.busy {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                self.model.global_status = "请等待当前操作完成".into();
+                self.model.global_status = self
+                    .model
+                    .locale
+                    .t(
+                        "请等待当前操作完成",
+                        "Please wait for the current operation to finish",
+                    )
+                    .into();
                 self.model.global_status_error = true;
             } else {
                 if self.worker.is_update_downloading() {
@@ -1939,7 +2081,7 @@ impl eframe::App for GatewayApp {
         self.tick_timers(ctx);
 
         let mut actions: Vec<UiAction> = Vec::new();
-        self.render_top_bar(ctx);
+        self.render_top_bar(ctx, &mut actions);
         self.render_status_bar(ctx, &mut actions);
         self.render_sidebar(ctx, &mut actions);
 

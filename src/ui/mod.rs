@@ -1,3 +1,4 @@
+pub mod i18n;
 pub mod model;
 #[cfg(feature = "desktop")]
 pub mod theme;

@@ -5,7 +5,7 @@
 ))]
 use crate::account::LiveAccountService;
 #[cfg(feature = "desktop")]
-use crate::account::{validate_external_url, validate_purchase_url};
+use crate::account::validate_external_url;
 use crate::account::{
     AccountSummary, AutoApplyOutcome, LoginResponse, RedeemOutcome, RegisterResponse,
     ResendResponse, SandboxAccountService,
@@ -75,12 +75,6 @@ pub fn open_account_link(url: &str) -> Result<(), String> {
     open::that_detached(valid).map_err(|_| "无法打开链接".into())
 }
 
-#[cfg(feature = "desktop")]
-pub fn open_purchase_link(url: &str) -> Result<(), String> {
-    let valid = validate_purchase_url(url)?;
-    open::that_detached(valid).map_err(|_| "无法打开购买链接".into())
-}
-
 impl AccountRuntime {
     pub fn new() -> Self {
         Self::default()
@@ -89,6 +83,11 @@ impl AccountRuntime {
     pub fn summary(&self, desktop: &Arc<Mutex<Desktop>>) -> Result<AccountSummary, String> {
         let sandbox = is_sandbox(desktop)?;
         dispatch!(self, sandbox, summary())
+    }
+
+    pub fn refresh_if_expiring_soon(&self, desktop: &Arc<Mutex<Desktop>>) -> Result<bool, String> {
+        let sandbox = is_sandbox(desktop)?;
+        dispatch!(self, sandbox, refresh_if_expiring_soon())
     }
 
     pub fn register(
@@ -236,11 +235,6 @@ impl AccountRuntime {
     #[cfg(feature = "desktop")]
     pub fn open_account_link(url: &str) -> Result<(), String> {
         open_account_link(url)
-    }
-
-    #[cfg(feature = "desktop")]
-    pub fn open_purchase_link(url: &str) -> Result<(), String> {
-        open_purchase_link(url)
     }
 }
 

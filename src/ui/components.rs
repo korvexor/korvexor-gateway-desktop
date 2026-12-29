@@ -1,3 +1,4 @@
+use crate::ui::i18n::Locale;
 use crate::ui::model::BadgeTone;
 use crate::ui::theme::{Metrics, Palette};
 use egui::{
@@ -394,6 +395,7 @@ pub fn inline_confirm_strip(
     detail: &str,
     confirm_label: &str,
     enabled: bool,
+    locale: Locale,
 ) -> (bool, bool) {
     let mut confirmed = false;
     let mut cancelled = false;
@@ -436,7 +438,12 @@ pub fn inline_confirm_strip(
                     }
                     if ui
                         .add_enabled_ui(enabled, |ui| {
-                            secondary_button(ui, "取消", Some(vec2(0.0, 28.0)), 12.5)
+                            secondary_button(
+                                ui,
+                                locale.t("取消", "Cancel"),
+                                Some(vec2(0.0, 28.0)),
+                                12.5,
+                            )
                         })
                         .inner
                         .clicked()
@@ -482,9 +489,9 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-pub fn format_relative_check_time(checked_at_unix: u64) -> String {
+pub fn format_relative_check_time(checked_at_unix: u64, locale: Locale) -> String {
     if checked_at_unix == 0 {
-        return "尚未检查".into();
+        return locale.t("尚未检查", "Never").into();
     }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -492,13 +499,28 @@ pub fn format_relative_check_time(checked_at_unix: u64) -> String {
         .unwrap_or(0);
     let diff = now.saturating_sub(checked_at_unix);
     if diff < 60 {
-        "刚刚".into()
+        locale.t("刚刚", "Just now").into()
     } else if diff < 3600 {
-        format!("{} 分钟前", diff / 60)
+        let mins = diff / 60;
+        if locale.is_en() {
+            format!("{mins}m ago")
+        } else {
+            format!("{mins} 分钟前")
+        }
     } else if diff < 86400 {
-        format!("{} 小时前", diff / 3600)
+        let hrs = diff / 3600;
+        if locale.is_en() {
+            format!("{hrs}h ago")
+        } else {
+            format!("{hrs} 小时前")
+        }
     } else {
-        format!("{} 天前", diff / 86400)
+        let days = diff / 86400;
+        if locale.is_en() {
+            format!("{days}d ago")
+        } else {
+            format!("{days} 天前")
+        }
     }
 }
 
@@ -683,26 +705,31 @@ pub fn copyable_value_box(
     copy_label: &str,
     copied: bool,
     enabled: bool,
+    locale: Locale,
 ) -> bool {
     let mut clicked = false;
     Frame::new()
         .fill(Palette::CODE_BG)
         .stroke(Stroke::new(1.0_f32, Palette::CODE_BORDER))
         .corner_radius(CornerRadius::same(7))
-        .inner_margin(Margin::symmetric(10, 6))
+        .inner_margin(Margin::symmetric(10, 5))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.allocate_ui_with_layout(
-                vec2(ui.available_width(), 28.0),
+                vec2(ui.available_width(), 26.0),
                 Layout::right_to_left(Align::Center),
                 |ui| {
-                    let btn_text = if copied { "✓ 已复制" } else { copy_label };
+                    let btn_text = if copied {
+                        locale.t("✓ 已复制", "✓ Copied")
+                    } else {
+                        copy_label
+                    };
                     let resp = ui
                         .add_enabled_ui(enabled, |ui| {
                             if copied {
-                                accent_soft_button(ui, btn_text, Some(vec2(72.0, 26.0)), 12.0)
+                                accent_soft_button(ui, btn_text, Some(vec2(72.0, 24.0)), 11.5)
                             } else {
-                                secondary_button(ui, btn_text, Some(vec2(72.0, 26.0)), 12.0)
+                                secondary_button(ui, btn_text, Some(vec2(64.0, 24.0)), 11.5)
                             }
                         })
                         .inner;
@@ -712,14 +739,14 @@ pub fn copyable_value_box(
                     ui.add_space(6.0);
                     let left_w = ui.available_width().max(40.0);
                     ui.allocate_ui_with_layout(
-                        vec2(left_w, 24.0),
+                        vec2(left_w, 22.0),
                         Layout::left_to_right(Align::Center),
                         |ui| {
                             ui.add(
                                 Label::new(
                                     RichText::new(display_text)
                                         .monospace()
-                                        .size(12.5)
+                                        .size(12.0)
                                         .color(Palette::INK),
                                 )
                                 .truncate(),
@@ -757,13 +784,6 @@ pub fn ellipsize_to_width(ui: &Ui, text: &str, font_id: FontId, max_width: f32) 
         out.push('…');
         out
     })
-}
-
-pub fn extract_url_host(raw: &str) -> String {
-    url::Url::parse(raw)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_owned))
-        .unwrap_or_else(|| raw.to_owned())
 }
 
 pub fn format_date_short(raw: &str) -> String {

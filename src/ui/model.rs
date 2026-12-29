@@ -1,7 +1,7 @@
 use crate::account::{
-    AccountSummary, AutoApplyOutcome, CdkStoreItem, LoginResponse, RedeemOutcome,
-    RegisterResponse, ResendResponse, format_redeem_warning, validate_cdk_code, validate_email,
-    validate_password, validate_verify_code as account_validate_verify_code,
+    AccountSummary, AutoApplyOutcome, LoginResponse, RedeemOutcome, RegisterResponse,
+    ResendResponse, format_redeem_warning, validate_cdk_code, validate_email, validate_password,
+    validate_verify_code as account_validate_verify_code,
 };
 use crate::configuration::cursor::{CursorSetupGuide, default_cursor_setup_guide};
 use crate::desktop::autostart::AutostartStatus;
@@ -9,6 +9,7 @@ use crate::desktop::installer_jobs::InstallProgress;
 use crate::desktop::settings::AppSettings;
 use crate::desktop::updater::{PendingUpdate, StagedUpdate, UpdateCheckOutcome, UpdateUiState};
 use crate::desktop::{Action, Client, ClientState, Status};
+use crate::ui::i18n::Locale;
 use std::fmt;
 
 pub const CONSOLE_URL: &str = crate::account::CONSOLE_ROOT;
@@ -53,8 +54,12 @@ pub fn client_protocol_label(client: Client) -> &'static str {
     }
 }
 
-pub fn client_config_mode_label(automatic: bool) -> &'static str {
-    if automatic { "自动配置" } else { "手动复制" }
+pub fn client_config_mode_label(automatic: bool, locale: Locale) -> &'static str {
+    if automatic {
+        locale.t("自动配置", "Auto Config")
+    } else {
+        locale.t("手动复制", "Manual Copy")
+    }
 }
 
 pub fn format_number(value: u64) -> String {
@@ -91,18 +96,30 @@ pub fn format_percent(value: f64) -> String {
     format!("{value:.0}")
 }
 
-pub fn format_tier(tier: Option<&str>) -> String {
+pub fn format_tier_localized(tier: Option<&str>, locale: Locale) -> String {
     let raw = tier.unwrap_or("").trim();
     if raw.is_empty() {
         return "Korvexor".into();
     }
     match raw.to_ascii_lowercase().as_str() {
-        "free" | "free_default" | "gateway_free_default" => "待激活".into(),
-        "trial" | "trial_7d" | "gateway_trial_7d" => "7天体验卡".into(),
-        "byok" | "byok_30d" | "gateway_byok_30d" => "自有 Key 版".into(),
-        "starter" | "starter_30d" | "gateway_starter_30d" => "轻量托管版".into(),
-        "standard" | "std_monthly" | "gateway_std_monthly" | "pro" => "进阶托管版".into(),
-        "enterprise" | "ent_monthly" | "gateway_ent_monthly" => "企业定制".into(),
+        "free" | "free_default" | "gateway_free_default" => {
+            locale.t("待激活", "Inactive").into()
+        }
+        "trial" | "trial_7d" | "gateway_trial_7d" => {
+            locale.t("7天体验卡", "7-Day Trial").into()
+        }
+        "byok" | "byok_30d" | "gateway_byok_30d" => {
+            locale.t("自有 Key 版", "BYOK Plan").into()
+        }
+        "starter" | "starter_30d" | "gateway_starter_30d" => {
+            locale.t("轻量托管版", "Starter Managed").into()
+        }
+        "standard" | "std_monthly" | "gateway_std_monthly" | "pro" => {
+            locale.t("进阶托管版", "Pro Managed").into()
+        }
+        "enterprise" | "ent_monthly" | "gateway_ent_monthly" => {
+            locale.t("企业定制", "Enterprise").into()
+        }
         _ => {
             let mut chars = raw.chars();
             match chars.next() {
@@ -117,29 +134,56 @@ pub fn format_tier(tier: Option<&str>) -> String {
     }
 }
 
+pub fn format_tier(tier: Option<&str>) -> String {
+    format_tier_localized(tier, Locale::ZhCn)
+}
+
+pub fn validate_register_inputs_localized(
+    email: &str,
+    password: &str,
+    terms_accepted: bool,
+    locale: Locale,
+) -> Result<(String, String), String> {
+    let email = validate_email(email)?;
+    let password = validate_password(password)?;
+    if !terms_accepted {
+        return Err(locale
+            .t(
+                "请先阅读并同意《服务条款》和《隐私政策》",
+                "Please read and agree to the Terms of Service and Privacy Policy first.",
+            )
+            .into());
+    }
+    Ok((email, password.to_owned()))
+}
+
 pub fn validate_register_inputs(
     email: &str,
     password: &str,
     terms_accepted: bool,
 ) -> Result<(String, String), String> {
-    let email = validate_email(email)?;
-    let password = validate_password(password)?;
-    if !terms_accepted {
-        return Err("请先阅读并同意《服务条款》和《隐私政策》".into());
-    }
-    Ok((email, password.to_owned()))
+    validate_register_inputs_localized(email, password, terms_accepted, Locale::ZhCn)
 }
 
 pub fn validate_verify_code(code: &str) -> Result<String, String> {
     account_validate_verify_code(code)
 }
 
-pub fn validate_login_inputs(email: &str, password: &str) -> Result<(String, String), String> {
+pub fn validate_login_inputs_localized(
+    email: &str,
+    password: &str,
+    locale: Locale,
+) -> Result<(String, String), String> {
     let email = validate_email(email)?;
     if password.is_empty() {
-        return Err("请输入密码".into());
+        return Err(locale.t("请输入密码", "Please enter your password.").into());
     }
     Ok((email, password.to_owned()))
+}
+
+#[allow(dead_code)]
+pub fn validate_login_inputs(email: &str, password: &str) -> Result<(String, String), String> {
+    validate_login_inputs_localized(email, password, Locale::ZhCn)
 }
 
 pub fn initial_client_state(client: Client) -> ClientState {
@@ -181,35 +225,38 @@ pub enum ClientOperation {
 }
 
 impl ClientOperation {
-    pub fn default_success_label(self) -> &'static str {
+    pub fn default_success_label(self, locale: Locale) -> &'static str {
         match self {
-            Self::Apply => "配置已保存",
-            Self::TestInference => "连接正常",
-            Self::Restart => "应用已重启",
-            Self::Restore => "配置已恢复",
-            Self::ConfirmImport => "已确认导入",
-            Self::ConfirmRestore => "已确认恢复",
+            Self::Apply => locale.t("配置已保存", "Saved"),
+            Self::TestInference => locale.t("连接正常", "Connected"),
+            Self::Restart => locale.t("应用已重启", "Restarted"),
+            Self::Restore => locale.t("配置已恢复", "Restored"),
+            Self::ConfirmImport => locale.t("已确认导入", "Import Confirmed"),
+            Self::ConfirmRestore => locale.t("已确认恢复", "Restore Confirmed"),
         }
     }
 
-    pub fn in_progress_label(self) -> &'static str {
+    pub fn in_progress_label(self, locale: Locale) -> &'static str {
         match self {
-            Self::TestInference => "正在测试",
-            _ => "正在处理",
+            Self::TestInference => locale.t("正在测试", "Testing"),
+            _ => locale.t("正在处理", "Working"),
         }
     }
 
-    pub fn in_progress_detail(self) -> &'static str {
+    pub fn in_progress_detail(self, locale: Locale) -> &'static str {
         match self {
-            Self::TestInference => "正在向 Gateway 发送推理探测请求…",
+            Self::TestInference => locale.t(
+                "正在向 Gateway 发送推理探测请求…",
+                "Sending inference probe to Gateway…",
+            ),
             _ => "",
         }
     }
 
-    pub fn error_label(self) -> &'static str {
+    pub fn error_label(self, locale: Locale) -> &'static str {
         match self {
-            Self::TestInference => "连接异常",
-            _ => "操作未完成",
+            Self::TestInference => locale.t("连接异常", "Connection Error"),
+            _ => locale.t("操作未完成", "Action Failed"),
         }
     }
 }
@@ -262,18 +309,18 @@ pub fn clamped_percent(done: u64, total: u64) -> u8 {
     ((done as u128 * 100) / (total as u128)).min(100) as u8
 }
 
-pub fn installer_note(install: &InstallProgress) -> ClientNote {
+pub fn installer_note(install: &InstallProgress, locale: Locale) -> ClientNote {
     let failed = install.phase == "failed";
     let label = if failed {
-        "下载未完成".to_string()
+        locale.t("下载未完成", "Download Failed").to_string()
     } else {
         let base = match install.phase.as_str() {
-            "authorizing" => "准备下载",
-            "downloading" => "正在下载",
-            "verifying" => "校验文件",
-            "ready" => "下载完成",
-            "cancelled" => "已取消",
-            _ => "安装信息",
+            "authorizing" => locale.t("准备下载", "Preparing"),
+            "downloading" => locale.t("正在下载", "Downloading"),
+            "verifying" => locale.t("校验文件", "Verifying"),
+            "ready" => locale.t("下载完成", "Ready"),
+            "cancelled" => locale.t("已取消", "Cancelled"),
+            _ => locale.t("安装信息", "Installer"),
         };
         if install.phase == "downloading"
             && let Some(total) = install.total
@@ -587,6 +634,7 @@ pub struct DiagnosticEntry {
 
 pub struct AppModel {
     pub sandbox: bool,
+    pub locale: Locale,
     pub app_version: String,
     pub data_dir_display: String,
     pub status_loaded: bool,
@@ -634,6 +682,7 @@ impl Default for AppModel {
     fn default() -> Self {
         Self {
             sandbox: false,
+            locale: Locale::ZhCn,
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             data_dir_display: String::new(),
             status_loaded: false,
@@ -727,18 +776,6 @@ impl AppModel {
         first_non_empty(&[&self.account.redeem_url], REDEEM_URL)
     }
 
-    pub fn cdk_purchase_url(&self) -> Option<&str> {
-        self.account
-            .cdk_purchase_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    }
-
-    pub fn cdk_store_items(&self) -> &[CdkStoreItem] {
-        &self.account.cdk_store_items
-    }
-
     pub fn any_client_configured(&self) -> bool {
         self.clients.iter().any(|c| {
             c.configured
@@ -759,6 +796,7 @@ impl AppModel {
     ) {
         self.sandbox = sandbox;
         self.settings = settings.normalized();
+        self.locale = self.settings.effective_locale();
         self.settings_loaded = true;
         self.autostart_status = autostart;
         self.data_dir_display = data_dir_display;
@@ -986,11 +1024,12 @@ impl AppModel {
     }
 
     pub fn record_diagnostic_result(&mut self, client: Client, result: Result<Action, String>) {
+        let loc = self.locale;
         let entry = match result {
             Ok(action) => DiagnosticEntry {
                 client,
                 ok: true,
-                status_label: "连接正常".into(),
+                status_label: loc.t("连接正常", "Connected").into(),
                 latency_ms: action.latency_ms,
                 model: action.model,
                 detail: action.message,
@@ -998,7 +1037,7 @@ impl AppModel {
             Err(error) => DiagnosticEntry {
                 client,
                 ok: false,
-                status_label: "连接异常".into(),
+                status_label: loc.t("连接异常", "Error").into(),
                 latency_ms: None,
                 model: None,
                 detail: error,
@@ -1039,9 +1078,13 @@ impl AppModel {
 
     pub fn resend_button_label(&self) -> String {
         if self.resend_seconds > 0 {
-            format!("{}s 后重发", self.resend_seconds)
+            if self.locale.is_en() {
+                format!("Resend in {}s", self.resend_seconds)
+            } else {
+                format!("{}s 后重发", self.resend_seconds)
+            }
         } else {
-            "重新发送验证码".into()
+            self.locale.t("重新发送验证码", "Resend Code").into()
         }
     }
 
@@ -1054,29 +1097,39 @@ impl AppModel {
 
     pub fn account_profile_view(&self) -> AccountProfileView {
         let s = &self.account;
+        let loc = self.locale;
         let email = non_empty_opt(s.email.as_deref()).unwrap_or("—").to_owned();
         let workspace = non_empty_opt(s.tenant_name.as_deref())
             .unwrap_or(if s.degraded {
-                "基础模式"
+                loc.t("基础模式", "Basic Mode")
             } else {
-                "默认工作区"
+                loc.t("默认工作区", "Default Workspace")
             })
             .to_owned();
         let tier = if s.degraded {
-            "基础模式".into()
+            loc.t("基础模式", "Basic Mode").into()
         } else {
-            format_tier(s.tier.as_deref())
+            format_tier_localized(s.tier.as_deref(), loc)
         };
         let usage_30d = if s.degraded {
-            "基础模式暂不展示".into()
+            loc.t("基础模式暂不展示", "Unavailable in Basic Mode")
+                .into()
         } else if s.requests_30d > 0 {
-            format!(
-                "{} 次 · 省 {} Token",
-                format_number(s.requests_30d),
-                format_number(s.saved_tokens_30d)
-            )
+            if loc.is_en() {
+                format!(
+                    "{} reqs · {} tokens saved",
+                    format_number(s.requests_30d),
+                    format_number(s.saved_tokens_30d)
+                )
+            } else {
+                format!(
+                    "{} 次 · 省 {} Token",
+                    format_number(s.requests_30d),
+                    format_number(s.saved_tokens_30d)
+                )
+            }
         } else {
-            "近 30 天暂无调用".into()
+            loc.t("近 30 天暂无调用", "No usage in last 30 days").into()
         };
         let show_trial = !s.degraded
             && (s.trial_provisioned || s.workspace_mode == "trial")
@@ -1106,37 +1159,50 @@ impl AppModel {
     pub fn card_note(&self, client: Client) -> Option<ClientNote> {
         let idx = client_index(client);
         let info = &self.clients[idx];
+        let loc = self.locale;
         if info.configuration_state == "import_pending" {
             let detail = if matches!(client, Client::Cursor) {
-                "请在 Cursor Settings → Models 添加 korvexor/auto，并填入 Base URL（含 /v1）与 API Key，完成后点击确认。"
+                loc.t(
+                    "请在 Cursor Settings → Models 添加 korvexor/auto，并填入 Base URL（含 /v1）与 API Key，完成后点击确认。",
+                    "Add korvexor/auto in Cursor Settings → Models, paste Base URL (/v1) & API Key, then click Done.",
+                )
             } else {
-                "在 Claude Desktop 的第三方推理设置中导入配置文件，然后重新打开应用。"
+                loc.t(
+                    "在 Claude Desktop 的第三方推理设置中导入配置文件，然后重新打开应用。",
+                    "Import the generated profile in Claude Desktop 3P settings, then relaunch.",
+                )
             };
             return Some(ClientNote::info(
                 if matches!(client, Client::Cursor) {
-                    "配置引导"
+                    loc.t("配置引导", "Setup Guide")
                 } else {
-                    "导入配置"
+                    loc.t("导入配置", "Import Profile")
                 },
                 detail,
             ));
         }
         if info.configuration_state == "restore_confirmation" {
             let detail = if matches!(client, Client::Cursor) {
-                "在 Cursor Settings → Models 关闭 Override OpenAI Base URL，然后确认恢复以清理已保存的 Key。"
+                loc.t(
+                    "在 Cursor Settings → Models 关闭 Override OpenAI Base URL，然后确认恢复以清理已保存的 Key。",
+                    "Disable Override OpenAI Base URL in Cursor Settings → Models, then confirm restore to clear the saved key.",
+                )
             } else {
-                "在 Claude Desktop 切回原配置并重新打开，然后确认恢复。"
+                loc.t(
+                    "在 Claude Desktop 切回原配置并重新打开，然后确认恢复。",
+                    "Switch back to official settings in Claude Desktop and relaunch, then confirm restore.",
+                )
             };
-            return Some(ClientNote::info("确认恢复", detail));
+            return Some(ClientNote::info(loc.t("确认恢复", "Confirm Restore"), detail));
         }
         if let Some(note) = &self.notes[idx] {
             return Some(note.clone());
         }
         if let Some(install) = &self.installs[idx] {
-            return Some(installer_note(install));
+            return Some(installer_note(install, loc));
         }
         if let Some(err) = non_empty_opt(info.error.as_deref()) {
-            return Some(ClientNote::error("需要检查", err));
+            return Some(ClientNote::error(loc.t("需要检查", "Needs Attention"), err));
         }
         None
     }
@@ -1144,27 +1210,36 @@ impl AppModel {
     pub fn client_card_view(&self, client: Client) -> ClientCardView {
         let idx = client_index(client);
         let info = &self.clients[idx];
+        let loc = self.locale;
         let has_key_mask = non_empty_opt(info.key_mask.as_deref()).is_some();
         let has_profile = non_empty_opt(info.profile_path.as_deref()).is_some();
         let has_error = non_empty_opt(info.error.as_deref()).is_some();
 
         let (badge_text, badge_tone) = if !self.status_loaded {
-            ("正在检测", BadgeTone::Neutral)
+            (loc.t("正在检测", "Checking"), BadgeTone::Neutral)
         } else {
+            let is_configured = info.configuration_state != "configuration_pending"
+                && info.configuration_state != "import_pending"
+                && info.configuration_state != "restore_confirmation"
+                && info.configuration_state != "restore_pending"
+                && info.configuration_state != "conflict"
+                && info.restart_state != "pending"
+                && !has_error
+                && info.configured;
             let text = match info.configuration_state {
-                "configuration_pending" => "配置待完成",
-                "import_pending" => "等待导入",
-                "restore_confirmation" => "等待确认恢复",
-                "restore_pending" => "恢复待完成",
-                "conflict" => "配置冲突",
-                _ if info.restart_state == "pending" => "待重启",
-                _ if has_error => "配置需检查",
-                _ if info.configured => "已配置",
-                _ if has_profile => "等待导入",
-                _ if info.installed => "未配置",
-                _ => "未安装",
+                "configuration_pending" => loc.t("配置待完成", "Pending"),
+                "import_pending" => loc.t("等待导入", "Import Pending"),
+                "restore_confirmation" => loc.t("等待确认恢复", "Confirm Restore"),
+                "restore_pending" => loc.t("恢复待完成", "Restore Pending"),
+                "conflict" => loc.t("配置冲突", "Conflict"),
+                _ if info.restart_state == "pending" => loc.t("待重启", "Restart Required"),
+                _ if has_error => loc.t("配置需检查", "Needs Check"),
+                _ if info.configured => loc.t("已配置", "Configured"),
+                _ if has_profile => loc.t("等待导入", "Import Pending"),
+                _ if info.installed => loc.t("未配置", "Not Configured"),
+                _ => loc.t("未安装", "Not Installed"),
             };
-            let tone = if text == "已配置" {
+            let tone = if is_configured {
                 BadgeTone::Connected
             } else if has_error || info.restart_state == "pending" {
                 BadgeTone::Attention
@@ -1181,20 +1256,24 @@ impl AppModel {
             ))
         .then_some("Auto");
         let apply_label = if matches!(client, Client::Cursor) {
-            if has_key_mask { "更新" } else { "保存" }
+            if has_key_mask {
+                loc.t("更新", "Update")
+            } else {
+                loc.t("保存", "Save")
+            }
         } else if has_key_mask {
-            "应用"
+            loc.t("应用", "Apply")
         } else {
-            "配置"
+            loc.t("配置", "Configure")
         };
         let submit_label = if info.automatic && info.supports_restart {
-            "保存重启"
+            loc.t("保存重启", "Save & Restart")
         } else if info.automatic {
-            "应用"
+            loc.t("应用", "Apply")
         } else if matches!(client, Client::Cursor) {
-            "保存"
+            loc.t("保存", "Save")
         } else {
-            "生成配置"
+            loc.t("生成配置", "Generate Profile")
         };
 
         let install = self.installs[idx].as_ref();
@@ -1209,7 +1288,7 @@ impl AppModel {
             display_name: client_display_name(client),
             short_name: client_short_name(client),
             protocol_label: client_protocol_label(client),
-            config_mode_label: client_config_mode_label(info.automatic),
+            config_mode_label: client_config_mode_label(info.automatic, loc),
             version: info.version.clone(),
             key_mask: info.key_mask.clone(),
             model_badge,
@@ -1300,7 +1379,15 @@ impl AppModel {
             return None;
         }
         let elapsed = now_unix.saturating_sub(self.last_auto_refresh_unix);
-        if elapsed < 60 {
+        if self.locale.is_en() {
+            if elapsed < 60 {
+                Some("Auto-check · Just now".into())
+            } else if elapsed < 3600 {
+                Some(format!("Auto-check · {}m ago", elapsed / 60))
+            } else {
+                Some(format!("Auto-check · {}h ago", elapsed / 3600))
+            }
+        } else if elapsed < 60 {
             Some("自动检测 · 刚刚".into())
         } else if elapsed < 3600 {
             Some(format!("自动检测 · {} 分钟前", elapsed / 60))
@@ -1310,17 +1397,22 @@ impl AppModel {
     }
 
     pub fn apply_status_error(&mut self, error: impl AsRef<str>) {
-        self.global_status = format!("状态回读失败 · {}", error.as_ref());
+        self.global_status = if self.locale.is_en() {
+            format!("Status refresh failed · {}", error.as_ref())
+        } else {
+            format!("状态回读失败 · {}", error.as_ref())
+        };
         self.global_status_error = true;
     }
 
     pub fn begin_client_operation(&mut self, client: Client, operation: ClientOperation) {
         let idx = client_index(client);
+        let loc = self.locale;
         self.busy = true;
         self.pending_confirm = None;
         self.notes[idx] = Some(ClientNote::info(
-            operation.in_progress_label(),
-            operation.in_progress_detail(),
+            operation.in_progress_label(loc),
+            operation.in_progress_detail(loc),
         ));
         self.client_key_forms[idx].error.clear();
         if client == Client::Cursor {
@@ -1336,8 +1428,9 @@ impl AppModel {
     ) {
         let message = error.into();
         let idx = client_index(client);
+        let loc = self.locale;
         self.busy = false;
-        self.notes[idx] = Some(ClientNote::error(operation.error_label(), &message));
+        self.notes[idx] = Some(ClientNote::error(operation.error_label(loc), &message));
         if operation == ClientOperation::Apply {
             self.client_key_forms[idx].error = message.clone();
         }
@@ -1353,16 +1446,17 @@ impl AppModel {
         action: Action,
     ) {
         let idx = client_index(client);
+        let loc = self.locale;
         let is_error = matches!(action.state, "rejected" | "model_unavailable" | "error");
         let label = if is_error {
-            operation.error_label()
+            operation.error_label(loc)
         } else {
             match action.state {
-                "restored" => "配置已恢复",
-                "import" => "导入配置",
-                "restore_confirmation" => "确认恢复",
-                "restart_pending" => "待重启",
-                _ => operation.default_success_label(),
+                "restored" => loc.t("配置已恢复", "Restored"),
+                "import" => loc.t("导入配置", "Import Profile"),
+                "restore_confirmation" => loc.t("确认恢复", "Confirm Restore"),
+                "restart_pending" => loc.t("待重启", "Restart Required"),
+                _ => operation.default_success_label(loc),
             }
         };
         let is_test_success = !is_error
@@ -1438,6 +1532,7 @@ impl AppModel {
 
     pub fn apply_auto_apply_outcome(&mut self, outcome: AutoApplyOutcome) {
         self.apply_account_summary(outcome.summary);
+        let loc = self.locale;
         let mut focus_client = None;
         let mut first_error: Option<(Client, String)> = None;
         for item in outcome.applied {
@@ -1447,29 +1542,39 @@ impl AppModel {
             match item.state.as_str() {
                 "error" => {
                     let msg = if item.message.trim().is_empty() {
-                        "自动配置失败".to_owned()
+                        loc.t("自动配置失败", "Auto-configuration failed").to_owned()
                     } else {
                         item.message
                     };
-                    self.notes[idx] = Some(ClientNote::error("操作未完成", &msg));
+                    self.notes[idx] =
+                        Some(ClientNote::error(loc.t("操作未完成", "Action Failed"), &msg));
                     self.client_key_forms[idx].error = msg.clone();
                     if first_error.is_none() {
                         first_error = Some((item.client, msg));
                     }
                 }
                 "restart_pending" => {
-                    self.notes[idx] = Some(ClientNote::info("待重启", item.message));
+                    self.notes[idx] = Some(ClientNote::info(
+                        loc.t("待重启", "Restart Required"),
+                        item.message,
+                    ));
                     self.clients[idx].restart_state = "pending";
                 }
                 "cursor_setup" => {
-                    self.notes[idx] = Some(ClientNote::info("配置引导", item.message));
+                    self.notes[idx] = Some(ClientNote::info(
+                        loc.t("配置引导", "Setup Guide"),
+                        item.message,
+                    ));
                     self.clients[idx].configuration_state = "import_pending";
                     if focus_client.is_none() {
                         focus_client = Some(Client::Cursor);
                     }
                 }
                 "import" => {
-                    self.notes[idx] = Some(ClientNote::info("导入配置", item.message));
+                    self.notes[idx] = Some(ClientNote::info(
+                        loc.t("导入配置", "Import Profile"),
+                        item.message,
+                    ));
                     self.clients[idx].configuration_state = "import_pending";
                     if item.profile_path.is_some() {
                         self.clients[idx].profile_path = item.profile_path;
@@ -1479,7 +1584,7 @@ impl AppModel {
                     }
                 }
                 state => {
-                    self.notes[idx] = Some(ClientNote::info("配置已保存", ""));
+                    self.notes[idx] = Some(ClientNote::info(loc.t("配置已保存", "Saved"), ""));
                     if state == "restarted" {
                         self.clients[idx].restart_state = "completed";
                     }
@@ -1543,11 +1648,12 @@ impl AppModel {
         self.account_form.clear_notices();
         self.account_form.panel = AccountPanel::Login;
         self.account_opened_from_welcome = false;
-        self.global_status = "已退出登录".into();
+        self.global_status = self.locale.t("已退出登录", "Signed out").into();
         self.global_status_error = false;
     }
 
     pub fn apply_register_response(&mut self, email: String, response: RegisterResponse) {
+        let loc = self.locale;
         match response.status.as_str() {
             "verify_required" | "verification_required" => {
                 let target_email = if response.email.trim().is_empty() {
@@ -1558,7 +1664,7 @@ impl AppModel {
                 self.pending_verify_email = target_email.clone();
                 self.resend_seconds = cooldown_seconds(response.retry_after_seconds);
                 let hint = if response.message.trim().is_empty() {
-                    "未收到验证码？".to_owned()
+                    loc.t("未收到验证码？", "Didn't receive the code?").to_owned()
                 } else {
                     response.message
                 };
@@ -1571,7 +1677,11 @@ impl AppModel {
             }
             "email_exists" => {
                 let msg = if response.message.trim().is_empty() {
-                    "该邮箱已注册，请直接登录".to_owned()
+                    loc.t(
+                        "该邮箱已注册，请直接登录",
+                        "This email is already registered. Please sign in.",
+                    )
+                    .to_owned()
                 } else {
                     response.message
                 };
@@ -1602,7 +1712,7 @@ impl AppModel {
             }
             _ => {
                 let msg = if response.message.trim().is_empty() {
-                    "注册失败".to_owned()
+                    loc.t("注册失败", "Registration failed").to_owned()
                 } else {
                     response.message
                 };
@@ -1632,6 +1742,7 @@ impl AppModel {
     }
 
     pub fn apply_login_response(&mut self, response: LoginResponse) {
+        let loc = self.locale;
         let form_login_email = self.account_form.login_email.trim().to_owned();
         match response.status.as_str() {
             "signed_in" => {
@@ -1655,7 +1766,11 @@ impl AppModel {
                     .unwrap_or(ACCOUNTS_URL)
                     .to_owned();
                 let msg = if response.message.trim().is_empty() {
-                    "当前需要安全人机验证，请在浏览器完成登录。".to_owned()
+                    loc.t(
+                        "当前需要安全人机验证，请在浏览器完成登录。",
+                        "Human verification is required. Please sign in via your browser.",
+                    )
+                    .to_owned()
                 } else {
                     response.message
                 };
@@ -1680,7 +1795,8 @@ impl AppModel {
                 }
                 self.resend_seconds = cooldown_seconds(response.retry_after_seconds.unwrap_or(60));
                 let hint = if response.message.trim().is_empty() {
-                    "请先完成邮箱验证".to_owned()
+                    loc.t("请先完成邮箱验证", "Please verify your email first.")
+                        .to_owned()
                 } else {
                     response.message
                 };
@@ -1693,7 +1809,7 @@ impl AppModel {
             }
             _ => {
                 let msg = if response.message.trim().is_empty() {
-                    "登录失败".to_owned()
+                    loc.t("登录失败", "Sign in failed").to_owned()
                 } else {
                     response.message
                 };
@@ -1752,6 +1868,7 @@ impl AppModel {
 
     pub fn apply_settings_loaded(&mut self, settings: AppSettings, autostart: AutostartStatus) {
         self.settings = settings.normalized();
+        self.locale = self.settings.effective_locale();
         self.autostart_status = autostart;
         self.settings_loaded = true;
     }
@@ -1760,6 +1877,7 @@ impl AppModel {
         match result {
             Ok(saved) => {
                 self.settings = saved.normalized();
+                self.locale = self.settings.effective_locale();
                 self.settings_feedback = None;
             }
             Err(err) => {
@@ -1773,15 +1891,23 @@ impl AppModel {
         result: Result<AutostartStatus, String>,
         settings: AppSettings,
     ) {
+        let loc = self.locale;
         self.settings = settings.normalized();
         match result {
             Ok(status) => {
                 let msg = match &status {
-                    AutostartStatus::Enabled => "已开启开机自动启动".to_owned(),
-                    AutostartStatus::Disabled => "已关闭开机自动启动".to_owned(),
-                    AutostartStatus::DisabledBySystem => {
-                        "已在系统任务管理器中被禁用，请检查启动项设置".to_owned()
+                    AutostartStatus::Enabled => {
+                        loc.t("已开启开机自动启动", "Launch on startup enabled").to_owned()
                     }
+                    AutostartStatus::Disabled => {
+                        loc.t("已关闭开机自动启动", "Launch on startup disabled").to_owned()
+                    }
+                    AutostartStatus::DisabledBySystem => loc
+                        .t(
+                            "已在系统任务管理器中被禁用，请检查启动项设置",
+                            "Disabled in system Startup Apps. Please check your OS settings.",
+                        )
+                        .to_owned(),
                     AutostartStatus::Unavailable(reason) => reason.clone(),
                 };
                 let is_warn = matches!(
@@ -1804,7 +1930,11 @@ impl AppModel {
             let ver = staged.version.clone();
             self.update_state = UpdateUiState::ReadyToInstall { staged };
             if !self.settings.is_version_skipped(&ver) {
-                self.update_status = format!("v{ver} 已就绪，可随时安装");
+                self.update_status = if self.locale.is_en() {
+                    format!("v{ver} ready to install")
+                } else {
+                    format!("v{ver} 已就绪，可随时安装")
+                };
                 self.update_status_error = false;
             }
         }
@@ -1824,7 +1954,7 @@ impl AppModel {
         }
         self.update_state = UpdateUiState::Checking { manual };
         if manual {
-            self.update_status = "正在检查更新…".into();
+            self.update_status = self.locale.t("正在检查更新…", "Checking for updates…").into();
             self.update_status_error = false;
         }
     }
@@ -1835,6 +1965,7 @@ impl AppModel {
         manual: bool,
         result: Result<UpdateCheckOutcome, String>,
     ) -> Option<PendingUpdate> {
+        let loc = self.locale;
         match result {
             Ok(UpdateCheckOutcome::Unavailable(reason)) => {
                 self.update_state = UpdateUiState::Unavailable {
@@ -1850,7 +1981,7 @@ impl AppModel {
                 self.settings.last_update_check_unix = checked_at_unix;
                 self.update_state = UpdateUiState::UpToDate { checked_at_unix };
                 if manual {
-                    self.update_status = "当前已是最新版本".into();
+                    self.update_status = loc.t("当前已是最新版本", "You're up to date").into();
                     self.update_status_error = false;
                 }
                 None
@@ -1866,7 +1997,11 @@ impl AppModel {
                 }
                 self.update_state = UpdateUiState::ReadyToInstall { staged };
                 if !self.settings.is_version_skipped(&ver) {
-                    self.update_status = format!("v{ver} 已就绪，可随时安装");
+                    self.update_status = if loc.is_en() {
+                        format!("v{ver} ready to install")
+                    } else {
+                        format!("v{ver} 已就绪，可随时安装")
+                    };
                     self.update_status_error = false;
                 }
                 None
@@ -1889,7 +2024,11 @@ impl AppModel {
                 let to_download = auto_dl.then(|| update.clone());
                 let ver = update.version.clone();
                 self.update_state = UpdateUiState::Available { update };
-                self.update_status = format!("发现新版本 v{ver}");
+                self.update_status = if loc.is_en() {
+                    format!("Update available: v{ver}")
+                } else {
+                    format!("发现新版本 v{ver}")
+                };
                 self.update_status_error = false;
                 to_download
             }
@@ -1918,7 +2057,11 @@ impl AppModel {
             total: update.size,
             notes: update.notes.clone(),
         };
-        self.update_status = format!("正在后台下载 v{}…", update.version);
+        self.update_status = if self.locale.is_en() {
+            format!("Downloading v{}…", update.version)
+        } else {
+            format!("正在后台下载 v{}…", update.version)
+        };
         self.update_status_error = false;
     }
 
@@ -1943,9 +2086,17 @@ impl AppModel {
             && total > 0
         {
             let pct = clamped_percent(downloaded, total);
-            self.update_status = format!("正在后台下载 v{version}… {pct}%");
+            self.update_status = if self.locale.is_en() {
+                format!("Downloading v{version}… {pct}%")
+            } else {
+                format!("正在后台下载 v{version}… {pct}%")
+            };
         } else {
-            self.update_status = format!("正在后台下载 v{version}…");
+            self.update_status = if self.locale.is_en() {
+                format!("Downloading v{version}…")
+            } else {
+                format!("正在后台下载 v{version}…")
+            };
         }
         self.update_status_error = false;
     }
@@ -1955,19 +2106,28 @@ impl AppModel {
         version: String,
         result: Result<StagedUpdate, String>,
     ) {
+        let loc = self.locale;
         match result {
             Ok(staged) => {
                 let ver = staged.version.clone();
                 self.update_state = UpdateUiState::ReadyToInstall { staged };
-                self.update_status = format!("v{ver} 已就绪，可随时安装");
+                self.update_status = if loc.is_en() {
+                    format!("v{ver} ready to install")
+                } else {
+                    format!("v{ver} 已就绪，可随时安装")
+                };
                 self.update_status_error = false;
             }
             Err(error) => {
-                if error.contains("下载已取消") {
+                if error.contains("下载已取消") || error.to_ascii_lowercase().contains("cancel") {
                     self.update_state = UpdateUiState::Idle {
                         last_checked_unix: self.settings.last_update_check_unix,
                     };
-                    self.update_status = format!("已取消下载 v{version}");
+                    self.update_status = if loc.is_en() {
+                        format!("Download cancelled (v{version})")
+                    } else {
+                        format!("已取消下载 v{version}")
+                    };
                     self.update_status_error = false;
                 } else {
                     self.update_state = UpdateUiState::Error {
@@ -1987,7 +2147,11 @@ impl AppModel {
         self.update_state = UpdateUiState::Installing {
             version: version.clone(),
         };
-        self.update_status = format!("正在启动 v{version} 安装程序…");
+        self.update_status = if self.locale.is_en() {
+            format!("Starting installer for v{version}…")
+        } else {
+            format!("正在启动 v{version} 安装程序…")
+        };
         self.update_status_error = false;
     }
 
@@ -2009,7 +2173,11 @@ impl AppModel {
         self.update_state = UpdateUiState::Idle {
             last_checked_unix: self.settings.last_update_check_unix,
         };
-        self.update_status = format!("已跳过版本 v{}", version.trim());
+        self.update_status = if self.locale.is_en() {
+            format!("Skipped version v{}", version.trim())
+        } else {
+            format!("已跳过版本 v{}", version.trim())
+        };
         self.update_status_error = false;
     }
 }
@@ -2625,5 +2793,47 @@ mod tests {
             .expect("checked registration should pass validation");
         assert_eq!(ok.0, "user@example.com");
         assert_eq!(ok.1, "Password123");
+    }
+
+    #[test]
+    fn english_locale_localizes_tiers_cards_and_refresh_labels() {
+        let mut model = AppModel::new();
+        let mut settings = AppSettings::default();
+        settings.locale = Some(Locale::EnUs);
+        model.apply_startup_hydration(
+            false,
+            settings,
+            AutostartStatus::Disabled,
+            None,
+            String::new(),
+        );
+        assert_eq!(model.locale, Locale::EnUs);
+        assert_eq!(format_tier_localized(Some("free"), Locale::EnUs), "Inactive");
+        assert_eq!(
+            format_tier_localized(Some("trial_7d"), Locale::EnUs),
+            "7-Day Trial"
+        );
+        assert_eq!(
+            format_tier_localized(Some("byok"), Locale::EnUs),
+            "BYOK Plan"
+        );
+        assert_eq!(
+            format_tier_localized(Some("std_monthly"), Locale::EnUs),
+            "Pro Managed"
+        );
+
+        let card = model.client_card_view(Client::Codex);
+        assert_eq!(card.badge_text, "Checking");
+        assert_eq!(card.config_mode_label, "Auto Config");
+
+        model.last_auto_refresh_unix = 1_700_000_000;
+        assert_eq!(
+            model.format_last_refresh_label(1_700_000_020).as_deref(),
+            Some("Auto-check · Just now")
+        );
+        assert_eq!(
+            model.format_last_refresh_label(1_700_000_180).as_deref(),
+            Some("Auto-check · 3m ago")
+        );
     }
 }

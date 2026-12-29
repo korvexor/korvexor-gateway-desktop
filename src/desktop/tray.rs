@@ -1,3 +1,4 @@
+use crate::ui::i18n::Locale;
 use std::sync::mpsc;
 
 pub const TRAY_TOOLTIP: &str = "Korvexor Gateway";
@@ -178,14 +179,31 @@ mod platform {
         });
     }
 
+    fn tray_labels(locale: Locale) -> (&'static str, &'static str, &'static str, &'static str) {
+        (
+            locale.t("显示主窗口", "Show Window"),
+            locale.t("立即检测状态", "Refresh Status"),
+            locale.t("检查更新", "Check for Updates"),
+            locale.t("退出", "Quit"),
+        )
+    }
+
     pub struct SystemTray {
         _tray: TrayIcon,
         _menu: Menu,
+        item_show: MenuItem,
+        item_refresh: MenuItem,
+        item_update: MenuItem,
+        item_quit: MenuItem,
         rx: mpsc::Receiver<TrayAction>,
     }
 
     impl SystemTray {
-        pub fn new(ctx: egui::Context, win32_hwnd: Option<isize>) -> Result<Self, String> {
+        pub fn new(
+            ctx: egui::Context,
+            win32_hwnd: Option<isize>,
+            locale: Locale,
+        ) -> Result<Self, String> {
             #[cfg(not(windows))]
             let _ = win32_hwnd;
 
@@ -193,14 +211,15 @@ mod platform {
             let icon = Icon::from_rgba(rgba, width, height)
                 .map_err(|_| "无法初始化系统托盘图标".to_string())?;
 
+            let (label_show, label_refresh, label_update, label_quit) = tray_labels(locale);
             let menu = Menu::new();
-            let item_show = MenuItem::with_id(MenuId::new(MENU_ID_SHOW), "显示主窗口", true, None);
+            let item_show = MenuItem::with_id(MenuId::new(MENU_ID_SHOW), label_show, true, None);
             let item_refresh =
-                MenuItem::with_id(MenuId::new(MENU_ID_REFRESH), "立即检测状态", true, None);
+                MenuItem::with_id(MenuId::new(MENU_ID_REFRESH), label_refresh, true, None);
             let item_update =
-                MenuItem::with_id(MenuId::new(MENU_ID_CHECK_UPDATE), "检查更新", true, None);
+                MenuItem::with_id(MenuId::new(MENU_ID_CHECK_UPDATE), label_update, true, None);
             let separator = PredefinedMenuItem::separator();
-            let item_quit = MenuItem::with_id(MenuId::new(MENU_ID_QUIT), "退出", true, None);
+            let item_quit = MenuItem::with_id(MenuId::new(MENU_ID_QUIT), label_quit, true, None);
 
             menu.append_items(&[&item_show, &item_refresh, &item_update, &separator, &item_quit])
                 .map_err(|_| "无法构建系统托盘菜单".to_string())?;
@@ -232,8 +251,20 @@ mod platform {
             Ok(Self {
                 _tray: tray,
                 _menu: menu,
+                item_show,
+                item_refresh,
+                item_update,
+                item_quit,
                 rx,
             })
+        }
+
+        pub fn set_locale(&mut self, locale: Locale) {
+            let (label_show, label_refresh, label_update, label_quit) = tray_labels(locale);
+            self.item_show.set_text(label_show);
+            self.item_refresh.set_text(label_refresh);
+            self.item_update.set_text(label_update);
+            self.item_quit.set_text(label_quit);
         }
 
         pub fn poll_actions(&self) -> Vec<TrayAction> {
@@ -263,9 +294,15 @@ mod platform {
     }
 
     impl SystemTray {
-        pub fn new(_ctx: egui::Context, _win32_hwnd: Option<isize>) -> Result<Self, String> {
+        pub fn new(
+            _ctx: egui::Context,
+            _win32_hwnd: Option<isize>,
+            _locale: Locale,
+        ) -> Result<Self, String> {
             Err("当前平台暂未启用系统托盘".into())
         }
+
+        pub fn set_locale(&mut self, _locale: Locale) {}
 
         pub fn poll_actions(&self) -> Vec<TrayAction> {
             Vec::new()

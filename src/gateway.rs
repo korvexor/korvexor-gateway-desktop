@@ -54,12 +54,13 @@ pub(crate) fn supports_codex_auto_catalog(key: &str) -> bool {
     use std::time::Duration;
 
     const LIMIT: u64 = 262_144;
-    let Ok(http) = gateway_http(Duration::from_secs(5)) else {
+    let Ok(http) = gateway_http() else {
         return false;
     };
     let Ok(response) = http
         .get(format!("{GATEWAY_ROOT}{CODEX_CATALOG_PATH}"))
         .bearer_auth(key)
+        .timeout(Duration::from_secs(5))
         .send()
     else {
         return false;
@@ -77,13 +78,201 @@ pub(crate) fn supports_codex_auto_catalog(key: &str) -> bool {
     any(windows, target_os = "macos"),
     not(debug_assertions)
 ))]
-fn gateway_http(timeout: std::time::Duration) -> Result<reqwest::blocking::Client, reqwest::Error> {
-    reqwest::blocking::Client::builder()
-        .https_only(true)
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(timeout)
-        .build()
+static SHARED_GATEWAY_HTTP: std::sync::OnceLock<Result<reqwest::blocking::Client, String>> =
+    std::sync::OnceLock::new();
+
+#[cfg(all(
+    feature = "live",
+    any(windows, target_os = "macos"),
+    not(debug_assertions)
+))]
+fn gateway_http() -> Result<&'static reqwest::blocking::Client, String> {
+    SHARED_GATEWAY_HTTP
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .https_only(true)
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .build()
+                .map_err(|_| "无法初始化 Gateway 连接".into())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "live",
+        any(windows, target_os = "macos"),
+        not(debug_assertions)
+    )
+))]
+pub(crate) const INFERENCE_RETRY_BACKOFF: std::time::Duration =
+    std::time::Duration::from_millis(500);
+
+#[cfg(any(
+    test,
+    all(
+        feature = "live",
+        any(windows, target_os = "macos"),
+        not(debug_assertions)
+    )
+))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InferenceTransportErrorKind {
+    Timeout,
+    Connect,
+    ConnectionResetOrEof,
+    BodyOrDecode,
+    Transport,
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "live",
+        any(windows, target_os = "macos"),
+        not(debug_assertions)
+    )
+))]
+impl InferenceTransportErrorKind {
+    pub(crate) fn is_retryable(self) -> bool {
+        matches!(self, Self::Connect | Self::ConnectionResetOrEof)
+    }
+
+    pub(crate) fn format_message(self, elapsed_ms: u64, retried: bool) -> String {
+        let retry_note = if retried {
+            "（已自动重试 1 次）"
+        } else {
+            ""
+        };
+        match self {
+            Self::Timeout => format!(
+                "Gateway 推理测试超时（耗时 {elapsed_ms} ms）{retry_note}，请稍后重试或检查网络"
+            ),
+            Self::Connect => format!(
+                "无法连接 Gateway（连接或 TLS 握手失败，耗时 {elapsed_ms} ms）{retry_note}，请检查网络或代理设置"
+            ),
+            Self::ConnectionResetOrEof => format!(
+                "Gateway 连接被中断或重置（耗时 {elapsed_ms} ms）{retry_note}，请稍后重试"
+            ),
+            Self::BodyOrDecode => {
+                format!("读取 Gateway 推理响应失败（耗时 {elapsed_ms} ms）{retry_note}")
+            }
+            Self::Transport => format!(
+                "Gateway 推理请求传输失败（耗时 {elapsed_ms} ms）{retry_note}，请稍后重试"
+            ),
+        }
+    }
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "live",
+        any(windows, target_os = "macos"),
+        not(debug_assertions)
+    )
+))]
+pub(crate) fn classify_transport_error_flags(
+    is_timeout: bool,
+    is_connect: bool,
+    is_body_or_decode: bool,
+    detail_lower: &str,
+) -> InferenceTransportErrorKind {
+    if is_timeout {
+        return InferenceTransportErrorKind::Timeout;
+    }
+    if is_connect {
+        return InferenceTransportErrorKind::Connect;
+    }
+    const RESET_MARKERS: &[&str] = &[
+        "connection reset",
+        "broken pipe",
+        "unexpected eof",
+        "connection closed",
+        "connection aborted",
+        "reset by peer",
+        "forcibly closed",
+        "incomplete message",
+        "eof",
+    ];
+    if RESET_MARKERS
+        .iter()
+        .any(|marker| detail_lower.contains(marker))
+    {
+        return InferenceTransportErrorKind::ConnectionResetOrEof;
+    }
+    if is_body_or_decode {
+        return InferenceTransportErrorKind::BodyOrDecode;
+    }
+    InferenceTransportErrorKind::Transport
+}
+
+#[cfg(all(
+    feature = "live",
+    any(windows, target_os = "macos"),
+    not(debug_assertions)
+))]
+fn classify_reqwest_error(error: &reqwest::Error) -> InferenceTransportErrorKind {
+    use std::error::Error as StdError;
+    use std::io::ErrorKind;
+
+    if error.is_timeout() {
+        return InferenceTransportErrorKind::Timeout;
+    }
+    if error.is_connect() {
+        return InferenceTransportErrorKind::Connect;
+    }
+    let mut source = error.source();
+    while let Some(err) = source {
+        if let Some(io_err) = err.downcast_ref::<std::io::Error>()
+            && matches!(
+                io_err.kind(),
+                ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::UnexpectedEof
+            )
+        {
+            return InferenceTransportErrorKind::ConnectionResetOrEof;
+        }
+        source = err.source();
+    }
+    classify_transport_error_flags(
+        false,
+        false,
+        error.is_body() || error.is_decode(),
+        &error.to_string().to_ascii_lowercase(),
+    )
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "live",
+        any(windows, target_os = "macos"),
+        not(debug_assertions)
+    )
+))]
+pub(crate) fn run_with_single_retry<T, F, S>(
+    mut attempt: F,
+    mut sleep: S,
+) -> Result<T, (InferenceTransportErrorKind, bool)>
+where
+    F: FnMut() -> Result<T, InferenceTransportErrorKind>,
+    S: FnMut(std::time::Duration),
+{
+    match attempt() {
+        Ok(val) => Ok(val),
+        Err(kind) if kind.is_retryable() => {
+            sleep(INFERENCE_RETRY_BACKOFF);
+            attempt().map_err(|second_kind| (second_kind, true))
+        }
+        Err(kind) => Err((kind, false)),
+    }
 }
 
 #[cfg(test)]
@@ -100,6 +289,102 @@ mod catalog_tests {
             br#"{"data":[{"id":"korvexor/auto"}]}"#
         ));
         assert!(!has_codex_auto_catalog(200, br#"{"models":[{"slug":"korvexor/auto","display_name":"Auto","supported_in_api":true,"visibility":"hide"}]}"#));
+    }
+
+    #[test]
+    fn classifies_inference_transport_errors_and_formats_elapsed_ms() {
+        assert_eq!(
+            classify_transport_error_flags(true, false, false, "operation timed out"),
+            InferenceTransportErrorKind::Timeout
+        );
+        assert_eq!(
+            classify_transport_error_flags(false, true, false, "tcp connect error"),
+            InferenceTransportErrorKind::Connect
+        );
+        assert_eq!(
+            classify_transport_error_flags(false, false, false, "connection reset by peer"),
+            InferenceTransportErrorKind::ConnectionResetOrEof
+        );
+        assert_eq!(
+            classify_transport_error_flags(false, false, false, "unexpected eof during handshake"),
+            InferenceTransportErrorKind::ConnectionResetOrEof
+        );
+        assert_eq!(
+            classify_transport_error_flags(false, false, true, "error decoding response body"),
+            InferenceTransportErrorKind::BodyOrDecode
+        );
+        assert_eq!(
+            classify_transport_error_flags(false, false, false, "other transport error"),
+            InferenceTransportErrorKind::Transport
+        );
+
+        assert!(!InferenceTransportErrorKind::Timeout.is_retryable());
+        assert!(InferenceTransportErrorKind::Connect.is_retryable());
+        assert!(InferenceTransportErrorKind::ConnectionResetOrEof.is_retryable());
+        assert!(!InferenceTransportErrorKind::BodyOrDecode.is_retryable());
+        assert!(!InferenceTransportErrorKind::Transport.is_retryable());
+
+        let timeout_msg = InferenceTransportErrorKind::Timeout.format_message(60_120, false);
+        assert!(timeout_msg.contains("超时"));
+        assert!(timeout_msg.contains("60120 ms"));
+        assert!(!timeout_msg.contains("已自动重试"));
+
+        let connect_msg = InferenceTransportErrorKind::Connect.format_message(1_540, true);
+        assert!(connect_msg.contains("连接"));
+        assert!(connect_msg.contains("1540 ms"));
+        assert!(connect_msg.contains("重试 1 次"));
+    }
+
+    #[test]
+    fn single_retry_retries_transient_connect_and_reset_once_and_skips_timeout() {
+        // Connect failure on attempt 1, success on attempt 2 -> succeeds after 1 backoff.
+        let mut calls = 0usize;
+        let mut sleeps = Vec::new();
+        let res = run_with_single_retry(
+            || {
+                calls += 1;
+                if calls == 1 {
+                    Err(InferenceTransportErrorKind::Connect)
+                } else {
+                    Ok("ok")
+                }
+            },
+            |d| sleeps.push(d),
+        );
+        assert_eq!(res, Ok("ok"));
+        assert_eq!(calls, 2);
+        assert_eq!(sleeps, vec![INFERENCE_RETRY_BACKOFF]);
+
+        // Reset on both attempts -> returns second error with retried=true.
+        let mut calls = 0usize;
+        let mut sleeps = Vec::new();
+        let res: Result<(), _> = run_with_single_retry(
+            || {
+                calls += 1;
+                Err(InferenceTransportErrorKind::ConnectionResetOrEof)
+            },
+            |d| sleeps.push(d),
+        );
+        assert_eq!(
+            res,
+            Err((InferenceTransportErrorKind::ConnectionResetOrEof, true))
+        );
+        assert_eq!(calls, 2);
+        assert_eq!(sleeps, vec![INFERENCE_RETRY_BACKOFF]);
+
+        // Timeout -> does NOT retry.
+        let mut calls = 0usize;
+        let mut sleeps = Vec::new();
+        let res: Result<(), _> = run_with_single_retry(
+            || {
+                calls += 1;
+                Err(InferenceTransportErrorKind::Timeout)
+            },
+            |d| sleeps.push(d),
+        );
+        assert_eq!(res, Err((InferenceTransportErrorKind::Timeout, false)));
+        assert_eq!(calls, 1);
+        assert!(sleeps.is_empty());
     }
 }
 
@@ -288,22 +573,36 @@ pub(crate) fn test_inference(
     use std::time::{Duration, Instant};
 
     validate_key(key)?;
-    let http = gateway_http(Duration::from_secs(30)).map_err(|_| "无法初始化 Gateway 连接")?;
+    let http = gateway_http()?;
     let (path, body) = build_inference_probe_request(protocol, model);
-    let mut request = http
-        .post(format!("{GATEWAY_ROOT}{path}"))
-        .bearer_auth(key)
-        .header("Content-Type", "application/json")
-        .body(body.to_string());
-    if matches!(protocol, Protocol::Messages) {
-        request = request
-            .header("anthropic-version", "2023-06-01")
-            .header("X-Korvexor-Protocol", "anthropic");
-    }
-    let started = Instant::now();
-    let response = request
-        .send()
-        .map_err(|_| "Gateway 推理测试超时或连接失败")?;
+    let url = format!("{GATEWAY_ROOT}{path}");
+    let body_text = body.to_string();
+    let total_started = Instant::now();
+    let (response, attempt_started) = run_with_single_retry(
+        || {
+            let attempt_started = Instant::now();
+            let mut request = http
+                .post(&url)
+                .bearer_auth(key)
+                .header("Content-Type", "application/json")
+                .timeout(Duration::from_secs(60))
+                .body(body_text.clone());
+            if matches!(protocol, Protocol::Messages) {
+                request = request
+                    .header("anthropic-version", "2023-06-01")
+                    .header("X-Korvexor-Protocol", "anthropic");
+            }
+            request
+                .send()
+                .map(|resp| (resp, attempt_started))
+                .map_err(|err| classify_reqwest_error(&err))
+        },
+        std::thread::sleep,
+    )
+    .map_err(|(kind, retried)| {
+        let elapsed_ms = total_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        kind.format_message(elapsed_ms, retried)
+    })?;
     const ERROR_BODY_LIMIT: u64 = 8_192;
     let status = response.status().as_u16();
     let mut payload = Vec::new();
@@ -318,7 +617,7 @@ pub(crate) fn test_inference(
     } else {
         let _ = response.take(ERROR_BODY_LIMIT).read_to_end(&mut payload);
     }
-    let latency_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    let latency_ms = attempt_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     evaluate_inference(protocol, status, &payload)?;
     let resolved_model = serde_json::from_slice::<serde_json::Value>(&payload)
         .ok()
@@ -443,12 +742,13 @@ pub(crate) fn probe(protocol: Protocol, key: &str, required: Option<&str>) -> Ke
     if let Err(message) = validate_key(key) {
         return KeyCheck::new("unchecked", "rejected", None, &message);
     }
-    let Ok(http) = gateway_http(Duration::from_secs(12)) else {
+    let Ok(http) = gateway_http() else {
         return KeyCheck::new("unknown", "error", None, "无法初始化 Gateway 连接");
     };
     let mut request = http
         .get(format!("{GATEWAY_ROOT}/v1/models"))
-        .bearer_auth(key);
+        .bearer_auth(key)
+        .timeout(Duration::from_secs(12));
     // 自动路由模型在 Gateway 的 OpenAI 形态目录中发布。实际推理仍走客户端对应协议。
     if matches!(protocol, Protocol::Messages)
         && required.is_some_and(|model| !matches!(model, AUTO_MODEL | CLAUDE_AUTO_MODEL))

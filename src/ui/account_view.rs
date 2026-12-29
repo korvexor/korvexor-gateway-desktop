@@ -3,7 +3,9 @@ use crate::ui::components::{
     labeled_divider, link_button, pill_chip, primary_button, profile_stat_card, progress_bar,
     quiet_button, secondary_button, tab_button,
 };
-use crate::ui::model::{ACCOUNTS_URL, AccountPanel, AppModel, InlineConfirm, WorkspaceRoute};
+use crate::ui::model::{
+    ACCOUNTS_URL, AccountPanel, AppModel, InlineConfirm, PRIVACY_URL, TERMS_URL, WorkspaceRoute,
+};
 use crate::ui::theme::{Metrics, Palette};
 use crate::ui::view::UiAction;
 use egui::{
@@ -600,7 +602,40 @@ fn render_auth_right_panel(
                 });
             }
 
-            ui.add_space(18.0);
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                let cb = ui
+                    .add_enabled_ui(!locked && !oidc_pending, |ui| {
+                        ui.checkbox(
+                            &mut form.register_terms_accepted,
+                            RichText::new("我已阅读并同意")
+                                .size(12.5)
+                                .color(Palette::INK_SUB),
+                        )
+                    })
+                    .inner;
+                if cb.changed() && form.register_terms_accepted {
+                    form.error.clear();
+                }
+                if ui
+                    .add_enabled_ui(!locked, |ui| link_button(ui, "《服务条款》", 12.5))
+                    .inner
+                    .clicked()
+                {
+                    actions.push(UiAction::OpenExternal(TERMS_URL.to_owned()));
+                }
+                ui.label(RichText::new("和").size(12.5).color(Palette::INK_SUB));
+                if ui
+                    .add_enabled_ui(!locked, |ui| link_button(ui, "《隐私政策》", 12.5))
+                    .inner
+                    .clicked()
+                {
+                    actions.push(UiAction::OpenExternal(PRIVACY_URL.to_owned()));
+                }
+            });
+
+            ui.add_space(16.0);
             let full_w = ui.available_width();
             if ui
                 .add_enabled_ui(!locked && !oidc_pending, |ui| {
@@ -613,6 +648,7 @@ fn render_auth_right_panel(
                 actions.push(UiAction::SubmitRegister {
                     email: form.register_email.clone(),
                     password: form.register_password.clone(),
+                    terms_accepted: form.register_terms_accepted,
                 });
             }
         }

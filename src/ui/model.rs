@@ -17,6 +17,9 @@ pub const REDEEM_URL: &str = crate::account::REDEEM_URL;
 pub const BIND_PROVIDER_URL: &str = crate::account::BIND_PROVIDER_URL;
 pub const ACCOUNTS_URL: &str = crate::account::ACCOUNTS_ROOT;
 pub const WEBSITE_URL: &str = "https://www.korvexor.com/";
+pub const TERMS_URL: &str = "https://www.korvexor.com/zh/terms/";
+pub const PRIVACY_URL: &str = "https://www.korvexor.com/zh/privacy/";
+pub const REFUND_URL: &str = "https://www.korvexor.com/zh/refund/";
 
 pub fn client_index(client: Client) -> usize {
     client.index()
@@ -114,9 +117,16 @@ pub fn format_tier(tier: Option<&str>) -> String {
     }
 }
 
-pub fn validate_register_inputs(email: &str, password: &str) -> Result<(String, String), String> {
+pub fn validate_register_inputs(
+    email: &str,
+    password: &str,
+    terms_accepted: bool,
+) -> Result<(String, String), String> {
     let email = validate_email(email)?;
     let password = validate_password(password)?;
+    if !terms_accepted {
+        return Err("请先阅读并同意《服务条款》和《隐私政策》".into());
+    }
     Ok((email, password.to_owned()))
 }
 
@@ -407,6 +417,7 @@ pub struct AccountFormState {
     pub panel: AccountPanel,
     pub register_email: String,
     pub register_password: String,
+    pub register_terms_accepted: bool,
     pub email_exists: bool,
     pub verify_email: String,
     pub verify_code: String,
@@ -424,6 +435,7 @@ impl fmt::Debug for AccountFormState {
             .field("panel", &self.panel)
             .field("register_email", &self.register_email)
             .field("register_password", &"[REDACTED]")
+            .field("register_terms_accepted", &self.register_terms_accepted)
             .field("email_exists", &self.email_exists)
             .field("verify_email", &self.verify_email)
             .field("verify_code", &"[REDACTED]")
@@ -449,6 +461,7 @@ impl AccountFormState {
             panel,
             register_email: String::new(),
             register_password: String::new(),
+            register_terms_accepted: false,
             email_exists: false,
             verify_email,
             verify_code: String::new(),
@@ -2593,5 +2606,24 @@ mod tests {
             model.update_state,
             UpdateUiState::Installing { ref version } if version == "0.5.1"
         ));
+    }
+
+    #[test]
+    fn register_requires_explicit_unchecked_by_default_terms_consent() {
+        let form = AccountFormState::default();
+        assert!(!form.register_terms_accepted);
+        assert_eq!(TERMS_URL, "https://www.korvexor.com/zh/terms/");
+        assert_eq!(PRIVACY_URL, "https://www.korvexor.com/zh/privacy/");
+        assert_eq!(REFUND_URL, "https://www.korvexor.com/zh/refund/");
+
+        let blocked = validate_register_inputs("user@example.com", "Password123", false)
+            .expect_err("unchecked registration must be blocked");
+        assert!(blocked.contains("服务条款"));
+        assert!(blocked.contains("隐私政策"));
+
+        let ok = validate_register_inputs("user@example.com", "Password123", true)
+            .expect("checked registration should pass validation");
+        assert_eq!(ok.0, "user@example.com");
+        assert_eq!(ok.1, "Password123");
     }
 }

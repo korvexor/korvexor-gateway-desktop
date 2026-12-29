@@ -7,7 +7,9 @@ use crate::ui::components::{
     format_relative_check_time, horizontal_divider, inline_confirm_strip, pill_chip,
     primary_button, progress_bar, quiet_button, secondary_button, toggle_switch,
 };
-use crate::ui::model::{AppModel, InlineConfirm, WEBSITE_URL, clamped_percent};
+use crate::ui::model::{
+    AppModel, InlineConfirm, PRIVACY_URL, REFUND_URL, TERMS_URL, WEBSITE_URL, clamped_percent,
+};
 use crate::ui::theme::Palette;
 use crate::ui::view::UiAction;
 use egui::{Align, CornerRadius, Frame, Label, Layout, Margin, RichText, ScrollArea, Stroke, Ui, vec2};
@@ -739,6 +741,15 @@ fn render_about_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiActio
             }
             if secondary_button(ui, "官网 ↗", Some(vec2(0.0, 30.0)), 12.0).clicked() {
                 actions.push(UiAction::OpenExternal(WEBSITE_URL.to_owned()));
+            }
+            if secondary_button(ui, "服务条款 ↗", Some(vec2(0.0, 30.0)), 12.0).clicked() {
+                actions.push(UiAction::OpenExternal(TERMS_URL.to_owned()));
+            }
+            if secondary_button(ui, "隐私政策 ↗", Some(vec2(0.0, 30.0)), 12.0).clicked() {
+                actions.push(UiAction::OpenExternal(PRIVACY_URL.to_owned()));
+            }
+            if secondary_button(ui, "退款政策 ↗", Some(vec2(0.0, 30.0)), 12.0).clicked() {
+                actions.push(UiAction::OpenExternal(REFUND_URL.to_owned()));
             }
         });
     });

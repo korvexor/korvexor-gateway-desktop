@@ -109,12 +109,20 @@ fn get_bearer(service: &str, url: &str, access_token: &str) -> Result<(u16, Vec<
     read_bounded_response(service, response)
 }
 
-pub fn register_personal(email: &str, password: &str) -> Result<ParsedRegister, String> {
-    let url = format!("{ACCOUNTS_ROOT}/v1/auth/register/personal");
-    let payload = json!({
+const LEGAL_TERMS_VERSION: &str = "2026-12-29";
+
+fn register_request_payload(email: &str, password: &str) -> serde_json::Value {
+    json!({
         "email": email,
         "password": password,
-    });
+        "termsAccepted": true,
+        "termsVersion": LEGAL_TERMS_VERSION,
+    })
+}
+
+pub fn register_personal(email: &str, password: &str) -> Result<ParsedRegister, String> {
+    let url = format!("{ACCOUNTS_ROOT}/v1/auth/register/personal");
+    let payload = register_request_payload(email, password);
     let (status, body) = send_json("Korvexor 账号服务", &url, None, &payload)?;
     parse_register_response(email, status, &body)
 }
@@ -263,5 +271,14 @@ mod tests {
         assert_eq!(payload["email"], "user@example.com");
         assert_eq!(payload["password"], "secret-pass");
         assert_eq!(payload["remember"], true);
+    }
+
+    #[test]
+    fn register_payload_includes_terms_consent() {
+        let payload = register_request_payload("user@example.com", "Password123");
+        assert_eq!(payload["email"], "user@example.com");
+        assert_eq!(payload["password"], "Password123");
+        assert_eq!(payload["termsAccepted"], true);
+        assert_eq!(payload["termsVersion"], "2026-12-29");
     }
 }

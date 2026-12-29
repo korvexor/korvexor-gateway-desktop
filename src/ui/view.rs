@@ -54,6 +54,7 @@ pub(super) enum UiAction {
     SubmitRegister {
         email: String,
         password: String,
+        terms_accepted: bool,
     },
     SubmitVerify {
         code: String,
@@ -779,11 +780,15 @@ impl GatewayApp {
             UiAction::BackToRegister => {
                 self.model.account_back_to_register();
             }
-            UiAction::SubmitRegister { email, password } => {
+            UiAction::SubmitRegister {
+                email,
+                password,
+                terms_accepted,
+            } => {
                 if self.model.busy || self.model.account_loading {
                     return;
                 }
-                match validate_register_inputs(&email, &password) {
+                match validate_register_inputs(&email, &password, terms_accepted) {
                     Ok((email, password)) => {
                         let _ = self.next_account_epoch();
                         self.model.account_form.clear_notices();

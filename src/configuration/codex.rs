@@ -227,6 +227,7 @@ fn merge_codex_configuration(doc: &mut DocumentMut, requested: &Provider) -> Res
     }
     set_value(provider, "base_url", Value::from(&requested.base_url));
     set_value(provider, "wire_api", Value::from(WIRE_API));
+    set_value(provider, "requires_openai_auth", Value::from(false));
     if let Some(url) = &requested.catalog_url {
         set_value(provider, CATALOG_URL, Value::from(url));
     }
@@ -323,6 +324,13 @@ fn restore_managed_provider(
     }
     if provider.get("wire_api").and_then(Item::as_str) == Some(WIRE_API) {
         provider.remove("wire_api");
+    }
+    if provider
+        .get("requires_openai_auth")
+        .and_then(Item::as_bool)
+        == Some(false)
+    {
+        provider.remove("requires_openai_auth");
     }
     if let Some(url) = &applied.catalog_url
         && provider.get(CATALOG_URL).and_then(Item::as_str) == Some(url)
@@ -981,5 +989,22 @@ mod tests {
                 assert_eq!(restored[CATALOG_JSON].as_str(), Some("cc-switch.json"));
             }
         }
+    }
+
+    #[test]
+    fn codex_sets_requires_openai_auth_false_and_restores_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(CONFIG);
+        let helper = dir.path().join("credential-helper");
+        apply_codex(dir.path(), "https://api.korvexor.cn", AUTO_MODEL, &helper).unwrap();
+        let doc = parse(Some(&fs::read_to_string(&file).unwrap())).unwrap();
+        assert_eq!(
+            doc["model_providers"]["korvexor"]["requires_openai_auth"].as_bool(),
+            Some(false)
+        );
+        assert!(codex_is_configured(dir.path()).unwrap());
+
+        restore_codex(dir.path()).unwrap();
+        assert!(!file.exists());
     }
 }

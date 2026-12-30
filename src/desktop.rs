@@ -10,10 +10,12 @@ use crate::gateway::{
     AUTO_MODEL, CLAUDE_AUTO_MODEL, GATEWAY_ROOT, KeyCheck, Protocol, evaluate_model_catalog,
     validate_key,
 };
+use crate::storage::StateStore;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod account_service;
@@ -285,6 +287,7 @@ enum Location {
 pub struct Desktop {
     location: Location,
     helper: PathBuf,
+    state: Arc<StateStore>,
     #[cfg(test)]
     faults: RefCell<TestFaults>,
 }
@@ -296,12 +299,14 @@ impl Desktop {
             .tempdir()
             .map_err(|_| "无法创建隔离开发目录")?;
         let helper = directory.path().join("credential-helper");
+        let state = Arc::new(StateStore::open_in_memory()?);
         Ok(Self {
             location: Location::Sandbox {
                 directory,
                 vault: RefCell::default(),
             },
             helper,
+            state,
             #[cfg(test)]
             faults: RefCell::default(),
         })
@@ -314,12 +319,29 @@ impl Desktop {
     ))]
     pub fn installed(home: PathBuf, data: PathBuf, helper: PathBuf) -> Result<Self, String> {
         fs::create_dir_all(&data).map_err(|_| "无法创建应用数据目录")?;
+        let state = Arc::new(StateStore::open(&data.join(crate::storage::STATE_DB_FILENAME))?);
         Ok(Self {
             location: Location::Live { home, data },
             helper,
+            state,
             #[cfg(test)]
             faults: RefCell::default(),
         })
+    }
+
+    pub fn state_store(&self) -> Arc<StateStore> {
+        Arc::clone(&self.state)
+    }
+
+    pub fn any_saved_api_key(&self) -> Option<String> {
+        for client in Client::ALL {
+            if let Ok(Some(key)) = self.read_key(client, KeySlot::Active)
+                && !key.trim().is_empty()
+            {
+                return Some(key);
+            }
+        }
+        None
     }
 
     pub fn is_sandbox(&self) -> bool {
@@ -330,9 +352,47 @@ impl Desktop {
         self.data()
     }
 
+    /// Fast, subprocess-free read of the cached `AccountSummary` from local SQLite3 so Frame 1
+    /// immediately shows the signed-in user's tier/plan even when offline.
+    pub fn cached_account_summary(&self) -> Option<crate::account::AccountSummary> {
+        if self.is_sandbox() {
+            return None;
+        }
+        #[cfg(all(
+            feature = "live",
+            any(windows, target_os = "macos"),
+            not(debug_assertions)
+        ))]
+        {
+            if read_account_session().ok().flatten().is_none() {
+                return None;
+            }
+            if let Ok(Some(summary)) = self.state.read_account_summary()
+                && summary.signed_in
+            {
+                return Some(summary);
+            }
+            if let Ok(store) = crate::storage::live_state_store()
+                && let Ok(Some(summary)) = store.read_account_summary()
+                && summary.signed_in
+            {
+                return Some(summary);
+            }
+        }
+        None
+    }
+
     /// Fast, subprocess-free read of the cached signed-in account email (if any) from local OS
     /// credential storage so Frame 1 can hydrate account state with zero layout flash.
     pub fn cached_account_email(&self) -> Option<String> {
+        if let Some(email) = self
+            .cached_account_summary()
+            .and_then(|summary| summary.email)
+            .map(|e| e.trim().to_owned())
+            .filter(|e| !e.is_empty())
+        {
+            return Some(email);
+        }
         #[cfg(all(
             feature = "live",
             any(windows, target_os = "macos"),
@@ -1814,7 +1874,7 @@ where
     any(windows, target_os = "macos"),
     not(debug_assertions)
 ))]
-pub fn read_account_session() -> Result<Option<crate::account::AccountSession>, String> {
+fn read_legacy_keyring_account_session() -> Result<Option<crate::account::AccountSession>, String> {
     let access = credentials::read_account_slot(credentials::AccountSlot::Access)?;
     let refresh = credentials::read_account_slot(credentials::AccountSlot::Refresh)?;
     if access.as_deref().is_none_or(|value| value.trim().is_empty())
@@ -1834,7 +1894,30 @@ pub fn read_account_session() -> Result<Option<crate::account::AccountSession>, 
     any(windows, target_os = "macos"),
     not(debug_assertions)
 ))]
+pub fn read_account_session() -> Result<Option<crate::account::AccountSession>, String> {
+    if let Ok(store) = crate::storage::live_state_store() {
+        if let Ok(Some(session)) = store.read_session() {
+            return Ok(Some(session));
+        }
+        // Transparent one-time migration from legacy 4-slot OS keyring entries.
+        if let Ok(Some(legacy)) = read_legacy_keyring_account_session() {
+            let _ = store.save_session(&legacy);
+            return Ok(Some(legacy));
+        }
+        return Ok(None);
+    }
+    read_legacy_keyring_account_session()
+}
+
+#[cfg(all(
+    feature = "live",
+    any(windows, target_os = "macos"),
+    not(debug_assertions)
+))]
 pub fn save_account_session(session: &crate::account::AccountSession) -> Result<(), String> {
+    if let Ok(store) = crate::storage::live_state_store() {
+        return store.save_session(session);
+    }
     write_account_session_atomic(
         [
             credentials::AccountSlot::Refresh,
@@ -1854,7 +1937,8 @@ pub fn save_account_session(session: &crate::account::AccountSession) -> Result<
     not(debug_assertions)
 ))]
 pub fn clear_account_session() -> Result<(), String> {
-    clear_all_slots(
+    let sqlite_result = crate::storage::live_state_store().and_then(|store| store.clear_session());
+    let keyring_result = clear_all_slots(
         [
             credentials::AccountSlot::Access,
             credentials::AccountSlot::Refresh,
@@ -1862,7 +1946,8 @@ pub fn clear_account_session() -> Result<(), String> {
             credentials::AccountSlot::AuthOrigin,
         ],
         |slot| credentials::set_account_slot(slot, None),
-    )
+    );
+    sqlite_result.or(keyring_result)
 }
 
 #[cfg(test)]

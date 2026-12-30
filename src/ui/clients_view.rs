@@ -1151,6 +1151,25 @@ fn render_inline_key_editor_card(
                 }
             }
         });
+
+        let fresh_pc_tip = match client {
+            Client::Codex => Some(loc.t(
+                "提示：若 Codex Desktop 提示登录 ChatGPT，可直接使用 Codex CLI，无需 OpenAI 账号。",
+                "Tip: If Codex Desktop prompts ChatGPT sign-in, Codex CLI works directly with no OpenAI account.",
+            )),
+            Client::Claude => Some(loc.t(
+                "提示：macOS 版 Claude Desktop 需先开启 Developer Mode 再导入第三方配置。",
+                "Tip: macOS Claude Desktop requires enabling Developer Mode before importing 3P config.",
+            )),
+            _ => None,
+        };
+        if let Some(tip) = fresh_pc_tip {
+            ui.add_space(6.0);
+            ui.add(
+                Label::new(RichText::new(tip).size(11.0).color(Palette::MUTED)).truncate(),
+            )
+            .on_hover_text(tip);
+        }
     });
 }
 

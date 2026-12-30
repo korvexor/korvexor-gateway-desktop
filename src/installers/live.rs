@@ -6,8 +6,9 @@ use super::transfer::{
     backoff_delay, sleep_interruptible,
 };
 use super::{InstallerGrant, SavedInstaller, extract_codex_bundle, verify_installer_bytes};
+use crate::account::CONSOLE_API_ROOT;
 use crate::desktop::Client;
-use crate::gateway::{GATEWAY_ROOT, validate_key};
+use crate::gateway::validate_key;
 use reqwest::blocking::{Client as Http, Response};
 use reqwest::header::{CONTENT_RANGE, RANGE};
 use serde::Deserialize;
@@ -70,7 +71,7 @@ fn authorization(client: Client, key: &str) -> Result<InstallerGrant, (Option<u1
     let deadline = Instant::now() + AUTH_TIMEOUT;
     let mut response = http(AUTH_TIMEOUT)
         .map_err(|err| (None, err))?
-        .post(format!("{GATEWAY_ROOT}/v1/desktop/download-authorizations"))
+        .post(format!("{CONSOLE_API_ROOT}/v1/desktop/download-authorizations"))
         .bearer_auth(key)
         .header("Content-Type", "application/json")
         .body(request.to_string())

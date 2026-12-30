@@ -8,7 +8,6 @@ use crate::desktop::worker::{
     FOCUS_REFRESH_DEBOUNCE_SECS, SupportDir, Worker, WorkerCommand,
 };
 use crate::desktop::{Client, Desktop};
-use crate::gateway::GATEWAY_ROOT;
 use crate::ui::components::{
     ellipsize_to_width, horizontal_divider, quiet_button, quiet_button_colored, sidebar_nav_item,
 };
@@ -94,6 +93,10 @@ pub(super) enum UiAction {
     OpenOfficialDownload(Client),
 
     RunAllDiagnostics,
+    OpenDiagnosticUploadModal,
+    ConfirmDiagnosticReportUpload(String),
+    CloseDiagnosticUploadModal,
+    ClearDiagnosticEvents,
 
     SaveSettings(AppSettings),
     SetLaunchOnStartup(bool),
@@ -726,6 +729,18 @@ impl GatewayApp {
                     }
                 }
             },
+
+            AppEvent::DiagnosticReportPreviewReady(result) => {
+                self.model.apply_diagnostic_report_preview(result);
+            }
+
+            AppEvent::DiagnosticReportUploaded(result) => {
+                self.model.apply_diagnostic_report_uploaded(result);
+            }
+
+            AppEvent::DiagnosticEventsCleared(result) => {
+                self.model.apply_diagnostic_events_cleared(result);
+            }
         }
     }
 
@@ -972,6 +987,33 @@ impl GatewayApp {
                 self.model.settings = next.normalized();
                 self.worker
                     .dispatch(WorkerCommand::SaveSettings(self.model.settings.clone()));
+            }
+            UiAction::OpenDiagnosticUploadModal => {
+                let consent_mode = if self.model.settings.diagnostics_auto_upload {
+                    "auto_opt_in"
+                } else {
+                    "manual"
+                };
+                let locale = self.model.locale.code().to_owned();
+                self.model.begin_diagnostic_report_preview();
+                self.worker.dispatch(WorkerCommand::PreviewDiagnosticReport {
+                    consent_mode: consent_mode.to_owned(),
+                    locale,
+                });
+            }
+            UiAction::ConfirmDiagnosticReportUpload(payload_json) => {
+                if self.model.diagnostic_upload.uploading {
+                    return;
+                }
+                self.model.begin_diagnostic_report_upload();
+                self.worker
+                    .dispatch(WorkerCommand::UploadDiagnosticReport { payload_json });
+            }
+            UiAction::CloseDiagnosticUploadModal => {
+                self.model.close_diagnostic_upload_modal();
+            }
+            UiAction::ClearDiagnosticEvents => {
+                self.worker.dispatch(WorkerCommand::ClearDiagnosticEvents);
             }
             UiAction::SetLaunchOnStartup(enabled) => {
                 self.worker
@@ -1949,17 +1991,6 @@ impl GatewayApp {
                                     .truncate(),
                                 )
                                 .on_hover_text(&self.model.global_status);
-                            } else {
-                                let node_label = if loc.is_en() {
-                                    format!("Gateway {GATEWAY_ROOT}")
-                                } else {
-                                    format!("节点 {GATEWAY_ROOT}")
-                                };
-                                ui.label(
-                                    RichText::new(node_label)
-                                        .size(11.5)
-                                        .color(Palette::MUTED),
-                                );
                             }
                         },
                     );
@@ -2126,6 +2157,10 @@ impl eframe::App for GatewayApp {
                     );
                 }
             });
+
+        if self.model.diagnostic_upload.open {
+            diagnostics_view::render_diagnostic_upload_modal(ctx, &mut self.model, &mut actions);
+        }
 
         self.execute_actions(ctx, actions);
         self.handle_frameless_resize(ctx);

@@ -228,9 +228,37 @@ impl InstallerJobs {
             };
             on_progress(initial_progress);
 
+            let state_store = desktop.lock().ok().map(|d| d.state_store());
+            let history_id = state_store
+                .as_ref()
+                .and_then(|store| store.record_download_start(client.id()).ok());
+
             let key = match account.resolve_live_download_key(desktop, client, key) {
                 Ok(key) => key,
                 Err(error) => {
+                    if let (Some(store), Some(id)) = (&state_store, history_id) {
+                        let _ = store.record_download_finish(
+                            id,
+                            None,
+                            None,
+                            "failed",
+                            None,
+                            Some(&error),
+                        );
+                    }
+                    if let Some(store) = &state_store {
+                        let _ = store.record_diagnostic_event(
+                            &crate::storage::NewDiagnosticEvent {
+                                level: "error".into(),
+                                component: "download".into(),
+                                error_code: "DOWNLOAD_AUTH_KEY_FAILED".into(),
+                                message: error.clone(),
+                                client: Some(client.id().to_owned()),
+                                http_status: None,
+                                latency_ms: None,
+                            },
+                        );
+                    }
                     if let Ok(mut pending) = self.0.lock() {
                         match previous_job {
                             Some(prev) => {
@@ -277,14 +305,58 @@ impl InstallerJobs {
                 job.cancel = None;
                 match result {
                     Ok(saved) => {
+                        if let (Some(store), Some(id)) = (&state_store, history_id) {
+                            let dir_str = saved.directory.display().to_string();
+                            let _ = store.record_download_finish(
+                                id,
+                                Some(&saved.version),
+                                None,
+                                "ready",
+                                Some(&dir_str),
+                                None,
+                            );
+                        }
                         job.progress = ready_progress(&saved);
                         job.saved = Some(saved);
                     }
                     Err(error) if error == CANCELLED_ERROR => {
+                        if let (Some(store), Some(id)) = (&state_store, history_id) {
+                            let _ = store.record_download_finish(
+                                id,
+                                None,
+                                None,
+                                "cancelled",
+                                None,
+                                None,
+                            );
+                        }
                         job.progress.phase = "cancelled".into();
                         job.progress.message = "已取消本次下载。".into();
                     }
                     Err(error) => {
+                        if let (Some(store), Some(id)) = (&state_store, history_id) {
+                            let _ = store.record_download_finish(
+                                id,
+                                None,
+                                None,
+                                "failed",
+                                None,
+                                Some(&error),
+                            );
+                        }
+                        if let Some(store) = &state_store {
+                            let _ = store.record_diagnostic_event(
+                                &crate::storage::NewDiagnosticEvent {
+                                    level: "error".into(),
+                                    component: "download".into(),
+                                    error_code: "DOWNLOAD_FAILED".into(),
+                                    message: error.clone(),
+                                    client: Some(client.id().to_owned()),
+                                    http_status: None,
+                                    latency_ms: None,
+                                },
+                            );
+                        }
                         job.progress.phase = "failed".into();
                         job.progress.message = error;
                     }

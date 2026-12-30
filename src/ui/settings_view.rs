@@ -869,6 +869,26 @@ fn render_gateway_and_data_section(ui: &mut Ui, model: &AppModel, actions: &mut 
         horizontal_divider(ui);
         ui.add_space(10.0);
 
+        render_setting_toggle_row(
+            ui,
+            loc.t("自动上报异常日志", "Auto-upload error logs"),
+            loc.t(
+                "默认关闭。开启后，仅在发生连接或配置异常时自动上报脱敏错误摘要（不含密钥与个人路径，保留 30 天）。",
+                "Off by default. When enabled, automatically sends redacted error summaries on failures (no keys or local paths; retained 30 days).",
+            ),
+            model.settings.diagnostics_auto_upload,
+            !model.busy,
+            || {
+                let mut next = model.settings.clone();
+                next.diagnostics_auto_upload = !next.diagnostics_auto_upload;
+                actions.push(UiAction::SaveSettings(next));
+            },
+        );
+
+        ui.add_space(10.0);
+        horizontal_divider(ui);
+        ui.add_space(10.0);
+
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
             if ui
@@ -912,6 +932,20 @@ fn render_gateway_and_data_section(ui: &mut Ui, model: &AppModel, actions: &mut 
                 .clicked()
             {
                 actions.push(UiAction::OpenSupportDir(SupportDir::Downloads));
+            }
+            if ui
+                .add_enabled_ui(!model.busy, |ui| {
+                    secondary_button(
+                        ui,
+                        loc.t("清除本地错误日志", "Clear local error logs"),
+                        Some(vec2(0.0, 30.0)),
+                        12.0,
+                    )
+                })
+                .inner
+                .clicked()
+            {
+                actions.push(UiAction::ClearDiagnosticEvents);
             }
         });
     });

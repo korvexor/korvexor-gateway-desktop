@@ -13,6 +13,7 @@ pub struct CursorSetupGuide {
 pub fn cursor_setup_checklist(locale: Locale) -> Vec<&'static str> {
     match locale {
         Locale::ZhCn => vec![
+            "0. 首次使用需登录免费 Cursor 账号（无需 OpenAI / Anthropic 账号或 Cursor Pro 订阅）",
             "1. 打开 Cursor，按 Ctrl+Shift+J（macOS 为 Cmd+Shift+J）进入 Settings → Models",
             "2. 在 Models 列表点击 + Add Model，添加 korvexor/auto",
             "3. 展开 API Keys，开启 OpenAI API Key 与 Override OpenAI Base URL",
@@ -20,6 +21,7 @@ pub fn cursor_setup_checklist(locale: Locale) -> Vec<&'static str> {
             "5. 回到本工具点击「已完成」（自定义端点用于 Chat / Agent，Tab 补全仍走 Cursor 内置服务）",
         ],
         Locale::EnUs => vec![
+            "0. First-time setup: sign in with a free Cursor account once (no OpenAI/Anthropic/Pro plan needed)",
             "1. Open Cursor, press Ctrl+Shift+J (Cmd+Shift+J on macOS) → Settings → Models",
             "2. Click + Add Model and add korvexor/auto",
             "3. Expand API Keys, enable OpenAI API Key & Override OpenAI Base URL",
@@ -90,7 +92,8 @@ mod tests {
         assert!(guide.checklist.iter().any(|step| step.contains("korvexor/auto")));
 
         let en_steps = cursor_setup_checklist(Locale::EnUs);
-        assert_eq!(en_steps.len(), 5);
+        assert_eq!(en_steps.len(), 6);
+        assert!(en_steps[0].contains("free Cursor account"));
         assert!(en_steps.iter().any(|step| step.contains("+ Add Model")));
         assert!(en_steps.iter().any(|step| step.contains("Override OpenAI Base URL")));
     }

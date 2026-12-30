@@ -261,6 +261,61 @@ pub fn create_desktop_api_key(access_token: &str, label: &str) -> Result<KeyCrea
     parse_key_create_response(status, &body)
 }
 
+/// Uploads a pre-redacted JSON diagnostic report payload to
+/// `POST https://console-api.korvexor.cn/v1/desktop/diagnostics/reports`.
+pub fn upload_diagnostic_report(
+    bearer_token: &str,
+    payload_json: &str,
+) -> Result<crate::storage::DiagnosticReportUploadResult, String> {
+    if !is_valid_token(bearer_token) {
+        return Err("请先登录 Korvexor 账号或配置有效凭据后再上传诊断报告".into());
+    }
+    if payload_json.len() > 64 * 1024 {
+        return Err("诊断报告体积超出 64KB 限制".into());
+    }
+    let http = account_http()?;
+    let url = format!("{CONSOLE_API_ROOT}/v1/desktop/diagnostics/reports");
+    let response = http
+        .post(&url)
+        .bearer_auth(bearer_token)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .body(payload_json.to_owned())
+        .send()
+        .map_err(|error| map_transport_error("Korvexor 诊断服务", &error))?;
+    let (status, body) = read_bounded_response("Korvexor 诊断服务", response)?;
+    match status {
+        200 | 201 => {
+            let parsed: serde_json::Value = serde_json::from_slice(&body)
+                .map_err(|_| "诊断服务返回的数据格式无效".to_string())?;
+            let data = parsed.get("data").unwrap_or(&parsed);
+            let report_id = data
+                .get("reportId")
+                .or_else(|| data.get("report_id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "诊断服务未返回有效的报告编号".to_string())?
+                .to_owned();
+            let expires_at = data
+                .get("expiresAt")
+                .or_else(|| data.get("expires_at"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            Ok(crate::storage::DiagnosticReportUploadResult {
+                report_id,
+                expires_at,
+            })
+        }
+        401 | 403 => Err("登录状态已失效，请重新登录 Korvexor 账号后再上传诊断报告".into()),
+        413 => Err("诊断报告体积超出服务端限制".into()),
+        429 => Err("诊断报告上传过于频繁，请稍后再试".into()),
+        _ => Err(format!("上传诊断报告失败（HTTP {status}），请稍后重试")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

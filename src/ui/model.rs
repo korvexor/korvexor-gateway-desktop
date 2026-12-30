@@ -9,6 +9,7 @@ use crate::desktop::installer_jobs::InstallProgress;
 use crate::desktop::settings::AppSettings;
 use crate::desktop::updater::{PendingUpdate, StagedUpdate, UpdateCheckOutcome, UpdateUiState};
 use crate::desktop::{Action, Client, ClientState, Status};
+use crate::storage::{DiagnosticReportPreview, DiagnosticReportUploadResult};
 use crate::ui::i18n::Locale;
 use std::fmt;
 
@@ -632,6 +633,17 @@ pub struct DiagnosticEntry {
     pub detail: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiagnosticUploadModalState {
+    pub open: bool,
+    pub loading_preview: bool,
+    pub uploading: bool,
+    pub preview: Option<DiagnosticReportPreview>,
+    pub uploaded: Option<DiagnosticReportUploadResult>,
+    pub error: Option<String>,
+    pub copied_id: bool,
+}
+
 pub struct AppModel {
     pub sandbox: bool,
     pub locale: Locale,
@@ -655,6 +667,7 @@ pub struct AppModel {
     pub cdk_redeem: CdkRedeemState,
     pub diagnostics: [Option<DiagnosticEntry>; Client::COUNT],
     pub diagnostics_running: bool,
+    pub diagnostic_upload: DiagnosticUploadModalState,
     pub clients: [ClientState; Client::COUNT],
     pub account: AccountSummary,
     pub installs: [Option<InstallProgress>; Client::COUNT],
@@ -703,6 +716,7 @@ impl Default for AppModel {
             cdk_redeem: CdkRedeemState::default(),
             diagnostics: std::array::from_fn(|_| None),
             diagnostics_running: false,
+            diagnostic_upload: DiagnosticUploadModalState::default(),
             clients: [
                 initial_client_state(Client::Codex),
                 initial_client_state(Client::Claude),
@@ -782,6 +796,89 @@ impl AppModel {
                 || non_empty_opt(c.key_mask.as_deref()).is_some()
                 || non_empty_opt(c.profile_path.as_deref()).is_some()
         })
+    }
+
+    pub fn begin_diagnostic_report_preview(&mut self) {
+        self.diagnostic_upload = DiagnosticUploadModalState {
+            open: true,
+            loading_preview: true,
+            uploading: false,
+            preview: None,
+            uploaded: None,
+            error: None,
+            copied_id: false,
+        };
+    }
+
+    pub fn apply_diagnostic_report_preview(
+        &mut self,
+        result: Result<DiagnosticReportPreview, String>,
+    ) {
+        self.diagnostic_upload.loading_preview = false;
+        match result {
+            Ok(preview) => {
+                self.diagnostic_upload.preview = Some(preview);
+                self.diagnostic_upload.error = None;
+            }
+            Err(err) => {
+                self.diagnostic_upload.preview = None;
+                self.diagnostic_upload.error = Some(err);
+            }
+        }
+    }
+
+    pub fn begin_diagnostic_report_upload(&mut self) {
+        self.diagnostic_upload.uploading = true;
+        self.diagnostic_upload.error = None;
+        self.diagnostic_upload.uploaded = None;
+        self.diagnostic_upload.copied_id = false;
+    }
+
+    pub fn apply_diagnostic_report_uploaded(
+        &mut self,
+        result: Result<DiagnosticReportUploadResult, String>,
+    ) {
+        self.diagnostic_upload.uploading = false;
+        match result {
+            Ok(uploaded) => {
+                let id = uploaded.report_id.clone();
+                self.diagnostic_upload.uploaded = Some(uploaded);
+                self.diagnostic_upload.error = None;
+                self.global_status = if self.locale.is_en() {
+                    format!("Diagnostic report uploaded (ID: {id})")
+                } else {
+                    format!("诊断报告已上传（编号：{id}）")
+                };
+                self.global_status_error = false;
+            }
+            Err(err) => {
+                self.diagnostic_upload.error = Some(err);
+            }
+        }
+    }
+
+    pub fn close_diagnostic_upload_modal(&mut self) {
+        self.diagnostic_upload = DiagnosticUploadModalState::default();
+    }
+
+    pub fn apply_diagnostic_events_cleared(&mut self, result: Result<usize, String>) {
+        match result {
+            Ok(count) => {
+                let msg = if self.locale.is_en() {
+                    format!("Cleared {count} local error log(s).")
+                } else {
+                    format!("已清除 {count} 条本地错误日志。")
+                };
+                self.settings_feedback = Some((msg.clone(), false));
+                self.global_status = msg;
+                self.global_status_error = false;
+            }
+            Err(err) => {
+                self.settings_feedback = Some((err.clone(), true));
+                self.global_status = err;
+                self.global_status_error = true;
+            }
+        }
     }
 
     /// Synchronously hydrates initial local state before Frame 1 so startup renders the final
@@ -2834,6 +2931,58 @@ mod tests {
         assert_eq!(
             model.format_last_refresh_label(1_700_000_180).as_deref(),
             Some("Auto-check · 3m ago")
+        );
+    }
+
+    #[test]
+    fn diagnostic_upload_modal_and_clear_events_state_transitions() {
+        let mut model = AppModel::new();
+        assert!(!model.diagnostic_upload.open);
+        assert!(!model.settings.diagnostics_auto_upload);
+
+        model.begin_diagnostic_report_preview();
+        assert!(model.diagnostic_upload.open);
+        assert!(model.diagnostic_upload.loading_preview);
+
+        let preview = DiagnosticReportPreview {
+            payload_json: "{\"schema_version\":1}".into(),
+            payload_bytes: 20,
+            event_count: 2,
+            install_id: "inst-123".into(),
+            consent_mode: "manual".into(),
+        };
+        model.apply_diagnostic_report_preview(Ok(preview.clone()));
+        assert!(!model.diagnostic_upload.loading_preview);
+        assert_eq!(model.diagnostic_upload.preview, Some(preview));
+        assert!(model.diagnostic_upload.error.is_none());
+
+        model.begin_diagnostic_report_upload();
+        assert!(model.diagnostic_upload.uploading);
+
+        model.apply_diagnostic_report_uploaded(Ok(DiagnosticReportUploadResult {
+            report_id: "DR-42".into(),
+            expires_at: Some("2027-01-30T00:00:00Z".into()),
+        }));
+        assert!(!model.diagnostic_upload.uploading);
+        assert_eq!(
+            model
+                .diagnostic_upload
+                .uploaded
+                .as_ref()
+                .map(|r| r.report_id.as_str()),
+            Some("DR-42")
+        );
+        assert!(model.global_status.contains("DR-42"));
+
+        model.close_diagnostic_upload_modal();
+        assert!(!model.diagnostic_upload.open);
+        assert!(model.diagnostic_upload.preview.is_none());
+
+        model.locale = Locale::EnUs;
+        model.apply_diagnostic_events_cleared(Ok(5));
+        assert_eq!(
+            model.settings_feedback,
+            Some(("Cleared 5 local error log(s).".into(), false))
         );
     }
 }

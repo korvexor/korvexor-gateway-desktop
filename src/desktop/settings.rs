@@ -28,6 +28,8 @@ pub struct AppSettings {
     pub show_claude_desktop: bool,
     #[serde(default)]
     pub locale: Option<Locale>,
+    #[serde(default)]
+    pub diagnostics_auto_upload: bool,
 }
 
 impl Default for AppSettings {
@@ -43,6 +45,7 @@ impl Default for AppSettings {
             close_to_tray: true,
             show_claude_desktop: false,
             locale: None,
+            diagnostics_auto_upload: false,
         }
     }
 }
@@ -66,6 +69,7 @@ impl AppSettings {
             close_to_tray: self.close_to_tray,
             show_claude_desktop: self.show_claude_desktop,
             locale: self.locale,
+            diagnostics_auto_upload: self.diagnostics_auto_upload,
         }
     }
 
@@ -171,6 +175,7 @@ mod tests {
             close_to_tray: false,
             show_claude_desktop: true,
             locale: Some(Locale::EnUs),
+            diagnostics_auto_upload: true,
         };
         let saved = save_settings_to_dir(dir.path(), &settings).expect("save ok");
         assert_eq!(saved.schema_version, SETTINGS_SCHEMA_VERSION);
@@ -207,6 +212,7 @@ mod tests {
         assert!(loaded.close_to_tray);
         assert!(!loaded.show_claude_desktop);
         assert_eq!(loaded.locale, None);
+        assert!(!loaded.diagnostics_auto_upload);
         assert_eq!(loaded.effective_locale(), Locale::detect_system());
     }
 

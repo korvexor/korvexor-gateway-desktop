@@ -198,6 +198,25 @@ fn render_relay_installer_card(
             };
             ui.add(Label::new(RichText::new(desc).size(11.5).color(Palette::INK_SUB)).wrap());
 
+            let fresh_pc_note = match client {
+                Client::Codex => Some(loc.t(
+                    "提示：若桌面版提示登录 ChatGPT，用下方 CLI 命令即可免 OpenAI 账号直接使用。",
+                    "Tip: If Desktop prompts ChatGPT sign-in, use the CLI below — no OpenAI account needed.",
+                )),
+                Client::Claude => Some(loc.t(
+                    "提示：macOS 版需开启 Developer Mode 导入配置；终端用户可用下方 Claude Code。",
+                    "Tip: macOS requires Developer Mode import; terminal users can use Claude Code below.",
+                )),
+                _ => None,
+            };
+            if let Some(note) = fresh_pc_note {
+                ui.add_space(3.0);
+                ui.add(
+                    Label::new(RichText::new(note).size(11.0).color(Palette::MUTED)).truncate(),
+                )
+                .on_hover_text(note);
+            }
+
             // Optional CLI hint for Codex
             if let Some(hint) = card.install_hint {
                 ui.add_space(6.0);

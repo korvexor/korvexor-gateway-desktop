@@ -822,13 +822,16 @@ impl<B: AccountBackend, S: SessionStore> AccountService<B, S> {
             email: resolved_email,
             auth_origin: AuthOrigin::Oidc,
         };
+        // Persist the new session BEFORE fetching summary so any 401 refresh path sees
+        // the saved session instead of an empty store.
+        self.save_new_session(&session)?;
         let summary = self.fetch_summary_best_effort(&session);
         if session.email.is_empty()
             && let Some(summary_email) = summary.email.as_deref()
         {
             session.email = summary_email.to_owned();
+            let _ = self.save_new_session(&session);
         }
-        self.save_new_session(&session)?;
         Ok(summary)
     }
 
@@ -1248,5 +1251,82 @@ mod proactive_refresh_tests {
             false
         );
         assert!(store_unauth.read_session().unwrap().is_none());
+    }
+
+    #[test]
+    fn complete_oidc_exchange_persists_session_before_fetching_summary() {
+        struct ObservingBackend {
+            store: MemorySessionStore,
+            saw_saved_during_summary: AtomicBool,
+        }
+
+        impl AccountBackend for ObservingBackend {
+            fn register_personal(&self, _: &str, _: &str) -> Result<ParsedRegister, String> {
+                unimplemented!()
+            }
+            fn verify_email(&self, _: &str, _: &str) -> Result<AccountSession, String> {
+                unimplemented!()
+            }
+            fn resend_code(&self, _: &str) -> Result<ResendResponse, String> {
+                unimplemented!()
+            }
+            fn login(&self, _: &str, _: &str) -> Result<ParsedLogin, String> {
+                unimplemented!()
+            }
+            fn refresh(&self, _: &str, _: &str) -> Result<RefreshFetch, String> {
+                unimplemented!()
+            }
+            fn exchange_oidc_code(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<OidcTokenFetch, String> {
+                Ok(OidcTokenFetch::Tokens {
+                    access_token: "oidc_access_1".into(),
+                    refresh_token: "oidc_refresh_1".into(),
+                })
+            }
+            fn fetch_oidc_userinfo_email(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn fetch_desktop_summary(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<SummaryFetch, String> {
+                if self.store.read_session().unwrap().is_some() {
+                    self.saw_saved_during_summary.store(true, Ordering::Release);
+                }
+                Ok(SummaryFetch::Ok(AccountSummary::basic_fallback(
+                    "sso@example.com",
+                )))
+            }
+            fn create_desktop_api_key(&self, _: &str, _: &str) -> Result<KeyCreateFetch, String> {
+                unimplemented!()
+            }
+        }
+
+        let store = MemorySessionStore::default();
+        let backend = ObservingBackend {
+            store: store.clone(),
+            saw_saved_during_summary: AtomicBool::new(false),
+        };
+        let service = AccountService::new(backend, store.clone());
+        let summary = service
+            .complete_oidc_exchange("code", "http://127.0.0.1/cb", "verifier")
+            .expect("oidc exchange should succeed");
+        assert!(summary.signed_in);
+        assert!(
+            service
+                .backend
+                .saw_saved_during_summary
+                .load(Ordering::Acquire),
+            "session MUST be saved before fetch_summary_best_effort is called"
+        );
+        assert_eq!(
+            store.read_session().unwrap().unwrap().email,
+            "sso@example.com"
+        );
     }
 }

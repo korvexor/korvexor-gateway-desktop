@@ -115,7 +115,7 @@ impl InstallerGrant {
             || url.password().is_some()
             || url.query().is_some()
             || url.fragment().is_some()
-            || url.path() != path
+            || !url.path().eq_ignore_ascii_case(&path)
         {
             return Err("下载地址与授权的安装包不匹配".into());
         }
@@ -133,11 +133,11 @@ impl InstallerGrant {
         };
         if !valid_type
             || self.filename.is_empty()
-            || self.filename.len() > 120
+            || self.filename.len() > 180
             || !self
                 .filename
                 .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b" ._-".contains(&byte))
+                .all(|byte| byte.is_ascii_alphanumeric() || b" ._-+()".contains(&byte))
             || !self
                 .filename
                 .to_ascii_lowercase()
@@ -150,7 +150,7 @@ impl InstallerGrant {
             || !self
                 .download_token
                 .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-~".contains(&byte))
             || self.version.is_empty()
             || self.version.len() > 64
             || !self
@@ -249,3 +249,32 @@ mod live;
     not(debug_assertions)
 ))]
 pub use live::{download_installer, download_installer_with_refresh};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grant_validation_accepts_server_aligned_token_filename_and_case_insensitive_sha() {
+        let sha_upper = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
+        let sha_lower = sha_upper.to_ascii_lowercase();
+        let long_name = format!("OpenAI+Codex_(x64)-{}.msix", "a".repeat(130));
+        assert!(long_name.len() > 120 && long_name.len() <= 180);
+        let grant = InstallerGrant {
+            download_url: format!(
+                "https://dl.korvexor.com/v1/installers/codex/windows/x64/{sha_lower}"
+            ),
+            download_token: "v1~token_with.tilde-123".into(),
+            filename: long_name,
+            sha256: sha_upper.into(),
+            size_bytes: 1024,
+            installer_type: "msix".into(),
+            signer: "0123456789abcdef".repeat(4),
+            version: "1.0.0+build.1".into(),
+            bundle_id: None,
+        };
+        grant
+            .validate("codex", "windows", "x64")
+            .expect("server-aligned grant should validate");
+    }
+}

@@ -25,6 +25,7 @@ public static class GatewayDataActions
     private static readonly string[] Clients = { "codex", "claude", "claude-code", "cursor", "opencode" };
     private static readonly string[] AccountCredentials = { "account-access", "account-refresh", "account-email", "account-auth-origin" };
     private static readonly string[] WhitelistedSubdirs = { "EBWebView", "logs", "downloads", "updates", "cache" };
+    private static readonly string[] StateDbFiles = { "state.db", "state.db-wal", "state.db-shm", "state.db-journal" };
 
     [CustomAction]
     public static ActionResult CheckGatewayData(Session session)
@@ -295,6 +296,15 @@ public static class GatewayDataActions
         return false;
     }
 
+    private static bool IsStateDbFile(string name)
+    {
+        foreach (string dbFile in StateDbFiles)
+        {
+            if (name == dbFile) return true;
+        }
+        return false;
+    }
+
     internal static bool CanRemoveFiles(string roaming, string local, string codex)
     {
         return CanRemoveFiles(null, roaming, local, codex, null, null);
@@ -332,7 +342,7 @@ public static class GatewayDataActions
             foreach (string path in Directory.EnumerateFileSystemEntries(unified))
             {
                 string name = Path.GetFileName(path);
-                if (name == OperationLock || name == SettingsFile)
+                if (name == OperationLock || name == SettingsFile || IsStateDbFile(name))
                 {
                     if (IsDirectoryOrMissing(path)) return false;
                     continue;
@@ -356,7 +366,7 @@ public static class GatewayDataActions
             foreach (string path in Directory.EnumerateFileSystemEntries(legacyRoaming))
             {
                 string name = Path.GetFileName(path);
-                if (name == OperationLock || name == SettingsFile)
+                if (name == OperationLock || name == SettingsFile || IsStateDbFile(name))
                 {
                     if (IsDirectoryOrMissing(path)) return false;
                     continue;
@@ -508,6 +518,11 @@ public static class GatewayDataActions
     {
         string settings = Path.Combine(root, SettingsFile);
         if (Attributes(settings).HasValue) File.Delete(settings);
+        foreach (string dbFile in StateDbFiles)
+        {
+            string dbPath = Path.Combine(root, dbFile);
+            if (Attributes(dbPath).HasValue) File.Delete(dbPath);
+        }
         foreach (string client in Clients)
         {
             string record = Path.Combine(root, client + "-lifecycle.json");

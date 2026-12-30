@@ -12,6 +12,10 @@ use crate::desktop::updater::{
     UpdateRuntime,
 };
 use crate::desktop::{Action, Client, Desktop, Status};
+pub use crate::storage::{
+    DiagnosticClientSummaryItem, DiagnosticReportPreview, DiagnosticReportUploadResult,
+    NewDiagnosticEvent,
+};
 use crate::ui::model::{ClientOperation, WEBSITE_URL};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -153,6 +157,14 @@ pub enum WorkerCommand {
         client: Client,
     },
     OpenWebsite,
+    PreviewDiagnosticReport {
+        consent_mode: String,
+        locale: String,
+    },
+    UploadDiagnosticReport {
+        payload_json: String,
+    },
+    ClearDiagnosticEvents,
 }
 
 impl fmt::Debug for WorkerCommand {
@@ -271,6 +283,19 @@ impl fmt::Debug for WorkerCommand {
                 .field("client", client)
                 .finish(),
             Self::OpenWebsite => write!(f, "OpenWebsite"),
+            Self::PreviewDiagnosticReport {
+                consent_mode,
+                locale,
+            } => f
+                .debug_struct("PreviewDiagnosticReport")
+                .field("consent_mode", consent_mode)
+                .field("locale", locale)
+                .finish(),
+            Self::UploadDiagnosticReport { payload_json } => f
+                .debug_struct("UploadDiagnosticReport")
+                .field("payload_bytes", &payload_json.len())
+                .finish(),
+            Self::ClearDiagnosticEvents => write!(f, "ClearDiagnosticEvents"),
         }
     }
 }
@@ -434,6 +459,46 @@ pub enum AppEvent {
         client: Option<Client>,
         result: Result<(), String>,
     },
+    DiagnosticReportPreviewReady(Result<DiagnosticReportPreview, String>),
+    DiagnosticReportUploaded(Result<DiagnosticReportUploadResult, String>),
+    DiagnosticEventsCleared(Result<usize, String>),
+}
+
+fn cache_account_summary(desktop: &Arc<Mutex<Desktop>>, summary: &AccountSummary) {
+    let Ok(service) = desktop.lock() else {
+        return;
+    };
+    if service.is_sandbox() {
+        return;
+    }
+    let store = service.state_store();
+    if summary.signed_in && !summary.degraded {
+        let _ = store.save_account_summary(summary);
+    } else if !summary.signed_in {
+        let _ = store.clear_account_summary();
+    }
+}
+
+fn record_diag_error(
+    desktop: &Arc<Mutex<Desktop>>,
+    component: &str,
+    error_code: &str,
+    client: Option<Client>,
+    message: &str,
+) {
+    let Ok(service) = desktop.lock() else {
+        return;
+    };
+    let store = service.state_store();
+    let _ = store.record_diagnostic_event(&NewDiagnosticEvent {
+        level: "error".into(),
+        component: component.into(),
+        error_code: error_code.into(),
+        message: message.into(),
+        client: client.map(|c| c.id().to_owned()),
+        http_status: None,
+        latency_ms: None,
+    });
 }
 
 pub struct Worker {
@@ -443,6 +508,7 @@ pub struct Worker {
     updater: UpdateRuntime,
     update_cancel: UpdateCancel,
     update_download_active: Arc<AtomicBool>,
+    installer_download_active: Arc<AtomicBool>,
     auto_refresh_active: Arc<AtomicBool>,
     oidc_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     activity: AppActivity,
@@ -475,6 +541,7 @@ impl Worker {
             updater: UpdateRuntime::new(),
             update_cancel: UpdateCancel::new(),
             update_download_active: Arc::new(AtomicBool::new(false)),
+            installer_download_active: Arc::new(AtomicBool::new(false)),
             auto_refresh_active: Arc::new(AtomicBool::new(false)),
             oidc_cancel: Arc::new(Mutex::new(None)),
             activity: AppActivity::new(),
@@ -519,6 +586,10 @@ impl Worker {
 
     pub fn is_update_downloading(&self) -> bool {
         self.update_download_active.load(Ordering::Acquire)
+    }
+
+    pub fn is_installer_downloading(&self) -> bool {
+        self.installer_download_active.load(Ordering::Acquire)
     }
 
     pub fn is_auto_refreshing(&self) -> bool {
@@ -588,7 +659,11 @@ impl Worker {
                         return;
                     }
                     let account_summary = if include_account {
-                        account.summary(&desktop).ok().map(Box::new)
+                        let summary = account.summary(&desktop).ok();
+                        if let Some(ref s) = summary {
+                            cache_account_summary(&desktop, s);
+                        }
+                        summary.map(Box::new)
                     } else {
                         None
                     };
@@ -657,7 +732,26 @@ impl Worker {
                                 let status = service.status();
                                 match op_result {
                                     Ok(action) => (Ok((action, status)), None),
-                                    Err(error) => (Err(error), Some(status)),
+                                    Err(error) => {
+                                        let code = match operation {
+                                            ClientOperation::TestInference => "GATEWAY_TEST_FAILED",
+                                            ClientOperation::Apply => "CLIENT_APPLY_FAILED",
+                                            ClientOperation::Restore => "CLIENT_RESTORE_FAILED",
+                                            _ => "CLIENT_OP_FAILED",
+                                        };
+                                        let _ = service.state_store().record_diagnostic_event(
+                                            &NewDiagnosticEvent {
+                                                level: "error".into(),
+                                                component: "gateway".into(),
+                                                error_code: code.into(),
+                                                message: error.clone(),
+                                                client: Some(client.id().to_owned()),
+                                                http_status: None,
+                                                latency_ms: None,
+                                            },
+                                        );
+                                        (Err(error), Some(status))
+                                    }
                                 }
                             }
                             Err(_) => (Err("桌面服务不可用".into()), None),
@@ -683,7 +777,27 @@ impl Worker {
                 let tx = self.tx.clone();
                 let ctx = self.ctx.clone();
                 std::thread::spawn(move || {
-                    let result = account.summary(&desktop).map(Box::new);
+                    let result = match account.summary(&desktop) {
+                        Ok(summary) => {
+                            cache_account_summary(&desktop, &summary);
+                            Ok(Box::new(summary))
+                        }
+                        Err(error) => {
+                            record_diag_error(&desktop, "auth", "ACCOUNT_REFRESH_FAILED", None, &error);
+                            let cached = desktop
+                                .lock()
+                                .ok()
+                                .and_then(|d| d.cached_account_summary())
+                                .map(|mut s| {
+                                    s.degraded = true;
+                                    Box::new(s)
+                                });
+                            match cached {
+                                Some(summary) => Ok(summary),
+                                None => Err(error),
+                            }
+                        }
+                    };
                     Self::emit(&tx, &ctx, AppEvent::AccountLoaded { epoch, result });
                 });
             }
@@ -748,6 +862,16 @@ impl Worker {
                 let ctx = self.ctx.clone();
                 std::thread::spawn(move || {
                     let result = account.login(&desktop, &email, &password).map(Box::new);
+                    match &result {
+                        Ok(resp) => {
+                            if let Some(ref summary) = resp.summary {
+                                cache_account_summary(&desktop, summary);
+                            }
+                        }
+                        Err(error) => {
+                            record_diag_error(&desktop, "auth", "LOGIN_FAILED", None, error);
+                        }
+                    }
                     let status = if let Ok(ref resp) = result
                         && resp.status == "signed_in"
                     {
@@ -775,6 +899,12 @@ impl Worker {
                     let result = account
                         .login_with_oidc(&desktop, &cancel_flag)
                         .map(Box::new);
+                    match &result {
+                        Ok(summary) => cache_account_summary(&desktop, summary),
+                        Err(error) => {
+                            record_diag_error(&desktop, "auth", "OIDC_LOGIN_FAILED", None, error);
+                        }
+                    }
                     if let Ok(mut slot) = oidc_cancel_slot.lock()
                         && slot
                             .as_ref()
@@ -853,6 +983,9 @@ impl Worker {
                 let ctx = self.ctx.clone();
                 std::thread::spawn(move || {
                     let result = account.logout(&desktop).map(Box::new);
+                    if let Ok(ref summary) = result {
+                        cache_account_summary(&desktop, summary);
+                    }
                     Self::emit(&tx, &ctx, AppEvent::LoggedOut(result));
                 });
             }
@@ -1029,40 +1162,51 @@ impl Worker {
             }
 
             WorkerCommand::PrepareInstaller { client, key } => {
-                let guard = match self.activity.begin() {
-                    Ok(guard) => guard,
-                    Err(error) => {
-                        let downloads = paths::download_dir().ok();
-                        let fallback_progress = self
-                            .installers
-                            .progress(downloads.as_deref(), client)
-                            .ok()
-                            .flatten();
-                        Self::emit(
-                            &self.tx,
-                            &self.ctx,
-                            AppEvent::InstallerPrepared {
-                                client,
-                                result: Err(error),
-                                fallback_progress,
-                                status: None,
-                            },
-                        );
-                        return;
-                    }
-                };
+                // Non-blocking background download: uses its own AtomicBool separate from
+                // global AppActivity so downloads never lock out Configure, Test, or Refresh.
+                if self
+                    .installer_download_active
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    let downloads = paths::download_dir().ok();
+                    let fallback_progress = self
+                        .installers
+                        .progress(downloads.as_deref(), client)
+                        .ok()
+                        .flatten();
+                    Self::emit(
+                        &self.tx,
+                        &self.ctx,
+                        AppEvent::InstallerPrepared {
+                            client,
+                            result: Err("已有安装包正在下载，请稍候".into()),
+                            fallback_progress,
+                            status: None,
+                        },
+                    );
+                    return;
+                }
                 let desktop = Arc::clone(&self.desktop);
                 let account = self.account.clone();
                 let installers = self.installers.clone();
+                let download_active = Arc::clone(&self.installer_download_active);
                 let tx = self.tx.clone();
                 let ctx = self.ctx.clone();
                 std::thread::spawn(move || {
+                    struct FlagReset(Arc<AtomicBool>);
+                    impl Drop for FlagReset {
+                        fn drop(&mut self) {
+                            self.0.store(false, Ordering::Release);
+                        }
+                    }
+                    let _reset = FlagReset(download_active);
+
                     let downloads_dir = match paths::download_dir() {
                         Ok(dir) => dir,
                         Err(error) => {
                             let fallback_progress =
                                 installers.progress(None, client).ok().flatten();
-                            drop(guard);
                             Self::emit(
                                 &tx,
                                 &ctx,
@@ -1101,7 +1245,6 @@ impl Worker {
                         None
                     };
                     let status = desktop.lock().ok().map(|d| d.status());
-                    drop(guard);
                     Self::emit(
                         &tx,
                         &ctx,
@@ -1442,6 +1585,110 @@ impl Worker {
                     );
                 });
             }
+
+            WorkerCommand::PreviewDiagnosticReport {
+                consent_mode,
+                locale,
+            } => {
+                let desktop = Arc::clone(&self.desktop);
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let result = desktop
+                        .lock()
+                        .map_err(|_| "桌面服务不可用".to_string())
+                        .and_then(|service| {
+                            let status = service.status();
+                            let client_summary: Vec<DiagnosticClientSummaryItem> = status
+                                .clients
+                                .into_iter()
+                                .map(|c| {
+                                    DiagnosticClientSummaryItem {
+                                        client_id: c.client.id().to_owned(),
+                                        installed: c.installed,
+                                        managed: c.configured,
+                                        status: Some(c.configuration_state.to_owned()),
+                                        version: c.version,
+                                    }
+                                })
+                                .collect();
+                            service.state_store().build_diagnostic_report_preview(
+                                &consent_mode,
+                                &locale,
+                                client_summary,
+                            )
+                        });
+                    Self::emit(&tx, &ctx, AppEvent::DiagnosticReportPreviewReady(result));
+                });
+            }
+
+            WorkerCommand::UploadDiagnosticReport { payload_json } => {
+                let desktop = Arc::clone(&self.desktop);
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let is_sandbox = desktop.lock().is_ok_and(|d| d.is_sandbox());
+                    let result = if is_sandbox {
+                        Ok(DiagnosticReportUploadResult {
+                            report_id: "DR-SANDBOX-0001".into(),
+                            expires_at: None,
+                        })
+                    } else {
+                        #[cfg(all(
+                            feature = "live",
+                            any(windows, target_os = "macos"),
+                            not(debug_assertions)
+                        ))]
+                        {
+                            let bearer = crate::desktop::read_account_session()
+                                .ok()
+                                .flatten()
+                                .map(|s| s.access_token)
+                                .or_else(|| {
+                                    desktop.lock().ok().and_then(|d| d.any_saved_api_key())
+                                });
+                            match bearer {
+                                Some(token) => {
+                                    crate::account::live::upload_diagnostic_report(
+                                        &token,
+                                        &payload_json,
+                                    )
+                                }
+                                None => Err(
+                                    "请先登录 Korvexor 账号或配置有效凭据后再上传诊断报告"
+                                        .into(),
+                                ),
+                            }
+                        }
+                        #[cfg(not(all(
+                            feature = "live",
+                            any(windows, target_os = "macos"),
+                            not(debug_assertions)
+                        )))]
+                        {
+                            let _ = &payload_json;
+                            Ok(DiagnosticReportUploadResult {
+                                report_id: "DR-DEV-0001".into(),
+                                expires_at: None,
+                            })
+                        }
+                    };
+                    Self::emit(&tx, &ctx, AppEvent::DiagnosticReportUploaded(result));
+                });
+            }
+
+            WorkerCommand::ClearDiagnosticEvents => {
+                let desktop = Arc::clone(&self.desktop);
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let result = desktop
+                        .lock()
+                        .map_err(|_| "桌面服务不可用".to_string())
+                        .and_then(|service| service.state_store().clear_diagnostic_events());
+                    Self::emit(&tx, &ctx, AppEvent::DiagnosticEventsCleared(result));
+                });
+            }
         }
     }
 }
@@ -1560,5 +1807,67 @@ mod tests {
         assert!(!is_plain_real_dir(&file_path));
         assert!(open_verified_directory(&file_path, "denied").is_err());
         assert!(is_plain_real_dir(dir.path()));
+    }
+
+    #[test]
+    fn diagnostic_report_preview_upload_clear_and_nonblocking_installer_download() {
+        let desktop = Arc::new(Mutex::new(Desktop::sandbox().expect("sandbox desktop")));
+        let (tx, rx) = mpsc::channel();
+        let worker = Worker::new(desktop, None, tx, egui::Context::default());
+
+        // PrepareInstaller must NOT be blocked when global AppActivity is held!
+        let guard = worker.activity.begin().expect("acquire activity");
+        worker.dispatch(WorkerCommand::PrepareInstaller {
+            client: Client::Codex,
+            key: None,
+        });
+        let event = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("PrepareInstaller should complete without waiting for AppActivity");
+        match event {
+            AppEvent::InstallerPrepared { client, result, .. } => {
+                assert_eq!(client, Client::Codex);
+                assert!(result.is_err()); // sandbox rejects actual download
+            }
+            _ => panic!("expected InstallerPrepared event"),
+        }
+        drop(guard);
+
+        // Preview -> Upload -> Clear diagnostic events roundtrip in sandbox.
+        worker.dispatch(WorkerCommand::PreviewDiagnosticReport {
+            consent_mode: "manual".into(),
+            locale: "zh-CN".into(),
+        });
+        let preview = match rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("preview event")
+        {
+            AppEvent::DiagnosticReportPreviewReady(Ok(p)) => p,
+            _ => panic!("expected DiagnosticReportPreviewReady(Ok)"),
+        };
+        assert_eq!(preview.consent_mode, "manual");
+        assert!(preview.payload_bytes > 0);
+
+        worker.dispatch(WorkerCommand::UploadDiagnosticReport {
+            payload_json: preview.payload_json,
+        });
+        match rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("upload event")
+        {
+            AppEvent::DiagnosticReportUploaded(Ok(res)) => {
+                assert_eq!(res.report_id, "DR-SANDBOX-0001");
+            }
+            _ => panic!("expected DiagnosticReportUploaded(Ok)"),
+        }
+
+        worker.dispatch(WorkerCommand::ClearDiagnosticEvents);
+        match rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("clear event")
+        {
+            AppEvent::DiagnosticEventsCleared(Ok(_)) => {}
+            _ => panic!("expected DiagnosticEventsCleared(Ok)"),
+        }
     }
 }

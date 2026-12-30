@@ -312,6 +312,16 @@ mod platform {
 
 pub use platform::SystemTray;
 
+/// Brings the desktop window back to the foreground on Windows (e.g. after browser OAuth callback).
+pub fn focus_window(hwnd: Option<isize>) {
+    #[cfg(windows)]
+    if let Some(hwnd) = hwnd {
+        win32_wake::reveal_and_focus(hwnd);
+    }
+    #[cfg(not(windows))]
+    let _ = hwnd;
+}
+
 /// Extracts the Win32 `HWND` from an `eframe::CreationContext` when running on Windows.
 pub fn extract_win32_hwnd(cc: &eframe::CreationContext<'_>) -> Option<isize> {
     #[cfg(windows)]

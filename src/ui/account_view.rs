@@ -1,7 +1,8 @@
+use crate::account::{extract_cdk_code_from_text, validate_cdk_code};
 use crate::ui::components::{
     accent_soft_button, card_frame, danger_button, horizontal_divider, inline_confirm_strip,
-    labeled_divider, link_button, pill_chip, primary_button, profile_stat_card, progress_bar,
-    quiet_button, secondary_button, tab_button,
+    kpi_stat_card, labeled_divider, link_button, pill_chip, primary_button, progress_bar,
+    quiet_button, read_clipboard_text, secondary_button, tab_button,
 };
 use crate::ui::i18n::Locale;
 use crate::ui::model::{
@@ -11,7 +12,7 @@ use crate::ui::theme::{Metrics, Palette};
 use crate::ui::view::UiAction;
 use egui::{
     Align, Color32, CornerRadius, FontId, Frame, Image, Key, Label, Layout, Margin, Rect, RichText,
-    Shadow, Stroke, TextEdit, TextureHandle, Ui, pos2, vec2,
+    ScrollArea, Shadow, Stroke, TextEdit, TextureHandle, Ui, pos2, vec2,
 };
 
 pub(super) fn render_account_view(
@@ -28,95 +29,107 @@ pub(super) fn render_account_view(
     let can_resend = model.can_resend_code();
     let console_url = model.console_url();
     let upgrade_url = model.profile_upgrade_url();
+    let redeem_url = model.redeem_url();
     let pending_web_login_url = model.pending_web_login_url.clone();
     let pending_logout_confirm = matches!(model.pending_confirm, Some(InlineConfirm::Logout));
+    let sandbox = model.sandbox;
 
-    if model.account_form.panel == AccountPanel::Profile {
-        render_signed_in_profile(
-            ui,
-            &profile_view,
-            locked,
-            pending_logout_confirm,
-            &console_url,
-            &upgrade_url,
-            loc,
-            actions,
-        );
-        return;
-    }
+    ScrollArea::vertical()
+        .id_salt("account_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if model.account_form.panel == AccountPanel::Profile {
+                render_signed_in_profile(
+                    ui,
+                    &profile_view,
+                    &mut model.cdk_redeem,
+                    locked,
+                    sandbox,
+                    pending_logout_confirm,
+                    &console_url,
+                    &upgrade_url,
+                    &redeem_url,
+                    loc,
+                    actions,
+                );
+                return;
+            }
 
-    let avail_w = ui.available_width();
-    let avail_h = ui.available_height();
-    let split_w = avail_w.min(940.0).max(580.0_f32.min(avail_w));
-    let side_pad = ((avail_w - split_w) * 0.5).max(0.0);
-    let card_min_h = (avail_h - 12.0).clamp(420.0, 520.0);
-    let top_pad = ((avail_h - card_min_h) * 0.25).clamp(2.0, 14.0);
+            let avail_w = ui.available_width();
+            let avail_h = ui.available_height();
+            let split_w = avail_w.min(940.0).max(580.0_f32.min(avail_w));
+            let side_pad = ((avail_w - split_w) * 0.5).max(0.0);
+            let card_min_h = (avail_h - 12.0).clamp(420.0, 540.0);
+            let top_pad = ((avail_h - card_min_h) * 0.2).clamp(2.0, 12.0);
 
-    ui.add_space(top_pad);
-    ui.horizontal_top(|ui| {
-        if side_pad > 0.0 {
-            ui.add_space(side_pad);
-        }
+            ui.add_space(top_pad);
+            ui.horizontal_top(|ui| {
+                if side_pad > 0.0 {
+                    ui.add_space(side_pad);
+                }
 
-        let left_w = (split_w * 0.44).floor().max(240.0);
-        let right_w = (split_w - left_w).max(320.0);
+                let left_w = (split_w * 0.44).floor().max(240.0);
+                let right_w = (split_w - left_w).max(320.0);
 
-        // Unified Split Card Container (fits cleanly without vertical scrollbar)
-        Frame::new()
-            .fill(Palette::CARD)
-            .stroke(Stroke::new(1.0_f32, Palette::CARD_BORDER))
-            .shadow(Shadow {
-                offset: [0, 2],
-                blur: 8,
-                spread: 0,
-                color: Palette::CARD_SHADOW,
-            })
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::ZERO)
-            .show(ui, |ui| {
-                ui.set_width(split_w);
-                ui.set_min_height(card_min_h);
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
+                // Unified Split Card Container
+                Frame::new()
+                    .fill(Palette::CARD)
+                    .stroke(Stroke::new(1.0_f32, Palette::CARD_BORDER))
+                    .shadow(Shadow {
+                        offset: [0, 2],
+                        blur: 8,
+                        spread: 0,
+                        color: Palette::CARD_SHADOW,
+                    })
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::ZERO)
+                    .show(ui, |ui| {
+                        ui.set_width(split_w);
+                        ui.set_min_height(card_min_h);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
 
-                    // Left Panel (~44%): Deep-Slate Gradient Brand Showcase
-                    render_brand_split_panel(ui, left_w, card_min_h, logo, loc);
+                            // Left Panel (~44%): Deep-Slate Gradient Brand Showcase
+                            render_brand_split_panel(ui, left_w, card_min_h, logo, loc);
 
-                    // Right Panel (~56%): Auth Surface
-                    ui.allocate_ui_with_layout(
-                        vec2(right_w, card_min_h),
-                        Layout::top_down(Align::LEFT),
-                        |ui| {
-                            Frame::new()
-                                .fill(Palette::CARD)
-                                .corner_radius(CornerRadius {
-                                    nw: 0,
-                                    sw: 0,
-                                    ne: 12,
-                                    se: 12,
-                                })
-                                .inner_margin(Margin::symmetric(24, 18))
-                                .show(ui, |ui| {
-                                    let inner_w = (right_w - 48.0).max(260.0);
-                                    ui.set_width(inner_w);
-                                    ui.set_min_height((card_min_h - 36.0).max(340.0));
-                                    render_auth_right_panel(
-                                        ui,
-                                        &mut model.account_form,
-                                        locked,
-                                        oidc_pending,
-                                        &resend_label,
-                                        can_resend,
-                                        &pending_web_login_url,
-                                        loc,
-                                        actions,
-                                    );
-                                });
-                        },
-                    );
-                });
+                            // Right Panel (~56%): Auth Surface
+                            ui.allocate_ui_with_layout(
+                                vec2(right_w, card_min_h),
+                                Layout::top_down(Align::LEFT),
+                                |ui| {
+                                    Frame::new()
+                                        .fill(Palette::CARD)
+                                        .corner_radius(CornerRadius {
+                                            nw: 0,
+                                            sw: 0,
+                                            ne: 12,
+                                            se: 12,
+                                        })
+                                        .inner_margin(Margin::symmetric(24, 18))
+                                        .show(ui, |ui| {
+                                            let inner_w = (right_w - 48.0).max(260.0);
+                                            ui.set_width(inner_w);
+                                            ui.set_min_height((card_min_h - 36.0).max(340.0));
+                                            render_auth_right_panel(
+                                                ui,
+                                                &mut model.account_form,
+                                                &mut model.oidc_error,
+                                                locked,
+                                                oidc_pending,
+                                                &resend_label,
+                                                can_resend,
+                                                &pending_web_login_url,
+                                                loc,
+                                                actions,
+                                            );
+                                        });
+                                },
+                            );
+                        });
+                    });
             });
-    });
+            ui.add_space(10.0);
+        });
 }
 
 fn paint_vertical_gradient(
@@ -285,8 +298,8 @@ fn render_brand_split_panel(
                         (
                             loc.t("签名自动更新", "Signed Auto-Updates"),
                             loc.t(
-                                "Ed25519 双重校验，长对话自动省 Token",
-                                "Ed25519 verified builds with automatic token savings",
+                                "官方签名安全更新，长对话自动省 Token",
+                                "Signed updates with automatic token savings",
                             ),
                         ),
                     ] {
@@ -324,8 +337,8 @@ fn render_brand_split_panel(
                         ui.add(
                             Label::new(
                                 RichText::new(loc.t(
-                                    "账号与桌面端密钥存于系统安全凭据库；CLI 配置文件按最小权限写入本机目录",
-                                    "Credentials are stored in your OS keychain; CLI configs are written with minimal local permissions.",
+                                    "凭据由系统加密安全保存，仅写入对应工具配置",
+                                    "Credentials are encrypted by your OS and written only to tool configs.",
                                 ))
                                 .size(11.0)
                                 .color(Palette::BRAND_DARK_MUTED),
@@ -378,6 +391,7 @@ fn styled_auth_input(
 fn render_auth_right_panel(
     ui: &mut Ui,
     form: &mut crate::ui::model::AccountFormState,
+    oidc_error: &mut Option<String>,
     locked: bool,
     oidc_pending: bool,
     resend_label: &str,
@@ -403,8 +417,8 @@ fn render_auth_right_panel(
             "Redeem a 7-Day Pass or monthly code and configure clients in one click",
         ),
         AccountPanel::Login | AccountPanel::Profile => loc.t(
-            "同步套餐额度，一键签发配置密钥",
-            "Sync your plan quota and provision API keys automatically",
+            "登录后自动配置客户端，随时查看剩余额度",
+            "Auto-configure clients and track remaining quota after sign-in",
         ),
     };
     ui.label(RichText::new(subtitle).size(12.0).color(Palette::INK_SUB));
@@ -461,7 +475,7 @@ fn render_auth_right_panel(
                 .fill(Palette::ACCENT_SOFT)
                 .stroke(Stroke::new(1.0_f32, Palette::ACCENT_BORDER))
                 .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(12, 8))
+                .inner_margin(Margin::symmetric(12, 9))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
@@ -475,18 +489,30 @@ fn render_auth_right_panel(
                             .strong()
                             .color(Palette::ACCENT_INK),
                         );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if secondary_button(
-                                ui,
-                                loc.t("取消", "Cancel"),
-                                Some(vec2(64.0, 26.0)),
-                                12.0,
-                            )
-                            .clicked()
-                            {
-                                actions.push(UiAction::CancelOidcLogin);
-                            }
-                        });
+                    });
+                    ui.add_space(7.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 5.0);
+                        if accent_soft_button(
+                            ui,
+                            loc.t("重新打开浏览器", "Reopen Browser"),
+                            Some(vec2(0.0, 26.0)),
+                            12.0,
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::ReopenOidcBrowser);
+                        }
+                        if secondary_button(
+                            ui,
+                            loc.t("取消", "Cancel"),
+                            Some(vec2(64.0, 26.0)),
+                            12.0,
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::CancelOidcLogin);
+                        }
                     });
                 });
         } else {
@@ -507,6 +533,40 @@ fn render_auth_right_panel(
                     post_login_route: None,
                 });
             }
+        }
+
+        if let Some(oidc_err) = oidc_error.clone() {
+            ui.add_space(8.0);
+            Frame::new()
+                .fill(Palette::ERR_BG)
+                .stroke(Stroke::new(1.0_f32, Palette::ERR_BORDER))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(11, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let text_w = (ui.available_width() - 28.0).max(140.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(text_w, 0.0),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(&oidc_err)
+                                            .size(12.0)
+                                            .color(Palette::ERR_INK),
+                                    )
+                                    .wrap(),
+                                );
+                            },
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if quiet_button(ui, "✕", 11.5).clicked() {
+                                *oidc_error = None;
+                            }
+                        });
+                    });
+                });
         }
 
         ui.add_space(10.0);
@@ -878,10 +938,13 @@ fn render_auth_right_panel(
 fn render_signed_in_profile(
     ui: &mut Ui,
     profile_view: &crate::ui::model::AccountProfileView,
+    cdk_redeem: &mut crate::ui::model::CdkRedeemState,
     locked: bool,
+    sandbox: bool,
     pending_logout_confirm: bool,
     console_url: &str,
     upgrade_url: &str,
+    redeem_url: &str,
     loc: Locale,
     actions: &mut Vec<UiAction>,
 ) {
@@ -900,14 +963,14 @@ fn render_signed_in_profile(
             |ui| {
                 ui.set_width(content_w);
 
-                // Identity Hero Card
+                // 1. Identity Hero Card
                 card_frame()
                     .corner_radius(CornerRadius::same(Metrics::CARD_RADIUS))
                     .inner_margin(Margin::symmetric(18, 15))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            // Avatar Badge
+                            // Avatar Badge + Online Dot
                             let initial = profile_view
                                 .email
                                 .chars()
@@ -916,16 +979,16 @@ fn render_signed_in_profile(
                                 .map(|c| c.to_ascii_uppercase().to_string())
                                 .unwrap_or_else(|| "K".to_owned());
                             let (avatar_rect, _) =
-                                ui.allocate_exact_size(vec2(42.0, 42.0), egui::Sense::hover());
-                            ui.painter().rect_filled(
-                                avatar_rect,
-                                CornerRadius::same(21),
+                                ui.allocate_exact_size(vec2(44.0, 44.0), egui::Sense::hover());
+                            ui.painter().circle_filled(
+                                avatar_rect.center(),
+                                21.0,
                                 Palette::ACCENT,
                             );
                             let galley = ui.fonts(|f| {
                                 f.layout_no_wrap(
                                     initial,
-                                    FontId::proportional(17.0),
+                                    FontId::proportional(17.5),
                                     Color32::WHITE,
                                 )
                             });
@@ -937,24 +1000,33 @@ fn render_signed_in_profile(
                                 galley,
                                 Color32::WHITE,
                             );
+                            let dot_center =
+                                pos2(avatar_rect.center().x + 14.5, avatar_rect.center().y + 14.5);
+                            ui.painter().circle_filled(dot_center, 6.0, Palette::CARD);
+                            ui.painter()
+                                .circle_filled(dot_center, 4.3, Palette::OK_DOT);
 
                             ui.add_space(6.0);
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 3.0;
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label(
                                         RichText::new(&profile_view.email)
                                             .size(15.5)
                                             .strong()
                                             .color(Palette::INK),
                                     );
-                                    pill_chip(
-                                        ui,
-                                        &profile_view.tier,
-                                        Palette::ACCENT_SOFT,
-                                        Palette::ACCENT_BORDER,
-                                        Palette::ACCENT_INK,
-                                    );
+                                    let (pill_bg, pill_border, pill_fg) = if profile_view.quota_warn
+                                    {
+                                        (Palette::WARN_BG, Palette::WARN_BORDER, Palette::WARN_INK)
+                                    } else {
+                                        (
+                                            Palette::ACCENT_SOFT,
+                                            Palette::ACCENT_BORDER,
+                                            Palette::ACCENT_INK,
+                                        )
+                                    };
+                                    pill_chip(ui, &profile_view.tier, pill_bg, pill_border, pill_fg);
                                 });
                                 let ws_text = if loc.is_en() {
                                     format!("Workspace: {}", profile_view.workspace)
@@ -1025,7 +1097,7 @@ fn render_signed_in_profile(
 
                 ui.add_space(10.0);
 
-                // Account Metrics & Actions Card
+                // 2. Three High-Impact KPI Cards + Quota Meter
                 card_frame()
                     .corner_radius(CornerRadius::same(Metrics::CARD_RADIUS))
                     .inner_margin(Margin::symmetric(18, 15))
@@ -1033,35 +1105,36 @@ fn render_signed_in_profile(
                         let inner_w = ui.available_width();
                         ui.set_width(inner_w);
 
-                        let col_w = (inner_w - 12.0) / 2.0;
+                        let gap = 10.0;
+                        let col_w = ((inner_w - gap * 2.0) / 3.0).floor().max(140.0);
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 12.0;
-                            profile_stat_card(
+                            ui.spacing_mut().item_spacing.x = gap;
+                            kpi_stat_card(
                                 ui,
-                                loc.t("账号邮箱", "Email"),
-                                &profile_view.email,
+                                loc.t("剩余额度与有效期", "Quota & Expiry"),
+                                &profile_view.quota_value,
+                                &profile_view.quota_sub,
+                                if profile_view.quota_warn {
+                                    Palette::WARN_INK
+                                } else {
+                                    Palette::ACCENT_INK
+                                },
                                 col_w,
                             );
-                            profile_stat_card(
+                            kpi_stat_card(
                                 ui,
-                                loc.t("工作区", "Workspace"),
-                                &profile_view.workspace,
+                                loc.t("近 30 天已省额度", "30-Day Saved"),
+                                &profile_view.saved_value,
+                                &profile_view.saved_sub,
+                                Palette::OK_INK,
                                 col_w,
                             );
-                        });
-                        ui.add_space(9.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 12.0;
-                            profile_stat_card(
+                            kpi_stat_card(
                                 ui,
-                                loc.t("当前套餐", "Current Plan"),
-                                &profile_view.tier,
-                                col_w,
-                            );
-                            profile_stat_card(
-                                ui,
-                                loc.t("近 30 天用量与省量", "30-Day Usage & Savings"),
-                                &profile_view.usage_30d,
+                                loc.t("已配置工具数", "Configured Tools"),
+                                &profile_view.configured_value,
+                                &profile_view.configured_sub,
+                                Palette::INK,
                                 col_w,
                             );
                         });
@@ -1077,9 +1150,12 @@ fn render_signed_in_profile(
                                     ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
                                         ui.label(
-                                            RichText::new(loc.t("平台可用额度", "Platform Quota Remaining"))
-                                                .size(12.5)
-                                                .color(Palette::INK_SUB),
+                                            RichText::new(loc.t(
+                                                "平台可用额度",
+                                                "Platform Quota Remaining",
+                                            ))
+                                            .size(12.5)
+                                            .color(Palette::INK_SUB),
                                         );
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
@@ -1097,6 +1173,276 @@ fn render_signed_in_profile(
                                     progress_bar(ui, meter.percent, meter.warn);
                                 });
                         }
+                    });
+
+                ui.add_space(10.0);
+
+                // 3. Compact Inline「兑换卡密」Strip + Quick Console / Plan Management Links
+                card_frame()
+                    .corner_radius(CornerRadius::same(Metrics::CARD_RADIUS))
+                    .inner_margin(Margin::symmetric(18, 15))
+                    .show(ui, |ui| {
+                        let inner_w = ui.available_width();
+                        ui.set_width(inner_w);
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 3.0);
+                            ui.label(
+                                RichText::new(loc.t("兑换卡密", "Redeem Activation Code"))
+                                    .size(14.5)
+                                    .strong()
+                                    .color(Palette::INK),
+                            );
+                            ui.label(
+                                RichText::new(loc.t(
+                                    "输入 7天体验卡 / 月卡激活码，即时开通或续期",
+                                    "Enter a 7-Day Pass or monthly code to activate or renew",
+                                ))
+                                .size(12.0)
+                                .color(Palette::MUTED),
+                            );
+                        });
+
+                        ui.add_space(9.0);
+
+                        let cdk_locked = locked || cdk_redeem.busy;
+                        let input_non_empty = !cdk_redeem.code_input.trim().is_empty();
+                        let validation = validate_cdk_code(&cdk_redeem.code_input);
+                        let can_submit = !cdk_locked && validation.is_ok();
+                        let btn_label = if cdk_redeem.busy {
+                            loc.t("兑换中…", "Redeeming…")
+                        } else {
+                            loc.t("兑换", "Redeem")
+                        };
+
+                        let mut submit_now = false;
+                        let paste_btn_w = if loc.is_en() { 76.0 } else { 72.0 };
+                        let redeem_btn_w = if loc.is_en() { 88.0 } else { 76.0 };
+                        let input_w =
+                            (ui.available_width() - paste_btn_w - redeem_btn_w - 16.0).max(160.0);
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let resp = ui
+                                .add_enabled_ui(!cdk_locked, |ui| {
+                                    Frame::new()
+                                        .fill(Palette::SURFACE)
+                                        .stroke(Stroke::new(1.0_f32, Palette::CODE_BORDER))
+                                        .corner_radius(CornerRadius::same(7))
+                                        .inner_margin(Margin::symmetric(2, 1))
+                                        .show(ui, |ui| {
+                                            ui.add_sized(
+                                                vec2((input_w - 6.0).max(140.0), 32.0),
+                                                TextEdit::singleline(&mut cdk_redeem.code_input)
+                                                    .frame(false)
+                                                    .font(FontId::monospace(13.5))
+                                                    .hint_text(loc.t(
+                                                        "输入或粘贴激活码，例如 KXV-XXXX-XXXX-XXXX",
+                                                        "Enter or paste code, e.g. KXV-XXXX-XXXX-XXXX",
+                                                    ))
+                                                    .char_limit(64)
+                                                    .margin(Margin::symmetric(10, 6)),
+                                            )
+                                        })
+                                        .inner
+                                })
+                                .inner;
+                            if resp.changed() {
+                                cdk_redeem.feedback_err = None;
+                            }
+                            if resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(Key::Enter))
+                                && can_submit
+                            {
+                                submit_now = true;
+                            }
+
+                            if ui
+                                .add_enabled_ui(!cdk_locked, |ui| {
+                                    secondary_button(
+                                        ui,
+                                        loc.t("粘贴", "Paste"),
+                                        Some(vec2(paste_btn_w, 34.0)),
+                                        12.5,
+                                    )
+                                    .on_hover_text(loc.t(
+                                        "从剪贴板自动识别并填入 KXV- 激活码",
+                                        "Auto-detect and paste a KXV- code from clipboard",
+                                    ))
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                if let Some(raw) = read_clipboard_text()
+                                    && let Some(extracted) = extract_cdk_code_from_text(&raw)
+                                {
+                                    cdk_redeem.code_input = extracted;
+                                    cdk_redeem.feedback_err = None;
+                                } else {
+                                    cdk_redeem.feedback_err = Some(
+                                        loc.t(
+                                            "剪贴板中未检测到有效激活码，请先复制后再试",
+                                            "No valid activation code found in clipboard.",
+                                        )
+                                        .into(),
+                                    );
+                                }
+                            }
+
+                            if ui
+                                .add_enabled_ui(can_submit, |ui| {
+                                    primary_button(
+                                        ui,
+                                        btn_label,
+                                        Some(vec2(redeem_btn_w, 34.0)),
+                                        12.5,
+                                    )
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                submit_now = true;
+                            }
+                        });
+
+                        if submit_now {
+                            actions.push(UiAction::RedeemCdk);
+                        }
+
+                        ui.add_space(5.0);
+                        if input_non_empty {
+                            match &validation {
+                                Ok(normalized) => {
+                                    let ok_text = if loc.is_en() {
+                                        format!("✓ Ready to redeem: {normalized}")
+                                    } else {
+                                        format!("✓ 格式有效 · 将提交：{normalized}")
+                                    };
+                                    ui.label(
+                                        RichText::new(ok_text).size(11.5).color(Palette::OK_INK),
+                                    );
+                                }
+                                Err(err) => {
+                                    ui.label(
+                                        RichText::new(err).size(11.5).color(Palette::WARN_INK),
+                                    );
+                                }
+                            }
+                        } else if sandbox {
+                            ui.label(
+                                RichText::new(loc.t(
+                                    "沙盒演示码：输入 KXV-SANDBOX-PRO 模拟升级旗舰月卡，输入 KXV-FORBIDDEN 模拟权限提示。",
+                                    "Sandbox demo codes: KXV-SANDBOX-PRO (Max Monthly) or KXV-FORBIDDEN (403 error).",
+                                ))
+                                .size(11.5)
+                                .color(Palette::MUTED),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(loc.t(
+                                    "支持直接粘贴订单内容，自动提取 KXV- 激活码并忽略空格大小写。",
+                                    "Paste order text directly — KXV- codes are detected automatically.",
+                                ))
+                                .size(11.5)
+                                .color(Palette::MUTED),
+                            );
+                        }
+
+                        if let Some(ok_msg) = &cdk_redeem.feedback_ok {
+                            ui.add_space(8.0);
+                            Frame::new()
+                                .fill(Palette::OK_BG)
+                                .stroke(Stroke::new(1.0_f32, Palette::OK_BORDER))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(12, 9))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.allocate_ui_with_layout(
+                                        vec2(ui.available_width(), 38.0),
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            if primary_button(
+                                                ui,
+                                                loc.t("去配置", "Configure"),
+                                                Some(vec2(84.0, 28.0)),
+                                                12.0,
+                                            )
+                                            .clicked()
+                                            {
+                                                actions.push(UiAction::Navigate(
+                                                    WorkspaceRoute::Clients,
+                                                ));
+                                            }
+                                            ui.add_space(8.0);
+                                            let left_w = ui.available_width().max(120.0);
+                                            ui.allocate_ui_with_layout(
+                                                vec2(left_w, 36.0),
+                                                Layout::top_down(Align::LEFT),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(loc.t(
+                                                            "✓ 激活 / 续期成功",
+                                                            "✓ Activated / Renewed",
+                                                        ))
+                                                        .size(12.5)
+                                                        .strong()
+                                                        .color(Palette::OK_INK),
+                                                    );
+                                                    ui.add(
+                                                        Label::new(
+                                                            RichText::new(ok_msg)
+                                                                .size(11.5)
+                                                                .color(Palette::INK_SUB),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(ok_msg);
+                                                },
+                                            );
+                                        },
+                                    );
+                                });
+                        }
+
+                        if let Some(warn_msg) = &cdk_redeem.feedback_warn {
+                            ui.add_space(7.0);
+                            Frame::new()
+                                .fill(Palette::WARN_BG)
+                                .stroke(Stroke::new(1.0_f32, Palette::WARN_BORDER))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(11, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(warn_msg)
+                                                .size(12.0)
+                                                .color(Palette::WARN_INK),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                        }
+
+                        if let Some(err_msg) = &cdk_redeem.feedback_err {
+                            ui.add_space(7.0);
+                            Frame::new()
+                                .fill(Palette::ERR_BG)
+                                .stroke(Stroke::new(1.0_f32, Palette::ERR_BORDER))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(11, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(err_msg)
+                                                .size(12.0)
+                                                .color(Palette::ERR_INK),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                        }
 
                         ui.add_space(12.0);
                         horizontal_divider(ui);
@@ -1106,23 +1452,9 @@ fn render_signed_in_profile(
                             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                             if ui
                                 .add_enabled_ui(!locked, |ui| {
-                                    primary_button(
+                                    accent_soft_button(
                                         ui,
-                                        loc.t("套餐与 CDK", "Plan & CDK"),
-                                        Some(vec2(0.0, 30.0)),
-                                        12.5,
-                                    )
-                                })
-                                .inner
-                                .clicked()
-                            {
-                                actions.push(UiAction::Navigate(WorkspaceRoute::PlanCdk));
-                            }
-                            if ui
-                                .add_enabled_ui(!locked, |ui| {
-                                    secondary_button(
-                                        ui,
-                                        loc.t("控制台 ↗", "Console ↗"),
+                                        loc.t("打开控制台 ↗", "Open Console ↗"),
                                         Some(vec2(0.0, 30.0)),
                                         12.5,
                                     )
@@ -1134,9 +1466,10 @@ fn render_signed_in_profile(
                             }
                             if ui
                                 .add_enabled_ui(!locked, |ui| {
-                                    quiet_button(
+                                    secondary_button(
                                         ui,
-                                        loc.t("升级 / 绑自有 Key ↗", "Upgrade / Own Key ↗"),
+                                        loc.t("管理套餐 / 绑自有 Key ↗", "Manage Plan / Own Key ↗"),
+                                        Some(vec2(0.0, 30.0)),
                                         12.5,
                                     )
                                 })
@@ -1145,9 +1478,23 @@ fn render_signed_in_profile(
                             {
                                 actions.push(UiAction::OpenExternal(upgrade_url.to_owned()));
                             }
+                            if ui
+                                .add_enabled_ui(!locked, |ui| {
+                                    quiet_button(
+                                        ui,
+                                        loc.t("网页兑换 ↗", "Web Redeem ↗"),
+                                        12.0,
+                                    )
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                actions.push(UiAction::OpenExternal(redeem_url.to_owned()));
+                            }
                         });
                     });
             },
         );
     });
+    ui.add_space(10.0);
 }

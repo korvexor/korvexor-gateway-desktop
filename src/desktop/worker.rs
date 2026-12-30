@@ -103,6 +103,7 @@ pub enum WorkerCommand {
         password: String,
     },
     StartOidcLogin,
+    ReopenOidcBrowser,
     CancelOidcLogin,
     RedeemCdk {
         code: String,
@@ -212,6 +213,7 @@ impl fmt::Debug for WorkerCommand {
                 .field("password", &"[REDACTED]")
                 .finish(),
             Self::StartOidcLogin => write!(f, "StartOidcLogin"),
+            Self::ReopenOidcBrowser => write!(f, "ReopenOidcBrowser"),
             Self::CancelOidcLogin => write!(f, "CancelOidcLogin"),
             Self::RedeemCdk { .. } => f
                 .debug_struct("RedeemCdk")
@@ -511,6 +513,7 @@ pub struct Worker {
     installer_download_active: Arc<AtomicBool>,
     auto_refresh_active: Arc<AtomicBool>,
     oidc_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    oidc_auth_url: Arc<Mutex<Option<String>>>,
     activity: AppActivity,
     installed_executable: Option<PathBuf>,
     tx: mpsc::Sender<AppEvent>,
@@ -544,6 +547,7 @@ impl Worker {
             installer_download_active: Arc::new(AtomicBool::new(false)),
             auto_refresh_active: Arc::new(AtomicBool::new(false)),
             oidc_cancel: Arc::new(Mutex::new(None)),
+            oidc_auth_url: Arc::new(Mutex::new(None)),
             activity: AppActivity::new(),
             installed_executable,
             tx,
@@ -890,14 +894,18 @@ impl Worker {
                 {
                     prev.store(true, Ordering::Release);
                 }
+                if let Ok(mut url_slot) = self.oidc_auth_url.lock() {
+                    *url_slot = None;
+                }
                 let desktop = Arc::clone(&self.desktop);
                 let account = self.account.clone();
                 let oidc_cancel_slot = Arc::clone(&self.oidc_cancel);
+                let oidc_url_slot = Arc::clone(&self.oidc_auth_url);
                 let tx = self.tx.clone();
                 let ctx = self.ctx.clone();
                 std::thread::spawn(move || {
                     let result = account
-                        .login_with_oidc(&desktop, &cancel_flag)
+                        .login_with_oidc_with_url_slot(&desktop, &cancel_flag, Some(&oidc_url_slot))
                         .map(Box::new);
                     match &result {
                         Ok(summary) => cache_account_summary(&desktop, summary),
@@ -911,6 +919,9 @@ impl Worker {
                             .is_some_and(|current| Arc::ptr_eq(current, &cancel_flag))
                     {
                         *slot = None;
+                        if let Ok(mut url_slot) = oidc_url_slot.lock() {
+                            *url_slot = None;
+                        }
                     }
                     let status = if result.is_ok() {
                         desktop.lock().ok().map(|d| d.status())
@@ -921,11 +932,38 @@ impl Worker {
                 });
             }
 
+            WorkerCommand::ReopenOidcBrowser => {
+                let url = self
+                    .oidc_auth_url
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.clone());
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let result = match url {
+                        Some(target) => AccountRuntime::open_account_link(&target),
+                        None => AccountRuntime::open_account_link(crate::account::ACCOUNTS_ROOT),
+                    };
+                    Self::emit(
+                        &tx,
+                        &ctx,
+                        AppEvent::ExternalLinkOpened {
+                            client: None,
+                            result,
+                        },
+                    );
+                });
+            }
+
             WorkerCommand::CancelOidcLogin => {
                 if let Ok(mut slot) = self.oidc_cancel.lock()
                     && let Some(flag) = slot.take()
                 {
                     flag.store(true, Ordering::Release);
+                }
+                if let Ok(mut url_slot) = self.oidc_auth_url.lock() {
+                    *url_slot = None;
                 }
             }
 

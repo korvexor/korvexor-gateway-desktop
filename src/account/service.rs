@@ -21,9 +21,9 @@ fn unix_now_secs() -> u64 {
 const SANDBOX_VERIFY_CODE: &str = "123456";
 const SANDBOX_RETRY_AFTER_SECONDS: u64 = 60;
 const SANDBOX_TRIAL_TOKENS: u64 = 100_000;
-pub const SANDBOX_CDK_PRO: &str = "KVX-SANDBOX-PRO";
-pub const SANDBOX_CDK_FORBIDDEN: &str = "KVX-FORBIDDEN";
-pub const SANDBOX_CDK_USED: &str = "KVX-USED";
+pub const SANDBOX_CDK_PRO: &str = "KXV-SANDBOX-PRO";
+pub const SANDBOX_CDK_FORBIDDEN: &str = "KXV-FORBIDDEN";
+pub const SANDBOX_CDK_USED: &str = "KXV-USED";
 
 pub fn client_key_label(client: Client) -> &'static str {
     match client {
@@ -278,9 +278,22 @@ impl AccountBackend for SandboxAccountBackend {
             requests_30d: 0,
             saved_tokens_30d: 0,
             saved_pct_30d: 0.0,
-            subscription_plan_name: state
-                .redeemed_pro
-                .then(|| "旗舰月卡（30天）".into()),
+            subscription_plan_name: Some(
+                if state.redeemed_pro {
+                    "旗舰月卡"
+                } else {
+                    "7天体验卡"
+                }
+                .into(),
+            ),
+            subscription_plan_name_en: Some(
+                if state.redeemed_pro {
+                    "Max Monthly"
+                } else {
+                    "7-Day Pass"
+                }
+                .into(),
+            ),
             subscription_ends_at: state.subscription_ends_at.clone(),
             ..AccountSummary::signed_out()
         }))
@@ -296,7 +309,8 @@ impl AccountBackend for SandboxAccountBackend {
             .map_err(|_| "沙盒账号状态不可用".to_string())?;
         if state.redeemed_pro {
             Ok(SubscriptionFetch::Ok(SubscriptionSnapshot {
-                plan_display_name: Some("旗舰月卡（30天）".into()),
+                plan_display_name: Some("旗舰月卡".into()),
+                plan_display_name_en: Some("Max Monthly".into()),
                 target_tier: Some("std_monthly".into()),
                 ends_at: state.subscription_ends_at.clone(),
             }))
@@ -309,17 +323,17 @@ impl AccountBackend for SandboxAccountBackend {
         if access_token.trim().is_empty() {
             return Ok(RedeemFetch::Unauthorized);
         }
-        if code == SANDBOX_CDK_FORBIDDEN {
+        if code == SANDBOX_CDK_FORBIDDEN || code == "KVX-FORBIDDEN" {
             return Err(
                 "当前账号无权在该工作区兑换套餐（需要工作区管理员权限），请联系管理员或切换个人工作区"
                     .into(),
             );
         }
-        if code == SANDBOX_CDK_USED {
+        if code == SANDBOX_CDK_USED || code == "KVX-USED" {
             return Err("该兑换码已被使用".into());
         }
-        if code != SANDBOX_CDK_PRO {
-            return Err("兑换码无效或已过期（沙盒模式请使用 KVX-SANDBOX-PRO）".into());
+        if code != SANDBOX_CDK_PRO && code != "KVX-SANDBOX-PRO" {
+            return Err("兑换码无效或已过期（沙盒模式请使用 KXV-SANDBOX-PRO）".into());
         }
         let mut state = self
             .0
@@ -337,7 +351,7 @@ impl AccountBackend for SandboxAccountBackend {
             duration_days: 30,
             current_period_end: state.subscription_ends_at.clone(),
             plan_display_name: Some("旗舰月卡（30天）".into()),
-            code_prefix: Some("KVX-SANDBOX".into()),
+            code_prefix: Some("KXV-SANDBOX".into()),
             target_tier: Some("std_monthly".into()),
             trial_tokens_granted: None,
             trial_grant_skipped_reason: None,
@@ -616,6 +630,9 @@ impl<B: AccountBackend, S: SessionStore> AccountService<B, S> {
         if let Ok(SubscriptionFetch::Ok(sub)) = self.backend.fetch_subscription(access_token) {
             if summary.subscription_plan_name.is_none() {
                 summary.subscription_plan_name = sub.plan_display_name;
+            }
+            if summary.subscription_plan_name_en.is_none() {
+                summary.subscription_plan_name_en = sub.plan_display_name_en;
             }
             if summary.subscription_ends_at.is_none() {
                 summary.subscription_ends_at = sub.ends_at;
@@ -1104,15 +1121,15 @@ mod proactive_refresh_tests {
             const TABLE: &[u8; 64] =
                 b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
             let mut out = String::new();
-            let mut chunks = bytes.chunks_exact(3);
-            for c in &mut chunks {
+            let (chunks, rem) = bytes.as_chunks::<3>();
+            for c in chunks {
                 let n = ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | (c[2] as u32);
                 out.push(TABLE[((n >> 18) & 63) as usize] as char);
                 out.push(TABLE[((n >> 12) & 63) as usize] as char);
                 out.push(TABLE[((n >> 6) & 63) as usize] as char);
                 out.push(TABLE[(n & 63) as usize] as char);
             }
-            match chunks.remainder() {
+            match rem {
                 [a] => {
                     let n = (*a as u32) << 16;
                     out.push(TABLE[((n >> 18) & 63) as usize] as char);
@@ -1200,11 +1217,11 @@ mod proactive_refresh_tests {
             },
             store.clone(),
         );
-        assert_eq!(service.refresh_if_expiring_soon_at(1_050_000).unwrap(), false);
+        assert!(!service.refresh_if_expiring_soon_at(1_050_000).unwrap());
         assert_eq!(service.backend.refresh_calls.load(Ordering::Acquire), 0);
 
         // 2. Within 20% threshold -> refreshes and persists new session.
-        assert_eq!(service.refresh_if_expiring_soon_at(1_080_000).unwrap(), true);
+        assert!(service.refresh_if_expiring_soon_at(1_080_000).unwrap());
         assert_eq!(service.backend.refresh_calls.load(Ordering::Acquire), 1);
         assert_eq!(
             store.read_session().unwrap().unwrap().access_token,
@@ -1246,10 +1263,7 @@ mod proactive_refresh_tests {
             },
             store_unauth.clone(),
         );
-        assert_eq!(
-            service_unauth.refresh_if_expiring_soon_at(1_095_000).unwrap(),
-            false
-        );
+        assert!(!service_unauth.refresh_if_expiring_soon_at(1_095_000).unwrap());
         assert!(store_unauth.read_session().unwrap().is_none());
     }
 

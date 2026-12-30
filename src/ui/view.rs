@@ -9,21 +9,22 @@ use crate::desktop::worker::{
 };
 use crate::desktop::{Client, Desktop};
 use crate::ui::components::{
-    ellipsize_to_width, horizontal_divider, quiet_button, quiet_button_colored, sidebar_nav_item,
+    NavIcon, horizontal_divider, quiet_button, quiet_button_colored, sidebar_account_card,
+    sidebar_nav_item,
 };
 use crate::ui::i18n::Locale;
 use crate::ui::model::{
     AccountPanel, AppModel, ClientNote, ClientOperation, InlineConfirm, WorkspaceRoute,
-    client_index, format_number, format_tier_localized, installer_note,
+    client_index, format_number, installer_note, resolve_account_plan_label,
     validate_login_inputs_localized, validate_register_inputs_localized, validate_verify_code,
 };
 use crate::ui::theme::{self, Metrics, Palette};
 use crate::ui::{
-    account_view, clients_view, diagnostics_view, installers_view, plan_view, settings_view,
+    account_view, clients_view, diagnostics_view, installers_view, settings_view,
 };
 use egui::{
-    Align, Button, CentralPanel, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Image,
-    Label, Layout, Margin, Order, PointerButton, Rect, ResizeDirection, RichText, Sense, SidePanel,
+    Align, Button, CentralPanel, Color32, CornerRadius, CursorIcon, Frame, Id, Image, Label,
+    Layout, Margin, Order, PointerButton, Rect, ResizeDirection, RichText, Sense, SidePanel,
     Stroke, TextureHandle, TopBottomPanel, ViewportCommand, vec2,
 };
 use std::path::PathBuf;
@@ -46,6 +47,7 @@ pub(super) enum UiAction {
     StartOidcLogin {
         post_login_route: Option<WorkspaceRoute>,
     },
+    ReopenOidcBrowser,
     CancelOidcLogin,
     OpenAccountView {
         panel: AccountPanel,
@@ -142,6 +144,7 @@ pub struct GatewayApp {
     worker: Worker,
     rx: mpsc::Receiver<AppEvent>,
     tray: Option<SystemTray>,
+    win32_hwnd: Option<isize>,
     logo: Option<TextureHandle>,
     last_countdown_tick: Option<Instant>,
     last_auto_check_poll: Instant,
@@ -220,6 +223,7 @@ impl GatewayApp {
             worker,
             rx,
             tray,
+            win32_hwnd,
             logo,
             last_countdown_tick: None,
             last_auto_check_poll: now,
@@ -237,13 +241,18 @@ impl GatewayApp {
         }
     }
 
-    fn show_window_from_tray(&mut self, ctx: &egui::Context) {
-        let was_hidden = self.hidden_in_tray;
+    fn bring_window_to_foreground(&mut self, ctx: &egui::Context) {
         self.hidden_in_tray = false;
         self.pending_start_hidden_frames = 0;
+        tray::focus_window(self.win32_hwnd);
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
+    }
+
+    fn show_window_from_tray(&mut self, ctx: &egui::Context) {
+        let was_hidden = self.hidden_in_tray;
+        self.bring_window_to_foreground(ctx);
         if was_hidden
             || self.last_auto_refresh_instant.elapsed()
                 >= Duration::from_secs(FOCUS_REFRESH_DEBOUNCE_SECS)
@@ -472,6 +481,7 @@ impl GatewayApp {
                     Ok(summary) => self.model.apply_oidc_login_success(*summary),
                     Err(error) => self.model.apply_oidc_login_error(error),
                 }
+                self.bring_window_to_foreground(ctx);
             }
 
             AppEvent::CdkRedeemed {
@@ -801,6 +811,11 @@ impl GatewayApp {
                 self.model.begin_oidc_login();
                 self.worker.dispatch(WorkerCommand::StartOidcLogin);
             }
+            UiAction::ReopenOidcBrowser => {
+                if self.model.oidc_pending {
+                    self.worker.dispatch(WorkerCommand::ReopenOidcBrowser);
+                }
+            }
             UiAction::CancelOidcLogin => {
                 self.model.cancel_oidc_login();
                 self.worker.dispatch(WorkerCommand::CancelOidcLogin);
@@ -814,12 +829,15 @@ impl GatewayApp {
                     .open_account_view(panel, from_welcome, post_login_route);
             }
             UiAction::SwitchAccountPanel(panel) => {
+                self.model.clear_oidc_error();
                 self.model.account_form.switch_panel(panel);
             }
             UiAction::SwitchRegisterToLogin => {
+                self.model.clear_oidc_error();
                 self.model.account_form.switch_register_to_login();
             }
             UiAction::BackToRegister => {
+                self.model.clear_oidc_error();
                 self.model.account_back_to_register();
             }
             UiAction::SubmitRegister {
@@ -1218,7 +1236,7 @@ impl GatewayApp {
         let msg = self
             .model
             .locale
-            .t("正在申请下载授权", "Requesting download authorization")
+            .t("正在准备下载…", "Preparing download…")
             .to_owned();
         self.model.apply_installer_progress(
             client,
@@ -1331,13 +1349,7 @@ impl GatewayApp {
         if !s.degraded && s.workspace_mode == "setup_required" {
             return Some((loc.t("待激活", "Inactive").into(), true));
         }
-        let label = s
-            .subscription_plan_name
-            .as_deref()
-            .filter(|v| !v.trim().is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format_tier_localized(s.tier.as_deref(), loc));
-        Some((label, false))
+        Some((resolve_account_plan_label(s, loc), false))
     }
 
     fn render_top_bar(&mut self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
@@ -1635,12 +1647,16 @@ impl GatewayApp {
                                 })
                                 .inner
                                 .on_hover_text(loc.t(
-                                    "查看套餐额度或兑换 CDK",
-                                    "View plan quota or redeem a CDK",
+                                    "查看额度或兑换激活码",
+                                    "View quota or redeem activation code",
                                 ));
                             control_rects.push(resp.rect);
                             if resp.clicked() {
-                                self.model.navigate_to(WorkspaceRoute::PlanCdk);
+                                actions.push(UiAction::OpenAccountView {
+                                    panel: AccountPanel::Profile,
+                                    from_welcome: false,
+                                    post_login_route: None,
+                                });
                             }
                         }
                     });
@@ -1702,12 +1718,13 @@ impl GatewayApp {
                     Stroke::new(1.0_f32, Palette::BORDER),
                 );
 
-                // Top Navigation Items (Productized Concise Labels)
+                // Top Navigation Items (4 Crisp Icon-Equipped Tabs)
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
 
                     if sidebar_nav_item(
                         ui,
+                        NavIcon::Clients,
                         loc.t("客户端", "Clients"),
                         active_route == WorkspaceRoute::Clients,
                         Some((&clients_badge, false)),
@@ -1724,6 +1741,7 @@ impl GatewayApp {
                     };
                     if sidebar_nav_item(
                         ui,
+                        NavIcon::Downloads,
                         loc.t("下载", "Downloads"),
                         active_route == WorkspaceRoute::Installers,
                         dl_badge,
@@ -1733,34 +1751,9 @@ impl GatewayApp {
                         actions.push(UiAction::Navigate(WorkspaceRoute::Installers));
                     }
 
-                    let plan_badge = if quota_warn {
-                        let s = &self.model.account;
-                        let exhausted = s.trial_exhausted
-                            || (s.trial_provisioned && s.trial_remaining_tokens == 0);
-                        Some((
-                            if exhausted {
-                                loc.t("需续费", "Renew")
-                            } else {
-                                loc.t("待激活", "Inactive")
-                            },
-                            true,
-                        ))
-                    } else {
-                        None
-                    };
                     if sidebar_nav_item(
                         ui,
-                        loc.t("套餐", "Plan & CDK"),
-                        active_route == WorkspaceRoute::PlanCdk,
-                        plan_badge,
-                    )
-                    .clicked()
-                    {
-                        actions.push(UiAction::Navigate(WorkspaceRoute::PlanCdk));
-                    }
-
-                    if sidebar_nav_item(
-                        ui,
+                        NavIcon::Diagnostics,
                         loc.t("诊断", "Diagnostics"),
                         active_route == WorkspaceRoute::Diagnostics,
                         None,
@@ -1783,6 +1776,7 @@ impl GatewayApp {
                     };
                     if sidebar_nav_item(
                         ui,
+                        NavIcon::Settings,
                         loc.t("设置", "Settings"),
                         active_route == WorkspaceRoute::Settings,
                         settings_badge,
@@ -1793,71 +1787,61 @@ impl GatewayApp {
                     }
                 });
 
-                // Bottom Pinned Account Block
+                // Bottom Pinned Account Card
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                     let selected = active_route == WorkspaceRoute::Account;
-                    let (bg, border) = if selected {
-                        (
-                            Palette::ACCENT_SOFT,
-                            Stroke::new(1.5_f32, Palette::ACCENT_BORDER_STRONG),
-                        )
-                    } else {
-                        (Palette::CARD, Stroke::new(1.0_f32, Palette::CARD_BORDER))
-                    };
-                    let resp = Frame::new()
-                        .fill(bg)
-                        .stroke(border)
-                        .corner_radius(CornerRadius::same(9))
-                        .inner_margin(Margin::symmetric(10, 9))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            let s = &self.model.account;
-                            if s.signed_in {
-                                let label = s
-                                    .email
-                                    .as_deref()
-                                    .filter(|v| !v.trim().is_empty())
-                                    .or(s.tenant_name.as_deref())
-                                    .unwrap_or(loc.t("已登录", "Signed In"));
-                                let display = ellipsize_to_width(
-                                    ui,
-                                    label,
-                                    FontId::proportional(12.0),
-                                    ui.available_width(),
-                                );
-                                ui.label(
-                                    RichText::new(display)
-                                        .size(12.0)
-                                        .strong()
-                                        .color(Palette::INK),
-                                );
-                                let sub = if s.degraded {
-                                    loc.t("基础模式", "Basic Mode").to_owned()
-                                } else {
-                                    format_tier_localized(s.tier.as_deref(), loc)
-                                };
-                                ui.label(RichText::new(sub).size(11.0).color(Palette::MUTED));
+                    let s = &self.model.account;
+                    let (title, subtitle, initial, warn_sub, hover_tip) = if s.signed_in {
+                        let label = s
+                            .email
+                            .as_deref()
+                            .filter(|v| !v.trim().is_empty())
+                            .or(s.tenant_name.as_deref())
+                            .unwrap_or(loc.t("已登录", "Signed In"));
+                        let init = label
+                            .chars()
+                            .next()
+                            .filter(|c| c.is_alphanumeric())
+                            .map(|c| c.to_ascii_uppercase().to_string())
+                            .unwrap_or_else(|| "K".to_owned());
+                        let sub = if quota_warn {
+                            let exhausted = s.trial_exhausted
+                                || (s.trial_provisioned && s.trial_remaining_tokens == 0);
+                            if exhausted {
+                                loc.t("额度已用完 · 去续期", "Quota empty · Renew").to_owned()
                             } else {
-                                ui.label(
-                                    RichText::new(loc.t("登录账号", "Sign In"))
-                                        .size(12.5)
-                                        .strong()
-                                        .color(Palette::ACCENT_INK),
-                                );
-                                ui.label(
-                                    RichText::new(loc.t("同步配置与套餐", "Sync plan & keys"))
-                                        .size(11.0)
-                                        .color(Palette::MUTED),
-                                );
+                                loc.t("待激活 · 兑换卡密", "Inactive · Redeem").to_owned()
                             }
-                        });
-                    let click = ui.interact(
-                        resp.response.rect,
-                        ui.id().with("sidebar_account_card"),
-                        Sense::click(),
-                    );
-                    if click.clicked() {
-                        let panel = if self.model.account.signed_in {
+                        } else {
+                            resolve_account_plan_label(s, loc)
+                        };
+                        let tip = format!("{label} · {sub}");
+                        (label.to_owned(), sub, init, quota_warn, tip)
+                    } else {
+                        (
+                            loc.t("登录 Korvexor 账号", "Sign in to Korvexor").to_owned(),
+                            loc.t("一键配置 AI 编程工具", "One-click AI tool setup").to_owned(),
+                            String::new(),
+                            false,
+                            loc.t(
+                                "登录或注册 Korvexor 账号，一键配置全部编程工具",
+                                "Sign in or create a Korvexor account for one-click setup",
+                            )
+                            .to_owned(),
+                        )
+                    };
+                    let resp = sidebar_account_card(
+                        ui,
+                        s.signed_in,
+                        selected,
+                        &title,
+                        &subtitle,
+                        &initial,
+                        warn_sub,
+                    )
+                    .on_hover_text(hover_tip);
+                    if resp.clicked() {
+                        let panel = if s.signed_in {
                             AccountPanel::Profile
                         } else {
                             AccountPanel::Login
@@ -2138,9 +2122,6 @@ impl eframe::App for GatewayApp {
                 }
                 WorkspaceRoute::Installers => {
                     installers_view::render_installers_view(ui, &mut self.model, &mut actions);
-                }
-                WorkspaceRoute::PlanCdk => {
-                    plan_view::render_plan_tab(ui, &mut self.model, &mut actions);
                 }
                 WorkspaceRoute::Diagnostics => {
                     diagnostics_view::render_diagnostics_tab(ui, &self.model, &mut actions);

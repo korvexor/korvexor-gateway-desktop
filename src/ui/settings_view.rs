@@ -101,11 +101,9 @@ fn render_updates_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAct
         ui.add_space(4.0);
         let rel_time = format_relative_check_time(model.settings.last_update_check_unix, loc);
         let check_sub = if loc.is_en() {
-            format!(
-                "Last checked: {rel_time} · Verified with Ed25519 signature & SHA-256 checksum"
-            )
+            format!("Last checked: {rel_time} · Verified with official digital signature")
         } else {
-            format!("上次检查：{rel_time} · 更新包经 Ed25519 数字签名与 SHA-256 双重校验")
+            format!("上次检查：{rel_time} · 更新包经官方数字签名安全校验")
         };
         ui.label(RichText::new(check_sub).size(11.5).color(Palette::MUTED));
 
@@ -164,12 +162,9 @@ fn render_updates_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAct
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.label(
-                                RichText::new(loc.t(
-                                    "正在向官方发布通道检查新版本…",
-                                    "Checking official release channel for updates…",
-                                ))
-                                .size(12.5)
-                                .color(Palette::ACCENT_INK),
+                                RichText::new(loc.t("正在检查更新…", "Checking for updates…"))
+                                    .size(12.5)
+                                    .color(Palette::ACCENT_INK),
                             );
                         });
                     });
@@ -378,8 +373,8 @@ fn render_updates_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAct
                             ui.add_space(8.0);
                             let detail = if cfg!(windows) {
                                 loc.t(
-                                    "应用将退出并启动官方安装程序；安装完成（或取消 UAC）后会自动重新打开 Korvexor Gateway。",
-                                    "The app will close and launch the official installer, then reopen automatically.",
+                                    "应用将退出并启动官方安装程序，安装完成后自动重新打开 Korvexor Gateway。",
+                                    "The app will close, run the official installer, and reopen automatically.",
                                 )
                             } else {
                                 loc.t(
@@ -450,9 +445,9 @@ fn render_updates_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAct
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         let text = if loc.is_en() {
-                            format!("Verifying signature and starting v{version} installer…")
+                            format!("Verifying installer and launching v{version}…")
                         } else {
-                            format!("正在复核签名并启动 v{version} 安装程序…")
+                            format!("正在验证安装包并启动 v{version} 安装程序…")
                         };
                         ui.horizontal(|ui| {
                             ui.spinner();
@@ -635,8 +630,8 @@ fn render_autostart_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
             ui,
             loc.t("关闭窗口时最小化到系统托盘", "Minimize to tray on close"),
             loc.t(
-                "点击右上角关闭按钮时隐藏至托盘后台保活，点击托盘图标随时唤起。",
-                "Hide to system tray when closing the window; click the tray icon to restore.",
+                "点击右上角关闭按钮时最小化到系统托盘，点击托盘图标随时唤起。",
+                "Minimize to system tray when closing the window; click the tray icon to restore.",
             ),
             model.settings.close_to_tray,
             !model.busy,
@@ -652,8 +647,8 @@ fn render_autostart_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
             ui,
             loc.t("开机自启时最小化窗口", "Start minimized on autostart"),
             loc.t(
-                "开机自动拉起时不抢占前台焦点，直接隐藏至系统托盘。",
-                "Start directly in the system tray without stealing focus on login.",
+                "开机静默启动到托盘，不弹出窗口。",
+                "Start silently in the system tray without opening a window.",
             ),
             model.settings.start_minimized_on_autostart,
             available && !model.busy,
@@ -685,8 +680,8 @@ fn render_autostart_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
             }
             ui.label(
                 RichText::new(loc.t(
-                    "完全退出主程序与系统托盘驻留",
-                    "Completely exit the app and system tray icon",
+                    "完全退出 Korvexor Gateway",
+                    "Completely quit Korvexor Gateway",
                 ))
                 .size(12.0)
                 .color(Palette::MUTED),
@@ -873,8 +868,8 @@ fn render_gateway_and_data_section(ui: &mut Ui, model: &AppModel, actions: &mut 
             ui,
             loc.t("自动上报异常日志", "Auto-upload error logs"),
             loc.t(
-                "默认关闭。开启后，仅在发生连接或配置异常时自动上报脱敏错误摘要（不含密钥与个人路径，保留 30 天）。",
-                "Off by default. When enabled, automatically sends redacted error summaries on failures (no keys or local paths; retained 30 days).",
+                "默认关闭。开启后，仅在发生连接或配置异常时自动上报匿名错误摘要（不含密钥与个人路径，保留 30 天）。",
+                "Off by default. When enabled, automatically sends anonymous error summaries on failures (no keys or local paths; retained 30 days).",
             ),
             model.settings.diagnostics_auto_upload,
             !model.busy,

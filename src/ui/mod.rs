@@ -13,8 +13,6 @@ mod diagnostics_view;
 #[cfg(feature = "desktop")]
 mod installers_view;
 #[cfg(feature = "desktop")]
-mod plan_view;
-#[cfg(feature = "desktop")]
 mod settings_view;
 #[cfg(feature = "desktop")]
 pub mod view;

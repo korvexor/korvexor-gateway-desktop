@@ -9,7 +9,9 @@ use crate::ui::model::{
 };
 use crate::ui::theme::Palette;
 use crate::ui::view::UiAction;
-use egui::{Align, CornerRadius, Frame, Label, Layout, Margin, RichText, Stroke, Ui, vec2};
+use egui::{
+    Align, CornerRadius, Frame, Label, Layout, Margin, RichText, ScrollArea, Stroke, Ui, vec2,
+};
 
 pub(super) fn render_installers_view(
     ui: &mut Ui,
@@ -17,51 +19,53 @@ pub(super) fn render_installers_view(
     actions: &mut Vec<UiAction>,
 ) {
     let loc = model.locale;
-    render_installers_header(ui, model, actions);
-    ui.add_space(10.0);
+    ScrollArea::vertical()
+        .id_salt("installers_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            render_installers_header(ui, model, actions);
+            ui.add_space(10.0);
 
-    ui.label(
-        RichText::new(loc.t(
-            "官方镜像安全下载（含 SHA-256 校验与签名验证）",
-            "Official Mirror Downloads (SHA-256 & Signature Verified)",
-        ))
-        .size(12.0)
-        .strong()
-        .color(Palette::MUTED),
-    );
-    ui.add_space(5.0);
-
-    // 2-column side-by-side grid for relay installers (Codex & Claude Desktop)
-    let gap = 10.0;
-    let col_w = ((ui.available_width() - gap) / 2.0).floor().max(260.0);
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-        for client in [Client::Codex, Client::Claude] {
-            ui.allocate_ui_with_layout(
-                vec2(col_w, 0.0),
-                Layout::top_down(Align::LEFT),
-                |ui| {
-                    ui.set_width(col_w);
-                    render_relay_installer_card(ui, model, client, actions);
-                },
+            ui.label(
+                RichText::new(loc.t("官方客户端安全下载", "Verified Official Client Downloads"))
+                    .size(12.0)
+                    .strong()
+                    .color(Palette::MUTED),
             );
-        }
-    });
+            ui.add_space(5.0);
 
-    ui.add_space(10.0);
-    ui.label(
-        RichText::new(loc.t("命令行与官方渠道安装", "CLI & Direct Tools"))
-            .size(12.0)
-            .strong()
-            .color(Palette::MUTED),
-    );
-    ui.add_space(5.0);
+            // 2-column side-by-side grid for relay installers (Codex & Claude Desktop)
+            let gap = 10.0;
+            let col_w = ((ui.available_width() - gap) / 2.0).floor().max(260.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for client in [Client::Codex, Client::Claude] {
+                    ui.allocate_ui_with_layout(
+                        vec2(col_w, 0.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.set_width(col_w);
+                            render_relay_installer_card(ui, model, client, actions);
+                        },
+                    );
+                }
+            });
 
-    // 3 compact horizontal single-row strips for Claude Code, Cursor, OpenCode
-    for client in [Client::ClaudeCode, Client::Cursor, Client::OpenCode] {
-        render_direct_tool_strip(ui, model, client, actions);
-        ui.add_space(6.0);
-    }
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new(loc.t("命令行与官方渠道安装", "CLI & Direct Tools"))
+                    .size(12.0)
+                    .strong()
+                    .color(Palette::MUTED),
+            );
+            ui.add_space(5.0);
+
+            // 3 compact horizontal single-row strips for Claude Code, Cursor, OpenCode
+            for client in [Client::ClaudeCode, Client::Cursor, Client::OpenCode] {
+                render_direct_tool_strip(ui, model, client, actions);
+                ui.add_space(6.0);
+            }
+        });
 }
 
 fn render_installers_header(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction>) {
@@ -75,20 +79,6 @@ fn render_installers_header(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
                 Layout::right_to_left(Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    if ui
-                        .add_enabled_ui(!model.busy, |ui| {
-                            secondary_button(
-                                ui,
-                                loc.t("扫描", "Scan"),
-                                Some(vec2(0.0, 28.0)),
-                                12.0,
-                            )
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        actions.push(UiAction::RefreshStatus);
-                    }
                     if ui
                         .add_enabled_ui(!model.busy, |ui| {
                             accent_soft_button(
@@ -187,12 +177,12 @@ fn render_relay_installer_card(
             ui.add_space(4.0);
             let desc = match client {
                 Client::Codex => loc.t(
-                    "官方桌面安装包与离线许可证（SHA-256 校验），也支持 CLI 安装。",
-                    "Official desktop installer (SHA-256 verified) or CLI install.",
+                    "官方安装包（自动校验），也支持命令行安装。",
+                    "Official installer (auto-verified), or install via CLI.",
                 ),
                 Client::Claude => loc.t(
-                    "官方 Claude Desktop 安装包（SHA-256 与厂商签名校验）。",
-                    "Official Claude Desktop installer (SHA-256 & signature verified).",
+                    "官方 Claude Desktop 安装包（自动校验）。",
+                    "Official Claude Desktop installer (auto-verified).",
                 ),
                 _ => "",
             };
@@ -204,7 +194,7 @@ fn render_relay_installer_card(
                     "Tip: If Desktop prompts ChatGPT sign-in, use the CLI below — no OpenAI account needed.",
                 )),
                 Client::Claude => Some(loc.t(
-                    "提示：macOS 版需开启 Developer Mode 导入配置；终端用户可用下方 Claude Code。",
+                    "提示：macOS 版需开启「开发者模式」导入配置；终端用户可用下方 Claude Code。",
                     "Tip: macOS requires Developer Mode import; terminal users can use Claude Code below.",
                 )),
                 _ => None,
@@ -245,9 +235,9 @@ fn render_relay_installer_card(
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             let phase_label = match progress.phase.as_str() {
-                                "authorizing" => loc.t("申请下载授权…", "Authorizing…"),
+                                "authorizing" => loc.t("正在准备下载…", "Preparing download…"),
                                 "downloading" => loc.t("正在下载…", "Downloading…"),
-                                "verifying" => loc.t("校验签名…", "Verifying…"),
+                                "verifying" => loc.t("正在验证安装包…", "Verifying package…"),
                                 _ => loc.t("正在处理…", "Working…"),
                             };
                             ui.horizontal(|ui| {
@@ -405,7 +395,7 @@ fn render_relay_installer_card(
                                 .add_enabled_ui(!busy, |ui| {
                                     accent_soft_button(
                                         ui,
-                                        loc.t("获取额度 →", "Get Quota →"),
+                                        loc.t("前往账号激活 →", "Activate Quota →"),
                                         Some(vec2(0.0, 28.0)),
                                         12.0,
                                     )
@@ -413,7 +403,11 @@ fn render_relay_installer_card(
                                 .inner
                                 .clicked()
                             {
-                                actions.push(UiAction::Navigate(WorkspaceRoute::PlanCdk));
+                                actions.push(UiAction::OpenAccountView {
+                                    panel: AccountPanel::Profile,
+                                    from_welcome: false,
+                                    post_login_route: None,
+                                });
                             }
                         }
                         DownloadEligibility::Eligible => {
@@ -568,21 +562,20 @@ fn render_direct_tool_strip(
                         actions.push(UiAction::OpenOfficialDownload(client));
                     }
 
-                    if let Some(hint) = card.install_hint {
-                        if quiet_button(ui, loc.t("复制命令", "Copy Cmd"), 11.5)
+                    if let Some(hint) = card.install_hint
+                        && quiet_button(ui, loc.t("复制命令", "Copy Cmd"), 11.5)
                             .on_hover_text(hint)
                             .clicked()
-                        {
-                            let toast = if loc.is_en() {
-                                format!("Copied install command: {hint}")
-                            } else {
-                                format!("已复制安装命令：{hint}")
-                            };
-                            actions.push(UiAction::CopyText {
-                                text: hint.to_owned(),
-                                toast: Some(toast),
-                            });
-                        }
+                    {
+                        let toast = if loc.is_en() {
+                            format!("Copied install command: {hint}")
+                        } else {
+                            format!("已复制安装命令：{hint}")
+                        };
+                        actions.push(UiAction::CopyText {
+                            text: hint.to_owned(),
+                            toast: Some(toast),
+                        });
                     }
 
                     let left_w = ui.available_width().max(120.0);

@@ -112,6 +112,8 @@ pub struct AccountSummary {
     #[serde(default)]
     pub subscription_plan_name: Option<String>,
     #[serde(default)]
+    pub subscription_plan_name_en: Option<String>,
+    #[serde(default)]
     pub subscription_ends_at: Option<String>,
     pub bind_provider_url: String,
     pub degraded: bool,
@@ -122,6 +124,23 @@ fn default_redeem_url() -> String {
 }
 
 impl AccountSummary {
+    pub fn localized_plan_display_name(&self, is_en: bool) -> Option<&str> {
+        let primary = if is_en {
+            self.subscription_plan_name_en.as_deref()
+        } else {
+            self.subscription_plan_name.as_deref()
+        };
+        let secondary = if is_en {
+            self.subscription_plan_name.as_deref()
+        } else {
+            self.subscription_plan_name_en.as_deref()
+        };
+        primary
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| secondary.map(str::trim).filter(|s| !s.is_empty()))
+    }
+
     pub fn signed_out() -> Self {
         Self {
             signed_in: false,
@@ -147,6 +166,7 @@ impl AccountSummary {
             upgrade_url: UPGRADE_URL.into(),
             redeem_url: REDEEM_URL.into(),
             subscription_plan_name: None,
+            subscription_plan_name_en: None,
             subscription_ends_at: None,
             bind_provider_url: BIND_PROVIDER_URL.into(),
             degraded: false,
@@ -203,6 +223,7 @@ pub enum RedeemFetch {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubscriptionSnapshot {
     pub plan_display_name: Option<String>,
+    pub plan_display_name_en: Option<String>,
     pub target_tier: Option<String>,
     pub ends_at: Option<String>,
 }
@@ -714,8 +735,8 @@ fn base64url_decode(input: &str) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
-    let mut chunks = bytes.chunks_exact(4);
-    for chunk in &mut chunks {
+    let (chunks, rem) = bytes.as_chunks::<4>();
+    for chunk in chunks {
         let a = decode_base64url_char(chunk[0])?;
         let b = decode_base64url_char(chunk[1])?;
         let c = decode_base64url_char(chunk[2])?;
@@ -724,7 +745,6 @@ fn base64url_decode(input: &str) -> Option<Vec<u8>> {
         out.push((b << 4) | (c >> 2));
         out.push((c << 6) | d);
     }
-    let rem = chunks.remainder();
     match rem.len() {
         0 => {}
         2 => {
@@ -1067,7 +1087,15 @@ pub fn parse_summary_response(
         Some(value) if value.is_object() => value,
         Some(_) => return Err("账号摘要响应格式无效".into()),
         None if root.is_object()
-            && ["account", "workspace", "trial", "metrics30d", "metrics_30d", "links"]
+            && [
+                "account",
+                "workspace",
+                "trial",
+                "subscription",
+                "metrics30d",
+                "metrics_30d",
+                "links",
+            ]
                 .iter()
                 .any(|key| root.get(*key).is_some()) =>
         {
@@ -1079,6 +1107,10 @@ pub fn parse_summary_response(
     let account = data.get("account");
     let workspace = data.get("workspace");
     let trial = data.get("trial");
+    let subscription = data.get("subscription").filter(|v| v.is_object());
+    let subscription_active = subscription
+        .and_then(|s| s.get("active"))
+        .filter(|v| v.is_object());
     let metrics = data
         .get("metrics30d")
         .filter(|v| v.is_object())
@@ -1092,6 +1124,36 @@ pub fn parse_summary_response(
             let trimmed = email.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         });
+
+    let subscription_plan_name = subscription
+        .and_then(|s| non_empty_str(s, &["displayName", "display_name"]))
+        .or_else(|| {
+            subscription_active.and_then(|a| non_empty_str(a, &["displayName", "display_name"]))
+        })
+        .map(str::to_owned);
+    let subscription_plan_name_en = subscription
+        .and_then(|s| non_empty_str(s, &["displayNameEn", "display_name_en"]))
+        .or_else(|| {
+            subscription_active
+                .and_then(|a| non_empty_str(a, &["displayNameEn", "display_name_en"]))
+        })
+        .map(str::to_owned);
+    let subscription_ends_at = subscription
+        .and_then(|s| {
+            non_empty_str(
+                s,
+                &["endsAt", "ends_at", "currentPeriodEnd", "current_period_end"],
+            )
+        })
+        .or_else(|| {
+            subscription_active.and_then(|a| {
+                non_empty_str(
+                    a,
+                    &["endsAt", "ends_at", "currentPeriodEnd", "current_period_end"],
+                )
+            })
+        })
+        .map(str::to_owned);
 
     let summary = AccountSummary {
         signed_in: true,
@@ -1156,8 +1218,9 @@ pub fn parse_summary_response(
             links.and_then(|l| non_empty_str(l, &["redeemUrl", "redeem_url"])),
             REDEEM_URL,
         ),
-        subscription_plan_name: None,
-        subscription_ends_at: None,
+        subscription_plan_name,
+        subscription_plan_name_en,
+        subscription_ends_at,
         bind_provider_url: sanitize_link(
             links.and_then(|l| non_empty_str(l, &["bindProviderUrl", "bind_provider_url"])),
             BIND_PROVIDER_URL,
@@ -1271,12 +1334,18 @@ pub fn parse_subscription_response(status: u16, body: &[u8]) -> Result<Subscript
         .map(str::to_owned);
     let plan_display_name = active
         .and_then(|a| non_empty_str(a, &["displayName", "display_name", "skuCode", "sku_code"]))
+        .or_else(|| non_empty_str(data, &["displayName", "display_name"]))
+        .map(str::to_owned);
+    let plan_display_name_en = active
+        .and_then(|a| non_empty_str(a, &["displayNameEn", "display_name_en"]))
+        .or_else(|| non_empty_str(data, &["displayNameEn", "display_name_en"]))
         .map(str::to_owned);
     let ends_at = active
         .and_then(|a| non_empty_str(a, &["endsAt", "ends_at"]))
         .map(str::to_owned);
     Ok(SubscriptionFetch::Ok(SubscriptionSnapshot {
         plan_display_name,
+        plan_display_name_en,
         target_tier,
         ends_at,
     }))
@@ -2067,6 +2136,39 @@ mod tests {
 
         assert!(parse_summary_response("session@example.com", 200, br#"{"code":0,"data":null}"#).is_err());
         assert!(parse_summary_response("session@example.com", 500, b"error").is_err());
+
+        // Server-supplied localized displayName / displayNameEn on data.subscription
+        let with_subscription = br#"{
+            "code": 0,
+            "data": {
+                "account": { "email": "pro@korvexor.cn", "tier": "starter" },
+                "workspace": { "mode": "trial", "callReady": true },
+                "subscription": {
+                    "displayName": "\u8fdb\u9636\u6708\u5361",
+                    "displayNameEn": "Pro Monthly",
+                    "endsAt": "2027-03-15T00:00:00Z"
+                }
+            }
+        }"#;
+        let SummaryFetch::Ok(sub_summary) =
+            parse_summary_response("fallback@korvexor.cn", 200, with_subscription).unwrap()
+        else {
+            panic!("expected SummaryFetch::Ok with subscription");
+        };
+        assert_eq!(sub_summary.subscription_plan_name.as_deref(), Some("进阶月卡"));
+        assert_eq!(
+            sub_summary.subscription_plan_name_en.as_deref(),
+            Some("Pro Monthly")
+        );
+        assert_eq!(
+            sub_summary.subscription_ends_at.as_deref(),
+            Some("2027-03-15T00:00:00Z")
+        );
+        assert_eq!(sub_summary.localized_plan_display_name(false), Some("进阶月卡"));
+        assert_eq!(
+            sub_summary.localized_plan_display_name(true),
+            Some("Pro Monthly")
+        );
     }
 
     // Group 7: Key create parsing & secret redaction
@@ -2219,15 +2321,15 @@ mod tests {
             const TABLE: &[u8; 64] =
                 b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
             let mut out = String::new();
-            let mut chunks = bytes.chunks_exact(3);
-            for c in &mut chunks {
+            let (chunks, rem) = bytes.as_chunks::<3>();
+            for c in chunks {
                 let n = ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | (c[2] as u32);
                 out.push(TABLE[((n >> 18) & 63) as usize] as char);
                 out.push(TABLE[((n >> 12) & 63) as usize] as char);
                 out.push(TABLE[((n >> 6) & 63) as usize] as char);
                 out.push(TABLE[(n & 63) as usize] as char);
             }
-            match chunks.remainder() {
+            match rem {
                 [a] => {
                     let n = (*a as u32) << 16;
                     out.push(TABLE[((n >> 18) & 63) as usize] as char);

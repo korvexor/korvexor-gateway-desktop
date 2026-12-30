@@ -261,8 +261,74 @@ pub fn tab_button(ui: &mut Ui, text: &str, selected: bool, width: f32) -> Respon
     .inner
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavIcon {
+    Clients,
+    Downloads,
+    Diagnostics,
+    Settings,
+}
+
+fn paint_nav_icon(painter: &egui::Painter, icon: NavIcon, center: egui::Pos2, color: Color32) {
+    let stroke = Stroke::new(1.5_f32, color);
+    match icon {
+        NavIcon::Clients => {
+            // Crisp 2x2 rounded grid (coding tools)
+            let s = 4.5_f32;
+            let gap = 2.0_f32;
+            let left = center.x - s - gap * 0.5;
+            let top = center.y - s - gap * 0.5;
+            for dx in [0.0, s + gap] {
+                for dy in [0.0, s + gap] {
+                    let r = Rect::from_min_size(pos2(left + dx, top + dy), vec2(s, s));
+                    painter.rect_stroke(r, CornerRadius::same(1), stroke, egui::StrokeKind::Inside);
+                }
+            }
+        }
+        NavIcon::Downloads => {
+            // Downward arrow into tray bracket
+            let cx = center.x;
+            let cy = center.y;
+            painter.line_segment([pos2(cx, cy - 5.5), pos2(cx, cy + 2.0)], stroke);
+            painter.line_segment([pos2(cx - 3.2, cy - 1.0), pos2(cx, cy + 2.3)], stroke);
+            painter.line_segment([pos2(cx + 3.2, cy - 1.0), pos2(cx, cy + 2.3)], stroke);
+            painter.line_segment([pos2(cx - 5.5, cy + 2.5), pos2(cx - 5.5, cy + 5.2)], stroke);
+            painter.line_segment([pos2(cx - 5.5, cy + 5.2), pos2(cx + 5.5, cy + 5.2)], stroke);
+            painter.line_segment([pos2(cx + 5.5, cy + 2.5), pos2(cx + 5.5, cy + 5.2)], stroke);
+        }
+        NavIcon::Diagnostics => {
+            // Clean activity pulse waveform
+            let cx = center.x;
+            let cy = center.y;
+            let pts = [
+                pos2(cx - 6.0, cy + 0.5),
+                pos2(cx - 3.2, cy + 0.5),
+                pos2(cx - 1.4, cy - 4.5),
+                pos2(cx + 1.4, cy + 4.8),
+                pos2(cx + 3.4, cy + 0.5),
+                pos2(cx + 6.0, cy + 0.5),
+            ];
+            for w in pts.windows(2) {
+                painter.line_segment([w[0], w[1]], stroke);
+            }
+        }
+        NavIcon::Settings => {
+            // Minimal dual sliders (crisp at 14px)
+            let cx = center.x;
+            let cy = center.y;
+            let y1 = cy - 3.0;
+            let y2 = cy + 3.0;
+            painter.line_segment([pos2(cx - 5.5, y1), pos2(cx + 5.5, y1)], stroke);
+            painter.circle_filled(pos2(cx - 1.8, y1), 2.3, color);
+            painter.line_segment([pos2(cx - 5.5, y2), pos2(cx + 5.5, y2)], stroke);
+            painter.circle_filled(pos2(cx + 2.2, y2), 2.3, color);
+        }
+    }
+}
+
 pub fn sidebar_nav_item(
     ui: &mut Ui,
+    icon: NavIcon,
     label: &str,
     selected: bool,
     badge: Option<(&str, bool)>,
@@ -271,16 +337,22 @@ pub fn sidebar_nav_item(
     let height = 35.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
 
-    let (bg, border, fg) = if selected {
+    let (bg, border, fg, icon_fg) = if selected {
         (
             Palette::ACCENT_SOFT,
             Stroke::new(1.0_f32, Palette::ACCENT_BORDER),
             Palette::INK,
+            Palette::ACCENT,
         )
     } else if resp.hovered() {
-        (Palette::SURFACE_2, Stroke::NONE, Palette::INK)
+        (Palette::SURFACE_2, Stroke::NONE, Palette::INK, Palette::INK)
     } else {
-        (Color32::TRANSPARENT, Stroke::NONE, Palette::INK_SUB)
+        (
+            Color32::TRANSPARENT,
+            Stroke::NONE,
+            Palette::INK_SUB,
+            Palette::SLATE_600,
+        )
     };
 
     ui.painter().rect(
@@ -300,7 +372,10 @@ pub fn sidebar_nav_item(
             .rect_filled(bar, CornerRadius::same(2), Palette::ACCENT);
     }
 
-    let text_x = rect.left() + 14.0;
+    let icon_center = pos2(rect.left() + 20.0, rect.center().y);
+    paint_nav_icon(ui.painter(), icon, icon_center, icon_fg);
+
+    let text_x = rect.left() + 34.0;
     let font = FontId::proportional(13.5);
     let galley = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font, fg));
     let text_y = rect.center().y - galley.size().y * 0.5;
@@ -339,6 +414,171 @@ pub fn sidebar_nav_item(
             b_fg,
         );
     }
+
+    resp
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sidebar_account_card(
+    ui: &mut Ui,
+    signed_in: bool,
+    selected: bool,
+    title: &str,
+    subtitle: &str,
+    avatar_initial: &str,
+    warn_subtitle: bool,
+) -> Response {
+    let width = ui.available_width();
+    let height = if signed_in { 56.0 } else { 60.0 };
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    let hovered = resp.hovered();
+
+    let (bg, border) = if !signed_in {
+        if selected {
+            (
+                Palette::ACCENT_SOFT_HOVER,
+                Stroke::new(1.5_f32, Palette::ACCENT),
+            )
+        } else if hovered {
+            (
+                Palette::ACCENT_SOFT_HOVER,
+                Stroke::new(1.2_f32, Palette::ACCENT),
+            )
+        } else {
+            (
+                Palette::ACCENT_SOFT,
+                Stroke::new(1.0_f32, Palette::ACCENT_BORDER_STRONG),
+            )
+        }
+    } else if selected {
+        (
+            Palette::ACCENT_SOFT,
+            Stroke::new(1.5_f32, Palette::ACCENT_BORDER_STRONG),
+        )
+    } else if hovered {
+        (
+            Palette::SURFACE_2,
+            Stroke::new(1.0_f32, Palette::BORDER_HOVER),
+        )
+    } else {
+        (Palette::CARD, Stroke::new(1.0_f32, Palette::CARD_BORDER))
+    };
+
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(10),
+        bg,
+        border,
+        egui::StrokeKind::Inside,
+    );
+
+    // Left circular avatar (28x28)
+    let avatar_r = 14.0;
+    let avatar_center = pos2(rect.left() + 8.0 + avatar_r, rect.center().y);
+    let avatar_fill = if signed_in {
+        Palette::ACCENT
+    } else if hovered {
+        Palette::ACCENT_HOVER
+    } else {
+        Palette::ACCENT
+    };
+    ui.painter()
+        .circle_filled(avatar_center, avatar_r, avatar_fill);
+
+    if signed_in {
+        let g = ui.fonts(|f| {
+            f.layout_no_wrap(
+                avatar_initial.to_owned(),
+                FontId::proportional(13.0),
+                Color32::WHITE,
+            )
+        });
+        ui.painter().galley(
+            pos2(
+                avatar_center.x - g.size().x * 0.5,
+                avatar_center.y - g.size().y * 0.5,
+            ),
+            g,
+            Color32::WHITE,
+        );
+        // Online green status dot with crisp white ring
+        let dot_center = pos2(avatar_center.x + 9.5, avatar_center.y + 9.5);
+        ui.painter().circle_filled(dot_center, 4.5, bg);
+        ui.painter()
+            .circle_filled(dot_center, 3.2, Palette::OK_DOT);
+    } else {
+        // Minimal geometric user silhouette inside accent circle
+        ui.painter().circle_filled(
+            pos2(avatar_center.x, avatar_center.y - 3.2),
+            3.6,
+            Color32::WHITE,
+        );
+        let shoulders = Rect::from_center_size(
+            pos2(avatar_center.x, avatar_center.y + 5.2),
+            vec2(12.0, 6.2),
+        );
+        ui.painter().rect_filled(
+            shoulders,
+            CornerRadius {
+                nw: 6,
+                ne: 6,
+                sw: 2,
+                se: 2,
+            },
+            Color32::WHITE,
+        );
+    }
+
+    // Right chevron ›
+    let chevron_fg = if !signed_in {
+        Palette::ACCENT
+    } else if hovered || selected {
+        Palette::INK
+    } else {
+        Palette::MUTED
+    };
+    let chev_galley = ui.fonts(|f| {
+        f.layout_no_wrap("›".to_owned(), FontId::proportional(16.0), chevron_fg)
+    });
+    let chev_x = rect.right() - chev_galley.size().x - 8.0;
+    ui.painter().galley(
+        pos2(chev_x, rect.center().y - chev_galley.size().y * 0.5 - 1.0),
+        chev_galley,
+        chevron_fg,
+    );
+
+    // Middle 2-line text block
+    let text_x = avatar_center.x + avatar_r + 7.0;
+    let max_text_w = (chev_x - text_x - 4.0).max(40.0);
+
+    let title_font = FontId::proportional(if signed_in { 12.0 } else { 11.8 });
+    let title_fg = if signed_in {
+        Palette::INK
+    } else {
+        Palette::ACCENT_INK
+    };
+    let display_title = ellipsize_to_width(ui, title, title_font.clone(), max_text_w);
+    let title_galley = ui.fonts(|f| f.layout_no_wrap(display_title.clone(), title_font.clone(), title_fg));
+    let title_y = rect.center().y - title_galley.size().y - 1.0;
+    ui.painter()
+        .galley(pos2(text_x, title_y), title_galley, title_fg);
+    // Faux-bold reinforcement
+    let bold_galley = ui.fonts(|f| f.layout_no_wrap(display_title, title_font, title_fg));
+    ui.painter()
+        .galley(pos2(text_x + 0.3, title_y), bold_galley, title_fg);
+
+    let sub_font = FontId::proportional(10.8);
+    let sub_fg = if warn_subtitle {
+        Palette::WARN_INK
+    } else if !signed_in {
+        Palette::SLATE_600
+    } else {
+        Palette::MUTED
+    };
+    let display_sub = ellipsize_to_width(ui, subtitle, sub_font.clone(), max_text_w);
+    let sub_galley = ui.fonts(|f| f.layout_no_wrap(display_sub, sub_font, sub_fg));
+    let sub_y = rect.center().y + 2.5;
+    ui.painter().galley(pos2(text_x, sub_y), sub_galley, sub_fg);
 
     resp
 }
@@ -661,28 +901,100 @@ pub fn labeled_divider(ui: &mut Ui, label: &str) {
     );
 }
 
-pub fn profile_stat_card(ui: &mut Ui, label: &str, value: &str, width: f32) {
+pub fn kpi_stat_card(
+    ui: &mut Ui,
+    label: &str,
+    value: &str,
+    sub: &str,
+    value_color: Color32,
+    width: f32,
+) {
     let inner_w = (width - 24.0).max(80.0);
     Frame::new()
         .fill(Palette::CANVAS)
         .stroke(Stroke::new(1.0_f32, Palette::CARD_BORDER))
-        .corner_radius(CornerRadius::same(9))
-        .inner_margin(Margin::symmetric(12, 10))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 11))
         .show(ui, |ui| {
             ui.set_width(inner_w);
             ui.set_max_width(inner_w);
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.spacing_mut().item_spacing.y = 4.0;
                 ui.add(
                     Label::new(RichText::new(label).size(11.5).color(Palette::MUTED)).truncate(),
                 );
                 ui.add(
-                    Label::new(RichText::new(value).size(13.5).strong().color(Palette::INK))
+                    Label::new(RichText::new(value).size(16.0).strong().color(value_color))
                         .truncate(),
                 )
                 .on_hover_text(value);
+                ui.add(
+                    Label::new(RichText::new(sub).size(11.0).color(Palette::SLATE_600)).truncate(),
+                )
+                .on_hover_text(sub);
             });
         });
+}
+
+pub fn read_clipboard_text() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+
+        const CF_UNICODETEXT: u32 = 13;
+
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn OpenClipboard(hwnd_new_owner: isize) -> i32;
+            fn GetClipboardData(format: u32) -> *mut c_void;
+            fn CloseClipboard() -> i32;
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GlobalLock(mem: *mut c_void) -> *const u16;
+            fn GlobalUnlock(mem: *mut c_void) -> i32;
+        }
+
+        unsafe {
+            if OpenClipboard(0) == 0 {
+                return None;
+            }
+            let result = (|| {
+                let handle = GetClipboardData(CF_UNICODETEXT);
+                if handle.is_null() {
+                    return None;
+                }
+                let ptr = GlobalLock(handle);
+                if ptr.is_null() {
+                    return None;
+                }
+                let mut len = 0usize;
+                while len < 4096 && *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                let text = String::from_utf16_lossy(slice);
+                let _ = GlobalUnlock(handle);
+                Some(text)
+            })();
+            let _ = CloseClipboard();
+            result
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("/usr/bin/pbpaste")
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8(out.stdout).ok()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        None
+    }
 }
 
 pub fn card_frame() -> Frame {
@@ -784,15 +1096,4 @@ pub fn ellipsize_to_width(ui: &Ui, text: &str, font_id: FontId, max_width: f32) 
         out.push('…');
         out
     })
-}
-
-pub fn format_date_short(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.len() >= 10
-        && trimmed.as_bytes().get(4) == Some(&b'-')
-        && trimmed.as_bytes().get(7) == Some(&b'-')
-    {
-        return trimmed[..10].to_owned();
-    }
-    trimmed.to_owned()
 }

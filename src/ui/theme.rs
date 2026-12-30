@@ -88,7 +88,7 @@ impl Metrics {
     pub const BUTTON_RADIUS: u8 = 7;
     pub const PILL_RADIUS: u8 = 12;
     pub const HEADER_HEIGHT: f32 = 46.0;
-    pub const SIDEBAR_WIDTH: f32 = 176.0;
+    pub const SIDEBAR_WIDTH: f32 = 188.0;
     pub const STATUS_BAR_HEIGHT: f32 = 28.0;
 }
 

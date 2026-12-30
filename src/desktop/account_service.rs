@@ -134,6 +134,15 @@ impl AccountRuntime {
         desktop: &Arc<Mutex<Desktop>>,
         cancel: &AtomicBool,
     ) -> Result<AccountSummary, String> {
+        self.login_with_oidc_with_url_slot(desktop, cancel, None)
+    }
+
+    pub fn login_with_oidc_with_url_slot(
+        &self,
+        desktop: &Arc<Mutex<Desktop>>,
+        cancel: &AtomicBool,
+        auth_url_slot: Option<&Arc<Mutex<Option<String>>>>,
+    ) -> Result<AccountSummary, String> {
         let sandbox = is_sandbox(desktop)?;
         if sandbox {
             return self
@@ -147,6 +156,11 @@ impl AccountRuntime {
         ))]
         {
             return self.live.login_with_oidc(cancel, |url| {
+                if let Some(slot) = auth_url_slot
+                    && let Ok(mut guard) = slot.lock()
+                {
+                    *guard = Some(url.to_owned());
+                }
                 open::that_detached(url).map_err(|_| "无法打开系统浏览器完成登录".to_string())
             });
         }
@@ -156,7 +170,7 @@ impl AccountRuntime {
             not(debug_assertions)
         )))]
         {
-            let _ = cancel;
+            let _ = (cancel, auth_url_slot);
             self.sandbox
                 .complete_oidc_exchange("sandbox-code", "http://127.0.0.1/callback", "sandbox")
         }
@@ -306,7 +320,7 @@ mod tests {
         assert_eq!(summary.email.as_deref(), Some("sandbox-sso@korvexor.cn"));
 
         let redeemed = runtime
-            .redeem_cdk(&desktop, " ｋｖｘ－ｓａｎｄｂｏｘ－ｐｒｏ ")
+            .redeem_cdk(&desktop, " ｋｘｖ－ｓａｎｄｂｏｘ－ｐｒｏ ")
             .expect("sandbox CDK redeem should succeed");
         assert_eq!(redeemed.effect, "ACTIVATED");
         assert_eq!(redeemed.duration_days, 30);

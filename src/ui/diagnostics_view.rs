@@ -6,7 +6,7 @@ use crate::ui::components::{
 };
 use crate::ui::i18n::Locale;
 use crate::ui::model::{
-    AppModel, BadgeTone, ClientOperation, PRIVACY_URL, WorkspaceRoute, client_display_name,
+    AccountPanel, AppModel, BadgeTone, ClientOperation, PRIVACY_URL, client_display_name,
     client_index, client_protocol_label,
 };
 use crate::ui::theme::Palette;
@@ -66,21 +66,6 @@ fn render_diagnostics_toolbar(ui: &mut Ui, model: &AppModel, actions: &mut Vec<U
                     ui.spacing_mut().item_spacing.x = 8.0;
 
                     if ui
-                        .add_enabled_ui(!model.busy && !model.diagnostics_running, |ui| {
-                            secondary_button(
-                                ui,
-                                loc.t("扫描", "Scan"),
-                                Some(vec2(0.0, 32.0)),
-                                12.5,
-                            )
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        actions.push(UiAction::RefreshStatus);
-                    }
-
-                    if ui
                         .add_enabled_ui(
                             !model.busy
                                 && !model.diagnostics_running
@@ -97,8 +82,8 @@ fn render_diagnostics_toolbar(ui: &mut Ui, model: &AppModel, actions: &mut Vec<U
                         )
                         .inner
                         .on_hover_text(loc.t(
-                            "预览脱敏诊断 JSON 并确认后上传给技术支持",
-                            "Preview redacted diagnostic JSON before uploading to support",
+                            "预览诊断信息（已隐藏密钥与路径）并上传给技术支持",
+                            "Preview diagnostic info (keys & paths hidden) before uploading to support",
                         ))
                         .clicked()
                     {
@@ -149,9 +134,9 @@ fn render_diagnostics_toolbar(ui: &mut Ui, model: &AppModel, actions: &mut Vec<U
                                 }
                             });
                             let sub = if loc.is_en() {
-                                format!("Gateway: {GATEWAY_ROOT} · Testable {testable_count} / 5")
+                                format!("Service node: api.korvexor.cn · Testable {testable_count} / 5")
                             } else {
-                                format!("Gateway: {GATEWAY_ROOT} · 已配置可检测 {testable_count} / 5")
+                                format!("服务节点：api.korvexor.cn · 已配置可检测 {testable_count} / 5")
                             };
                             ui.add(
                                 Label::new(RichText::new(sub).size(11.5).color(Palette::MUTED))
@@ -202,8 +187,8 @@ fn actionable_hint_for_error(detail: &str, loc: Locale) -> (&'static str, bool) 
     {
         (
             loc.t(
-                "建议：平台额度不足或套餐已到期，请前往「套餐」兑换体验卡 / 月卡激活码或绑定自有模型 Key。",
-                "Tip: Platform quota exhausted or plan expired. Go to Plan & CDK to redeem a code or bind your own model key.",
+                "建议：平台额度不足或套餐已到期，请前往「账号」兑换体验卡 / 月卡激活码或绑定自有模型 Key。",
+                "Tip: Platform quota exhausted or plan expired. Go to Account to redeem a code or bind your own model key.",
             ),
             true,
         )
@@ -478,10 +463,18 @@ fn render_diagnostic_client_row(
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(hint).size(11.5).color(Palette::INK_SUB));
                             if show_plan_cta
-                                && link_button(ui, loc.t("前往套餐 →", "Plan & CDK →"), 11.5)
-                                    .clicked()
+                                && link_button(
+                                    ui,
+                                    loc.t("前往账号激活 →", "Activate in Account →"),
+                                    11.5,
+                                )
+                                .clicked()
                             {
-                                actions.push(UiAction::Navigate(WorkspaceRoute::PlanCdk));
+                                actions.push(UiAction::OpenAccountView {
+                                    panel: AccountPanel::Profile,
+                                    from_welcome: false,
+                                    post_login_route: None,
+                                });
                             }
                         });
                     });
@@ -574,8 +567,8 @@ pub(super) fn render_diagnostic_upload_modal(
                             ui.spinner();
                             ui.label(
                                 RichText::new(loc.t(
-                                    "正在生成脱敏诊断预览…",
-                                    "Generating redacted diagnostic preview…",
+                                    "正在生成诊断预览…",
+                                    "Generating diagnostic preview…",
                                 ))
                                 .size(12.5)
                                 .color(Palette::INK_SUB),
@@ -728,9 +721,9 @@ pub(super) fn render_diagnostic_upload_modal(
                                 Palette::SLATE_600,
                             );
                             let events_badge = if loc.is_en() {
-                                format!("Events: {}", preview.event_count)
+                                format!("Recent issues: {}", preview.event_count)
                             } else {
-                                format!("异常事件：{} 条", preview.event_count)
+                                format!("近期异常记录：{} 条", preview.event_count)
                             };
                             pill_chip(
                                 ui,
@@ -744,8 +737,8 @@ pub(super) fn render_diagnostic_upload_modal(
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(loc.t(
-                                "以下为即将上传的完整脱敏 JSON 内容（不含 API Key、密码或个人路径）：",
-                                "Exact redacted JSON payload to be uploaded (no API keys, passwords, or local paths):",
+                                "预览诊断信息（已隐藏密钥与路径）：",
+                                "Diagnostic info preview (keys & local paths hidden):",
                             ))
                             .size(11.5)
                             .color(Palette::INK_SUB),
@@ -788,8 +781,8 @@ pub(super) fn render_diagnostic_upload_modal(
                                 ui.add(
                                     Label::new(
                                         RichText::new(loc.t(
-                                            "隐私与保留说明：仅上传上方展示的脱敏诊断 JSON，用于排查连接与配置问题；服务器最多保留 30 天后自动删除。",
-                                            "Privacy & 30-day retention: Only the redacted JSON above is uploaded for troubleshooting and is automatically deleted after 30 days.",
+                                            "隐私与保留说明：仅上传上方展示的诊断信息（不含密钥与个人路径），用于排查连接与配置问题；服务器最多保留 30 天后自动删除。",
+                                            "Privacy & 30-day retention: Only the diagnostic info above (no keys or local paths) is uploaded for troubleshooting and is deleted after 30 days.",
                                         ))
                                         .size(11.5)
                                         .color(Palette::INK_SUB),

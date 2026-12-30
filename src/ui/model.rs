@@ -57,9 +57,9 @@ pub fn client_protocol_label(client: Client) -> &'static str {
 
 pub fn client_config_mode_label(automatic: bool, locale: Locale) -> &'static str {
     if automatic {
-        locale.t("自动配置", "Auto Config")
+        locale.t("一键配置", "One-Click Setup")
     } else {
-        locale.t("手动复制", "Manual Copy")
+        locale.t("引导配置", "Guided Setup")
     }
 }
 
@@ -137,6 +137,19 @@ pub fn format_tier_localized(tier: Option<&str>, locale: Locale) -> String {
 
 pub fn format_tier(tier: Option<&str>) -> String {
     format_tier_localized(tier, Locale::ZhCn)
+}
+
+/// Resolves the localized plan display label for an account summary, preferring the
+/// server-supplied `displayName` / `displayNameEn` from `/v1/desktop/summary` and falling
+/// back to `format_tier_localized` when offline or talking to a legacy server.
+pub fn resolve_account_plan_label(summary: &AccountSummary, locale: Locale) -> String {
+    if summary.degraded {
+        return locale.t("离线就绪", "Offline Ready").into();
+    }
+    if let Some(name) = summary.localized_plan_display_name(locale.is_en()) {
+        return name.to_owned();
+    }
+    format_tier_localized(summary.tier.as_deref(), locale)
 }
 
 pub fn validate_register_inputs_localized(
@@ -246,10 +259,7 @@ impl ClientOperation {
 
     pub fn in_progress_detail(self, locale: Locale) -> &'static str {
         match self {
-            Self::TestInference => locale.t(
-                "正在向 Gateway 发送推理探测请求…",
-                "Sending inference probe to Gateway…",
-            ),
+            Self::TestInference => locale.t("正在测试连接…", "Testing connection…"),
             _ => "",
         }
     }
@@ -347,10 +357,18 @@ pub enum WorkspaceRoute {
     #[default]
     Clients,
     Installers,
-    PlanCdk,
     Diagnostics,
     Settings,
     Account,
+}
+
+impl WorkspaceRoute {
+    pub const PRIMARY_NAV: [Self; 4] = [
+        Self::Clients,
+        Self::Installers,
+        Self::Diagnostics,
+        Self::Settings,
+    ];
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -457,6 +475,13 @@ pub struct AccountProfileView {
     pub workspace: String,
     pub tier: String,
     pub usage_30d: String,
+    pub quota_value: String,
+    pub quota_sub: String,
+    pub quota_warn: bool,
+    pub saved_value: String,
+    pub saved_sub: String,
+    pub configured_value: String,
+    pub configured_sub: String,
     pub trial_meter: Option<TrialMeterView>,
 }
 
@@ -657,6 +682,7 @@ pub struct AppModel {
 
     pub selected_client: Client,
     pub client_key_forms: [InlineKeyForm; Client::COUNT],
+    pub manual_key_expanded: [bool; Client::COUNT],
     pub cursor_setup: CursorSetupState,
     pub claude_path_copied: bool,
     pub pending_confirm: Option<InlineConfirm>,
@@ -706,6 +732,7 @@ impl Default for AppModel {
 
             selected_client: Client::Codex,
             client_key_forms: std::array::from_fn(|_| InlineKeyForm::default()),
+            manual_key_expanded: [false; Client::COUNT],
             cursor_setup: CursorSetupState::default(),
             claude_path_copied: false,
             pending_confirm: None,
@@ -976,6 +1003,7 @@ impl AppModel {
         } else {
             self.account_form.clear_notices();
         }
+        self.oidc_error = None;
         if !self.pending_verify_email.trim().is_empty()
             && self.account_form.verify_email.trim().is_empty()
         {
@@ -1077,6 +1105,10 @@ impl AppModel {
     pub fn apply_oidc_login_error(&mut self, error: impl Into<String>) {
         self.oidc_pending = false;
         self.oidc_error = Some(error.into());
+    }
+
+    pub fn clear_oidc_error(&mut self) {
+        self.oidc_error = None;
     }
 
     pub fn begin_cdk_redeem(&mut self) {
@@ -1198,19 +1230,14 @@ impl AppModel {
         let email = non_empty_opt(s.email.as_deref()).unwrap_or("—").to_owned();
         let workspace = non_empty_opt(s.tenant_name.as_deref())
             .unwrap_or(if s.degraded {
-                loc.t("基础模式", "Basic Mode")
+                loc.t("离线就绪", "Offline Ready")
             } else {
                 loc.t("默认工作区", "Default Workspace")
             })
             .to_owned();
-        let tier = if s.degraded {
-            loc.t("基础模式", "Basic Mode").into()
-        } else {
-            format_tier_localized(s.tier.as_deref(), loc)
-        };
+        let tier = resolve_account_plan_label(s, loc);
         let usage_30d = if s.degraded {
-            loc.t("基础模式暂不展示", "Unavailable in Basic Mode")
-                .into()
+            loc.t("暂无法同步额度", "Unable to sync quota").into()
         } else if s.requests_30d > 0 {
             if loc.is_en() {
                 format!(
@@ -1244,11 +1271,135 @@ impl AppModel {
                 warn: s.trial_exhausted,
             }
         });
+
+        let expiry_date = s
+            .subscription_ends_at
+            .as_deref()
+            .or(s.trial_expire_at.as_deref())
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .map(|d| {
+                if d.len() >= 10
+                    && d.as_bytes().get(4) == Some(&b'-')
+                    && d.as_bytes().get(7) == Some(&b'-')
+                {
+                    &d[..10]
+                } else {
+                    d
+                }
+            });
+
+        let (quota_value, quota_sub, quota_warn) = if s.degraded {
+            (
+                loc.t("离线就绪", "Offline Ready").to_owned(),
+                loc.t("暂无法同步额度", "Unable to sync quota").to_owned(),
+                false,
+            )
+        } else if show_trial {
+            let exhausted = s.trial_exhausted || s.trial_remaining_tokens == 0;
+            let val = if exhausted {
+                loc.t("额度已用完", "Exhausted").to_owned()
+            } else {
+                format!("{} Token", format_number(s.trial_remaining_tokens))
+            };
+            let sub = if let Some(exp) = expiry_date {
+                if loc.is_en() {
+                    format!("Valid until {exp}")
+                } else {
+                    format!("有效期至 {exp}")
+                }
+            } else if loc.is_en() {
+                format!("of {} Token", format_number(s.trial_total_tokens))
+            } else {
+                format!("总额度 {} Token", format_number(s.trial_total_tokens))
+            };
+            (val, sub, exhausted)
+        } else if s.workspace_mode == "byok" {
+            let sub = if let Some(exp) = expiry_date {
+                if loc.is_en() {
+                    format!("Valid until {exp}")
+                } else {
+                    format!("有效期至 {exp}")
+                }
+            } else {
+                loc.t("已绑定自有模型 Key", "Own model key active").to_owned()
+            };
+            (
+                loc.t("自有 Key 不限额", "Own Key").to_owned(),
+                sub,
+                false,
+            )
+        } else if s.workspace_mode == "setup_required" {
+            (
+                loc.t("待激活", "Inactive").to_owned(),
+                loc.t("兑换下方激活码即可开始使用", "Redeem a code below to activate").to_owned(),
+                true,
+            )
+        } else {
+            let sub = if let Some(exp) = expiry_date {
+                if loc.is_en() {
+                    format!("Valid until {exp}")
+                } else {
+                    format!("有效期至 {exp}")
+                }
+            } else {
+                tier.clone()
+            };
+            (loc.t("正常可用", "Active").to_owned(), sub, false)
+        };
+
+        let (saved_value, saved_sub) = if s.degraded {
+            (
+                "—".to_owned(),
+                loc.t("暂无法同步额度", "Unable to sync quota").to_owned(),
+            )
+        } else if s.requests_30d > 0 {
+            let val = format!("{} Token", format_number(s.saved_tokens_30d));
+            let sub = if loc.is_en() {
+                format!(
+                    "{} reqs · {}% saved",
+                    format_number(s.requests_30d),
+                    format_percent(s.saved_pct_30d)
+                )
+            } else {
+                format!(
+                    "共 {} 次调用 · 省 {}%",
+                    format_number(s.requests_30d),
+                    format_percent(s.saved_pct_30d)
+                )
+            };
+            (val, sub)
+        } else {
+            (
+                "0 Token".to_owned(),
+                loc.t("近 30 天暂无调用", "No usage in last 30 days").to_owned(),
+            )
+        };
+
+        let visible = self.visible_clients();
+        let configured_cnt = visible
+            .iter()
+            .filter(|&&c| self.client_state(c).configured)
+            .count();
+        let configured_value = format!("{configured_cnt} / {}", visible.len());
+        let configured_sub = if configured_cnt > 0 {
+            loc.t("已接入 Korvexor 网关", "Connected to Korvexor").to_owned()
+        } else {
+            loc.t("前往「客户端」一键配置", "Configure in Clients").to_owned()
+        };
+
         AccountProfileView {
             email,
             workspace,
             tier,
             usage_30d,
+            quota_value,
+            quota_sub,
+            quota_warn,
+            saved_value,
+            saved_sub,
+            configured_value,
+            configured_sub,
             trial_meter,
         }
     }
@@ -1265,8 +1416,8 @@ impl AppModel {
                 )
             } else {
                 loc.t(
-                    "在 Claude Desktop 的第三方推理设置中导入配置文件，然后重新打开应用。",
-                    "Import the generated profile in Claude Desktop 3P settings, then relaunch.",
+                    "在 Claude Desktop 的第三方模型设置中导入配置文件，然后重新打开应用。",
+                    "Import the generated profile in Claude Desktop third-party model settings, then relaunch.",
                 )
             };
             return Some(ClientNote::info(
@@ -1497,7 +1648,7 @@ impl AppModel {
         self.global_status = if self.locale.is_en() {
             format!("Status refresh failed · {}", error.as_ref())
         } else {
-            format!("状态回读失败 · {}", error.as_ref())
+            format!("刷新状态失败 · {}", error.as_ref())
         };
         self.global_status_error = true;
     }
@@ -1710,6 +1861,7 @@ impl AppModel {
         self.account = summary;
         self.resend_seconds = 0;
         if self.account.signed_in {
+            self.oidc_error = None;
             self.pending_verify_email.clear();
             self.account_opened_from_welcome = false;
             self.account_form.panel = AccountPanel::Profile;
@@ -1736,6 +1888,7 @@ impl AppModel {
 
     pub fn apply_logout_success(&mut self, summary: AccountSummary) {
         self.account_loading = false;
+        self.oidc_error = None;
         self.account = summary;
         self.resend_seconds = 0;
         self.pending_verify_email.clear();
@@ -2410,8 +2563,10 @@ mod tests {
         assert_eq!(model.active_route, WorkspaceRoute::Clients);
 
         // Synchronous startup hydration populates settings, data dir, and cached email before Frame 1
-        let mut settings = AppSettings::default();
-        settings.close_to_tray = true;
+        let settings = AppSettings {
+            close_to_tray: true,
+            ..Default::default()
+        };
         model.apply_startup_hydration(
             false,
             settings,
@@ -2431,7 +2586,7 @@ mod tests {
 
         // Fresh signed-out launch still stays in unified workspace and honors post_login_route
         let mut fresh = AppModel::new();
-        fresh.open_account_view(AccountPanel::Register, false, Some(WorkspaceRoute::PlanCdk));
+        fresh.open_account_view(AccountPanel::Register, false, Some(WorkspaceRoute::Installers));
         assert!(!fresh.show_welcome_stage());
         assert_eq!(fresh.active_route, WorkspaceRoute::Account);
         assert_eq!(fresh.account_form.panel, AccountPanel::Register);
@@ -2441,7 +2596,7 @@ mod tests {
         fresh.apply_oidc_login_success(make_trial_summary());
         assert!(!fresh.oidc_pending);
         assert!(fresh.account.signed_in);
-        assert_eq!(fresh.active_route, WorkspaceRoute::PlanCdk);
+        assert_eq!(fresh.active_route, WorkspaceRoute::Installers);
         assert_eq!(fresh.post_login_route, None);
     }
 
@@ -2550,8 +2705,10 @@ mod tests {
         assert!(!model.should_show_claude_desktop_card());
         assert_eq!(model.visible_clients().len(), 4);
 
-        let mut settings = AppSettings::default();
-        settings.show_claude_desktop = true;
+        let settings = AppSettings {
+            show_claude_desktop: true,
+            ..Default::default()
+        };
         model.apply_settings_loaded(settings, AutostartStatus::Disabled);
         assert!(model.settings_loaded);
         assert!(model.should_show_claude_desktop_card());
@@ -2700,8 +2857,8 @@ mod tests {
     #[test]
     fn cdk_validation_and_redemption_lifecycle() {
         let mut model = AppModel::new();
-        model.cdk_redeem.code_input = " kvx－sandbox－pro ".into();
-        assert_eq!(model.validate_cdk_input().unwrap(), "KVX-SANDBOX-PRO");
+        model.cdk_redeem.code_input = " kxv－sandbox－pro ".into();
+        assert_eq!(model.validate_cdk_input().unwrap(), "KXV-SANDBOX-PRO");
         model.begin_cdk_redeem();
         assert!(model.cdk_redeem.busy);
         model.apply_cdk_redeem_error("需要工作区管理员权限");
@@ -2718,7 +2875,7 @@ mod tests {
             duration_days: 30,
             current_period_end: Some("2026-06-01T00:00:00Z".into()),
             plan_display_name: Some("旗舰月卡（30天）".into()),
-            code_prefix: Some("KVX-SANDBOX".into()),
+            code_prefix: Some("KXV-SANDBOX".into()),
             trial_tokens_granted: None,
             trial_grant_skipped_reason: Some("TRIAL_CDK_GRANT_LIMIT_REACHED".into()),
             message: "兑换成功：已开通 旗舰月卡（30天）".into(),
@@ -2832,7 +2989,7 @@ mod tests {
     fn cdk_redeem_session_expired_clears_stale_account_and_keeps_error() {
         let mut model = AppModel::new();
         model.apply_account_summary(AccountSummary::basic_fallback("stale@korvexor.cn"));
-        model.navigate_to(WorkspaceRoute::PlanCdk);
+        model.navigate_to(WorkspaceRoute::Account);
         assert!(model.account.signed_in);
         assert!(model.account.degraded);
         assert_eq!(model.account_form.panel, AccountPanel::Profile);
@@ -2850,7 +3007,7 @@ mod tests {
         assert!(!model.account.degraded);
         assert_eq!(model.account.email, None);
         assert_eq!(model.account_form.panel, AccountPanel::Login);
-        assert_eq!(model.active_route, WorkspaceRoute::PlanCdk);
+        assert_eq!(model.active_route, WorkspaceRoute::Account);
         assert_eq!(
             model.cdk_redeem.feedback_err.as_deref(),
             Some("登录状态已过期，请重新登录")
@@ -2897,8 +3054,10 @@ mod tests {
     #[test]
     fn english_locale_localizes_tiers_cards_and_refresh_labels() {
         let mut model = AppModel::new();
-        let mut settings = AppSettings::default();
-        settings.locale = Some(Locale::EnUs);
+        let settings = AppSettings {
+            locale: Some(Locale::EnUs),
+            ..Default::default()
+        };
         model.apply_startup_hydration(
             false,
             settings,
@@ -2939,7 +3098,7 @@ mod tests {
 
         let card = model.client_card_view(Client::Codex);
         assert_eq!(card.badge_text, "Checking");
-        assert_eq!(card.config_mode_label, "Auto Config");
+        assert_eq!(card.config_mode_label, "One-Click Setup");
 
         model.last_auto_refresh_unix = 1_700_000_000;
         assert_eq!(
@@ -3002,5 +3161,87 @@ mod tests {
             model.settings_feedback,
             Some(("Cleared 5 local error log(s).".into(), false))
         );
+    }
+
+    #[test]
+    fn resolves_server_localized_display_names_with_offline_fallback() {
+        let mut summary = make_trial_summary();
+        summary.tier = Some("starter_30d".into());
+        summary.subscription_plan_name = Some("企业专享版".into());
+        summary.subscription_plan_name_en = Some("Team Custom".into());
+
+        // Server-supplied localized names take priority over local tier mapping
+        assert_eq!(
+            resolve_account_plan_label(&summary, Locale::ZhCn),
+            "企业专享版"
+        );
+        assert_eq!(
+            resolve_account_plan_label(&summary, Locale::EnUs),
+            "Team Custom"
+        );
+
+        // Falls back to format_tier_localized when server names are absent
+        summary.subscription_plan_name = None;
+        summary.subscription_plan_name_en = None;
+        assert_eq!(
+            resolve_account_plan_label(&summary, Locale::ZhCn),
+            "进阶月卡"
+        );
+        assert_eq!(
+            resolve_account_plan_label(&summary, Locale::EnUs),
+            "Pro Monthly"
+        );
+
+        // Degraded offline fallback shows productized label
+        let degraded = AccountSummary::basic_fallback("offline@korvexor.cn");
+        assert_eq!(
+            resolve_account_plan_label(&degraded, Locale::ZhCn),
+            "离线就绪"
+        );
+        assert_eq!(
+            resolve_account_plan_label(&degraded, Locale::EnUs),
+            "Offline Ready"
+        );
+    }
+
+    #[test]
+    fn oidc_error_lifecycle_surfaces_and_clears_cleanly() {
+        let mut model = AppModel::new();
+        model.begin_oidc_login();
+        assert!(model.oidc_pending);
+        assert_eq!(model.oidc_error, None);
+
+        model.apply_oidc_login_error("等待浏览器登录回调超时，请重试");
+        assert!(!model.oidc_pending);
+        assert_eq!(
+            model.oidc_error.as_deref(),
+            Some("等待浏览器登录回调超时，请重试")
+        );
+
+        // Retrying OIDC clears previous error
+        model.begin_oidc_login();
+        assert!(model.oidc_pending);
+        assert_eq!(model.oidc_error, None);
+
+        // Explicit clear helper also clears error
+        model.apply_oidc_login_error("已取消浏览器登录");
+        assert!(model.oidc_error.is_some());
+        model.clear_oidc_error();
+        assert_eq!(model.oidc_error, None);
+    }
+
+    #[test]
+    fn primary_navigation_has_four_routes_without_plan_cdk() {
+        assert_eq!(WorkspaceRoute::PRIMARY_NAV.len(), 4);
+        assert_eq!(
+            WorkspaceRoute::PRIMARY_NAV,
+            [
+                WorkspaceRoute::Clients,
+                WorkspaceRoute::Installers,
+                WorkspaceRoute::Diagnostics,
+                WorkspaceRoute::Settings,
+            ]
+        );
+        assert!(!WorkspaceRoute::PRIMARY_NAV.contains(&WorkspaceRoute::Account));
     }
 }

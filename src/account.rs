@@ -1339,9 +1339,9 @@ pub fn format_redeem_warning(skipped_reason: Option<&str>) -> Option<String> {
         return None;
     }
     if reason.eq_ignore_ascii_case("TRIAL_CDK_GRANT_LIMIT_REACHED") {
-        Some("提示：该账号已领取过体验卡托管额度，本次兑换未重复发放体验 Token（套餐时长已正常生效）。".into())
+        Some("提示：该账号已领取过体验卡平台额度，本次兑换未重复发放额度（套餐时长已正常生效）。".into())
     } else {
-        Some(format!("提示：本次兑换未额外发放体验托管额度（{reason}）。"))
+        Some(format!("提示：本次兑换未额外发放平台额度（{reason}）。"))
     }
 }
 
@@ -1358,7 +1358,7 @@ pub fn format_redeem_message(redeem: &ParsedRedeem) -> String {
     };
     let mut parts = vec![format!("CDK {verb}：{plan}")];
     if let Some(tokens) = redeem.trial_tokens_granted.filter(|&t| t > 0) {
-        parts.push(format!("已发放 {tokens} Token 托管额度"));
+        parts.push(format!("已发放 {tokens} 平台额度"));
     }
     if redeem.duration_days > 0 {
         parts.push(format!("有效期 +{} 天", redeem.duration_days));
@@ -2160,7 +2160,7 @@ mod tests {
                     "effect": "UPGRADED",
                     "durationDays": 30,
                     "currentPeriodEnd": "2027-02-01T00:00:00Z",
-                    "planDisplayName": "Pro 专业版",
+                    "planDisplayName": "旗舰月卡（30天）",
                     "codePrefix": "KVX-PRO",
                     "trialTokensGranted": 500000,
                     "trialGrantSkippedReason": "TRIAL_CDK_GRANT_LIMIT_REACHED"
@@ -2173,7 +2173,7 @@ mod tests {
         };
         assert_eq!(parsed.effect, "UPGRADED");
         assert_eq!(parsed.duration_days, 30);
-        assert_eq!(parsed.plan_display_name.as_deref(), Some("Pro 专业版"));
+        assert_eq!(parsed.plan_display_name.as_deref(), Some("旗舰月卡（30天）"));
         assert_eq!(parsed.target_tier.as_deref(), Some("pro"));
         assert_eq!(parsed.trial_tokens_granted, Some(500_000));
         assert_eq!(

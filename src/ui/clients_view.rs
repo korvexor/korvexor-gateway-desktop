@@ -1575,20 +1575,20 @@ fn render_smart_top_banner(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAc
                                 let (title, subtitle) = if exhausted {
                                     (
                                         loc.t(
-                                            "体验额度已用完或套餐已到期",
-                                            "Trial Quota Exhausted or Plan Expired",
+                                            "平台额度已用完或套餐已到期",
+                                            "Platform Quota Exhausted or Plan Expired",
                                         ),
                                         loc.t(
-                                            "前往「套餐」兑换 CDK 激活码或绑定自有 Key (BYOK)，立即恢复调用。",
-                                            "Redeem a CDK code in Plan & CDK or bind your own key (BYOK) to resume.",
+                                            "前往「套餐」兑换体验卡 / 月卡激活码，或绑定自有模型 Key 立即恢复调用。",
+                                            "Redeem a 7-Day Pass / monthly code in Plan & CDK or bind your own model key to resume.",
                                         ),
                                     )
                                 } else {
                                     (
-                                        loc.t("当前暂无托管额度", "No Managed Quota Yet"),
+                                        loc.t("待激活 · 暂无可用额度", "Inactive · No Active Quota"),
                                         loc.t(
-                                            "前往「套餐」兑换 CDK 激活码，或绑定自有 API Key (BYOK) 开始使用。",
-                                            "Redeem a CDK code in Plan & CDK or bind your own API key (BYOK) to get started.",
+                                            "前往「套餐」兑换 7天体验卡 / 月卡激活码，或绑定自有模型 Key 开始使用。",
+                                            "Redeem a 7-Day Pass / monthly code in Plan & CDK or bind your own model key to get started.",
                                         ),
                                     )
                                 };
@@ -1618,15 +1618,21 @@ fn render_smart_top_banner(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAc
     }
 
     let (title, sub) = if !s.degraded && s.workspace_mode == "trial" {
+        let tier = s
+            .subscription_plan_name
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format_tier_localized(s.tier.as_deref(), loc));
         let title = if loc.is_en() {
             format!(
-                "Trial · {} / {} Tokens left",
+                "{tier} · {} / {} Tokens left",
                 format_number(s.trial_remaining_tokens),
                 format_number(s.trial_total_tokens)
             )
         } else {
             format!(
-                "体验卡 · 剩余 {} / {} Token",
+                "{tier} · 剩余 {} / {} Token",
                 format_number(s.trial_remaining_tokens),
                 format_number(s.trial_total_tokens)
             )

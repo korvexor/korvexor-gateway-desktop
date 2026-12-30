@@ -107,16 +107,16 @@ pub fn format_tier_localized(tier: Option<&str>, locale: Locale) -> String {
             locale.t("待激活", "Inactive").into()
         }
         "trial" | "trial_7d" | "gateway_trial_7d" => {
-            locale.t("7天体验卡", "7-Day Trial").into()
+            locale.t("7天体验卡", "7-Day Pass").into()
         }
         "byok" | "byok_30d" | "gateway_byok_30d" => {
-            locale.t("自有 Key 版", "BYOK Plan").into()
+            locale.t("轻量月卡", "Lite Monthly").into()
         }
         "starter" | "starter_30d" | "gateway_starter_30d" => {
-            locale.t("轻量托管版", "Starter Managed").into()
+            locale.t("进阶月卡", "Pro Monthly").into()
         }
         "standard" | "std_monthly" | "gateway_std_monthly" | "pro" => {
-            locale.t("进阶托管版", "Pro Managed").into()
+            locale.t("旗舰月卡", "Max Monthly").into()
         }
         "enterprise" | "ent_monthly" | "gateway_ent_monthly" => {
             locale.t("企业定制", "Enterprise").into()
@@ -2380,17 +2380,19 @@ mod tests {
         assert_eq!(format_tier(Some("TRIAL")), "7天体验卡");
         assert_eq!(format_tier(Some("trial_7d")), "7天体验卡");
         assert_eq!(format_tier(Some("gateway_trial_7d")), "7天体验卡");
-        assert_eq!(format_tier(Some("byok")), "自有 Key 版");
-        assert_eq!(format_tier(Some("byok_30d")), "自有 Key 版");
-        assert_eq!(format_tier(Some("gateway_byok_30d")), "自有 Key 版");
-        assert_eq!(format_tier(Some("starter")), "轻量托管版");
-        assert_eq!(format_tier(Some("starter_30d")), "轻量托管版");
-        assert_eq!(format_tier(Some("gateway_starter_30d")), "轻量托管版");
-        assert_eq!(format_tier(Some("standard")), "进阶托管版");
-        assert_eq!(format_tier(Some("std_monthly")), "进阶托管版");
-        assert_eq!(format_tier(Some("gateway_std_monthly")), "进阶托管版");
-        assert_eq!(format_tier(Some("Pro")), "进阶托管版");
+        assert_eq!(format_tier(Some("byok")), "轻量月卡");
+        assert_eq!(format_tier(Some("byok_30d")), "轻量月卡");
+        assert_eq!(format_tier(Some("gateway_byok_30d")), "轻量月卡");
+        assert_eq!(format_tier(Some("starter")), "进阶月卡");
+        assert_eq!(format_tier(Some("starter_30d")), "进阶月卡");
+        assert_eq!(format_tier(Some("gateway_starter_30d")), "进阶月卡");
+        assert_eq!(format_tier(Some("standard")), "旗舰月卡");
+        assert_eq!(format_tier(Some("std_monthly")), "旗舰月卡");
+        assert_eq!(format_tier(Some("gateway_std_monthly")), "旗舰月卡");
+        assert_eq!(format_tier(Some("Pro")), "旗舰月卡");
         assert_eq!(format_tier(Some("enterprise")), "企业定制");
+        assert_eq!(format_tier(Some("ent_monthly")), "企业定制");
+        assert_eq!(format_tier(Some("gateway_ent_monthly")), "企业定制");
         assert_eq!(format_tier(Some("custom")), "Custom");
 
         assert_eq!(client_index(Client::Codex), 0);
@@ -2710,16 +2712,16 @@ mod tests {
         );
         let mut upgraded = make_trial_summary();
         upgraded.tier = Some("std_monthly".into());
-        upgraded.subscription_plan_name = Some("进阶托管版（30天）".into());
+        upgraded.subscription_plan_name = Some("旗舰月卡（30天）".into());
         model.apply_cdk_redeem_success(RedeemOutcome {
             effect: "activated".into(),
             duration_days: 30,
             current_period_end: Some("2026-06-01T00:00:00Z".into()),
-            plan_display_name: Some("进阶托管版（30天）".into()),
+            plan_display_name: Some("旗舰月卡（30天）".into()),
             code_prefix: Some("KVX-SANDBOX".into()),
             trial_tokens_granted: None,
             trial_grant_skipped_reason: Some("TRIAL_CDK_GRANT_LIMIT_REACHED".into()),
-            message: "兑换成功：已开通 进阶托管版（30天）".into(),
+            message: "兑换成功：已开通 旗舰月卡（30天）".into(),
             summary: upgraded,
         });
         assert!(
@@ -2738,7 +2740,7 @@ mod tests {
                 .feedback_ok
                 .as_deref()
                 .unwrap()
-                .contains("进阶托管版（30天）")
+                .contains("旗舰月卡（30天）")
         );
     }
 
@@ -2907,16 +2909,32 @@ mod tests {
         assert_eq!(model.locale, Locale::EnUs);
         assert_eq!(format_tier_localized(Some("free"), Locale::EnUs), "Inactive");
         assert_eq!(
+            format_tier_localized(Some("free_default"), Locale::EnUs),
+            "Inactive"
+        );
+        assert_eq!(
             format_tier_localized(Some("trial_7d"), Locale::EnUs),
-            "7-Day Trial"
+            "7-Day Pass"
         );
         assert_eq!(
             format_tier_localized(Some("byok"), Locale::EnUs),
-            "BYOK Plan"
+            "Lite Monthly"
+        );
+        assert_eq!(
+            format_tier_localized(Some("byok_30d"), Locale::EnUs),
+            "Lite Monthly"
+        );
+        assert_eq!(
+            format_tier_localized(Some("starter_30d"), Locale::EnUs),
+            "Pro Monthly"
         );
         assert_eq!(
             format_tier_localized(Some("std_monthly"), Locale::EnUs),
-            "Pro Managed"
+            "Max Monthly"
+        );
+        assert_eq!(
+            format_tier_localized(Some("ent_monthly"), Locale::EnUs),
+            "Enterprise"
         );
 
         let card = model.client_card_view(Client::Codex);

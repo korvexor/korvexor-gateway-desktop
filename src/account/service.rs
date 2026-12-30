@@ -280,7 +280,7 @@ impl AccountBackend for SandboxAccountBackend {
             saved_pct_30d: 0.0,
             subscription_plan_name: state
                 .redeemed_pro
-                .then(|| "进阶托管版（30天）".into()),
+                .then(|| "旗舰月卡（30天）".into()),
             subscription_ends_at: state.subscription_ends_at.clone(),
             ..AccountSummary::signed_out()
         }))
@@ -296,7 +296,7 @@ impl AccountBackend for SandboxAccountBackend {
             .map_err(|_| "沙盒账号状态不可用".to_string())?;
         if state.redeemed_pro {
             Ok(SubscriptionFetch::Ok(SubscriptionSnapshot {
-                plan_display_name: Some("进阶托管版（30天）".into()),
+                plan_display_name: Some("旗舰月卡（30天）".into()),
                 target_tier: Some("std_monthly".into()),
                 ends_at: state.subscription_ends_at.clone(),
             }))
@@ -336,7 +336,7 @@ impl AccountBackend for SandboxAccountBackend {
             effect: effect.into(),
             duration_days: 30,
             current_period_end: state.subscription_ends_at.clone(),
-            plan_display_name: Some("进阶托管版（30天）".into()),
+            plan_display_name: Some("旗舰月卡（30天）".into()),
             code_prefix: Some("KVX-SANDBOX".into()),
             target_tier: Some("std_monthly".into()),
             trial_tokens_granted: None,

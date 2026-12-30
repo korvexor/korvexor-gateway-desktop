@@ -276,10 +276,10 @@ fn render_brand_split_panel(
                             "Codex, Claude Code, Cursor, OpenCode",
                         ),
                         (
-                            loc.t("托管 / BYOK 灵活路由", "Managed & BYOK Routing"),
+                            loc.t("含平台额度 · 支持自有 Key", "Platform Credits & Own Keys"),
                             loc.t(
-                                "体验卡、月卡 CDK 或绑定自有上游 Key",
-                                "Redeem CDK codes or bring your own API keys",
+                                "7天体验卡与月卡开箱即用，支持绑定自有模型 Key",
+                                "7-Day Pass & monthly tiers ready out of the box, plus your own model keys",
                             ),
                         ),
                         (
@@ -399,8 +399,8 @@ fn render_auth_right_panel(
             "Enter the 6-digit code sent to your email",
         ),
         AccountPanel::Register => loc.t(
-            "注册后可兑换体验卡 CDK 或一键配置客户端",
-            "Redeem CDK codes or configure clients with one click",
+            "注册后可兑换 7天体验卡 / 月卡，一键配置客户端",
+            "Redeem a 7-Day Pass or monthly code and configure clients in one click",
         ),
         AccountPanel::Login | AccountPanel::Profile => loc.t(
             "同步套餐额度，一键签发配置密钥",
@@ -1077,7 +1077,7 @@ fn render_signed_in_profile(
                                     ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
                                         ui.label(
-                                            RichText::new(loc.t("体验卡余量", "Trial Quota Remaining"))
+                                            RichText::new(loc.t("平台可用额度", "Platform Quota Remaining"))
                                                 .size(12.5)
                                                 .color(Palette::INK_SUB),
                                         );
@@ -1136,7 +1136,7 @@ fn render_signed_in_profile(
                                 .add_enabled_ui(!locked, |ui| {
                                     quiet_button(
                                         ui,
-                                        loc.t("升级 / 绑 Key ↗", "Upgrade / BYOK ↗"),
+                                        loc.t("升级 / 绑自有 Key ↗", "Upgrade / Own Key ↗"),
                                         12.5,
                                     )
                                 })

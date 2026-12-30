@@ -311,7 +311,7 @@ mod tests {
         assert_eq!(redeemed.effect, "ACTIVATED");
         assert_eq!(redeemed.duration_days, 30);
         assert_eq!(redeemed.summary.tier.as_deref(), Some("std_monthly"));
-        assert!(redeemed.message.contains("进阶托管版（30天）"));
+        assert!(redeemed.message.contains("旗舰月卡（30天）"));
     }
 
     #[test]

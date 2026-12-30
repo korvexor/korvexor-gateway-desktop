@@ -507,8 +507,8 @@ fn render_relay_installer_card(
                         ui.add(
                             Label::new(
                                 RichText::new(loc.t(
-                                    "暂无可用额度，兑换 CDK 或绑定 BYOK 后可下载",
-                                    "No quota yet; redeem a CDK or bind BYOK to download",
+                                    "暂无可用额度，兑换体验卡 / 月卡激活码或绑定自有模型 Key 后可下载",
+                                    "No quota yet; redeem a plan code or bind your own model key to download",
                                 ))
                                 .size(11.0)
                                 .color(Palette::WARN_INK),

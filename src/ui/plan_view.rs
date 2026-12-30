@@ -190,8 +190,8 @@ fn render_plan_summary_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
                             );
                             ui.label(
                                 RichText::new(loc.t(
-                                    "登录后兑换体验卡即可使用",
-                                    "Sign in to redeem a CDK or use BYOK",
+                                    "登录后兑换体验卡或月卡即可使用",
+                                    "Sign in to redeem a pass or monthly plan",
                                 ))
                                 .size(11.5)
                                 .color(Palette::SLATE_600),
@@ -250,8 +250,8 @@ fn render_plan_summary_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
                             if exhausted {
                                 ui.label(
                                     RichText::new(loc.t(
-                                        "体验额度已用完或套餐已到期",
-                                        "Quota Exhausted or Expired",
+                                        "平台额度已用完或套餐已到期",
+                                        "Quota Exhausted or Plan Expired",
                                     ))
                                     .size(13.5)
                                     .strong()
@@ -259,8 +259,8 @@ fn render_plan_summary_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
                                 );
                                 ui.label(
                                     RichText::new(loc.t(
-                                        "兑换 CDK 或绑定自有 Key 后立即恢复",
-                                        "Redeem a CDK or bind BYOK to resume",
+                                        "兑换卡密或绑定自有模型 Key 后立即恢复",
+                                        "Redeem a card code or bind your own model key to resume",
                                     ))
                                     .size(11.5)
                                     .color(Palette::WARN_SUB),
@@ -268,8 +268,8 @@ fn render_plan_summary_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
                             } else {
                                 ui.label(
                                     RichText::new(loc.t(
-                                        "待激活 · 暂无托管额度",
-                                        "Inactive · No Managed Quota",
+                                        "待激活 · 暂无可用额度",
+                                        "Inactive · No Active Quota",
                                     ))
                                     .size(13.5)
                                     .strong()
@@ -277,8 +277,8 @@ fn render_plan_summary_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
                                 );
                                 ui.label(
                                     RichText::new(loc.t(
-                                        "兑换 CDK 激活码或绑定自有 Key (BYOK)",
-                                        "Redeem a CDK code or bind your own key (BYOK)",
+                                        "兑换 7天体验卡 / 月卡激活码，或绑定自有模型 Key",
+                                        "Redeem a 7-Day Pass / monthly code, or bind your own model key",
                                     ))
                                     .size(11.5)
                                     .color(Palette::WARN_SUB),
@@ -328,7 +328,7 @@ fn render_plan_summary_card(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
                                 )
                             } else {
                                 format!(
-                                    "{} 次调用 · 压缩率 {}%",
+                                    "{} 次调用 · 已省 {}%",
                                     format_number(s.requests_30d),
                                     format_percent(s.saved_pct_30d)
                                 )
@@ -411,8 +411,8 @@ fn render_cdk_redeem_card(ui: &mut Ui, model: &mut AppModel, actions: &mut Vec<U
             ui.add(
                 Label::new(
                     RichText::new(loc.t(
-                        "粘贴体验卡或月卡 CDK 立即开通额度，也可前往控制台绑定自有 API Key (BYOK)。",
-                        "Paste your trial or monthly CDK code to activate immediately, or bind your own API key (BYOK) in the console.",
+                        "粘贴 7天体验卡或轻量 / 进阶 / 旗舰月卡激活码立即开通，全部套餐均含平台可用额度且支持绑定自有模型 Key。",
+                        "Paste a 7-Day Pass or Lite / Pro / Max Monthly code to activate immediately. Every tier includes platform credits and supports your own model key.",
                     ))
                     .size(12.5)
                     .color(Palette::SLATE_600),
@@ -591,8 +591,8 @@ fn render_cdk_redeem_card(ui: &mut Ui, model: &mut AppModel, actions: &mut Vec<U
                 } else if sandbox {
                     ui.label(
                         RichText::new(loc.t(
-                            "沙盒演示码：输入 KVX-SANDBOX-PRO 模拟升级进阶托管版（30天），输入 KVX-FORBIDDEN 模拟 403 权限提示。",
-                            "Sandbox demo codes: KVX-SANDBOX-PRO (Pro 30d) or KVX-FORBIDDEN (403 error).",
+                            "沙盒演示码：输入 KVX-SANDBOX-PRO 模拟升级旗舰月卡（30天），输入 KVX-FORBIDDEN 模拟 403 权限提示。",
+                            "Sandbox demo codes: KVX-SANDBOX-PRO (Max Monthly 30d) or KVX-FORBIDDEN (403 error).",
                         ))
                         .size(11.5)
                         .color(Palette::MUTED),
@@ -716,7 +716,7 @@ fn render_cdk_redeem_card(ui: &mut Ui, model: &mut AppModel, actions: &mut Vec<U
                     .add_enabled_ui(!locked, |ui| {
                         secondary_button(
                             ui,
-                            loc.t("绑定自有 Key (BYOK) ↗", "Bind Own Key (BYOK) ↗"),
+                            loc.t("绑定自有模型 Key ↗", "Bind Own Model Key ↗"),
                             Some(vec2(0.0, 28.0)),
                             12.0,
                         )

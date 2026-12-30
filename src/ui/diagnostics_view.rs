@@ -202,8 +202,8 @@ fn actionable_hint_for_error(detail: &str, loc: Locale) -> (&'static str, bool) 
     {
         (
             loc.t(
-                "建议：账号额度不足或套餐已到期，请前往「套餐」兑换激活码或绑定自有 Key。",
-                "Tip: Quota exhausted or plan expired. Go to Plan & CDK to redeem a code or bind BYOK.",
+                "建议：平台额度不足或套餐已到期，请前往「套餐」兑换体验卡 / 月卡激活码或绑定自有模型 Key。",
+                "Tip: Platform quota exhausted or plan expired. Go to Plan & CDK to redeem a code or bind your own model key.",
             ),
             true,
         )

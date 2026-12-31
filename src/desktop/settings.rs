@@ -28,7 +28,7 @@ pub struct AppSettings {
     pub show_claude_desktop: bool,
     #[serde(default)]
     pub locale: Option<Locale>,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub diagnostics_auto_upload: bool,
 }
 
@@ -45,7 +45,7 @@ impl Default for AppSettings {
             close_to_tray: true,
             show_claude_desktop: false,
             locale: None,
-            diagnostics_auto_upload: false,
+            diagnostics_auto_upload: true,
         }
     }
 }
@@ -123,8 +123,8 @@ pub fn save_settings_to_dir(dir: &Path, settings: &AppSettings) -> Result<AppSet
         return Err("应用设置文件路径不安全，已取消保存".into());
     }
     let normalized = settings.normalized();
-    let encoded = serde_json::to_vec_pretty(&normalized)
-        .map_err(|_| "无法序列化应用设置".to_string())?;
+    let encoded =
+        serde_json::to_vec_pretty(&normalized).map_err(|_| "无法序列化应用设置".to_string())?;
     atomic_write(&path, &encoded)?;
     Ok(normalized)
 }
@@ -212,8 +212,17 @@ mod tests {
         assert!(loaded.close_to_tray);
         assert!(!loaded.show_claude_desktop);
         assert_eq!(loaded.locale, None);
-        assert!(!loaded.diagnostics_auto_upload);
+        assert!(loaded.diagnostics_auto_upload);
         assert_eq!(loaded.effective_locale(), Locale::detect_system());
+
+        // Explicit opt-out persists cleanly.
+        fs::write(
+            dir.path().join(SETTINGS_FILENAME),
+            br#"{"diagnostics_auto_upload": false}"#,
+        )
+        .unwrap();
+        let opted_out = load_settings_from_dir(dir.path());
+        assert!(!opted_out.diagnostics_auto_upload);
     }
 
     #[test]

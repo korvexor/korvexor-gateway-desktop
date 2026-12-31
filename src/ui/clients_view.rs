@@ -1,15 +1,16 @@
 use crate::configuration::cursor::cursor_setup_checklist;
 use crate::desktop::Client;
 use crate::ui::components::{
-    accent_soft_button, card_frame, copyable_value_box, horizontal_divider, inline_confirm_strip,
-    link_button, pill_chip, primary_button, quiet_button, quiet_button_colored, secondary_button,
-    status_badge, status_dot, step_header,
+    UiIcon, accent_soft_button, card_frame, copyable_value_box, disclosure_button,
+    horizontal_divider, inline_confirm_strip, link_button, pill_chip, pill_chip_with_icon,
+    primary_button, progress_bar_colored, quiet_button, quiet_button_colored,
+    quiet_link_with_arrow, secondary_button, status_badge, status_dot, step_header,
 };
 use crate::ui::model::{
     AccountPanel, AppModel, BadgeTone, ClientOperation, InlineConfirm, WorkspaceRoute,
     client_index, format_number, format_percent, resolve_account_plan_label,
 };
-use crate::ui::theme::{Metrics, Palette};
+use crate::ui::theme::{Metrics, Palette, text_semibold};
 use crate::ui::view::UiAction;
 use egui::{
     Align, CornerRadius, Frame, Key, Label, Layout, Margin, RichText, ScrollArea, Sense, Stroke,
@@ -41,20 +42,16 @@ pub(super) fn render_clients_view(
         ui.spacing_mut().item_spacing.x = gap;
 
         // Left Master Pane: Client List (scrollable at compact 900x640 viewports)
-        ui.allocate_ui_with_layout(
-            vec2(list_w, total_h),
-            Layout::top_down(Align::LEFT),
-            |ui| {
-                ui.set_width(list_w);
-                ui.set_min_height(total_h);
-                ScrollArea::vertical()
-                    .id_salt("client_list_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        render_client_master_list(ui, model, &visible, actions);
-                    });
-            },
-        );
+        ui.allocate_ui_with_layout(vec2(list_w, total_h), Layout::top_down(Align::LEFT), |ui| {
+            ui.set_width(list_w);
+            ui.set_min_height(total_h);
+            ScrollArea::vertical()
+                .id_salt("client_list_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    render_client_master_list(ui, model, &visible, actions);
+                });
+        });
 
         // Right Detail Pane: Scrollable Client Configuration Workspace
         ui.allocate_ui_with_layout(
@@ -89,17 +86,23 @@ fn render_client_master_list(
     actions: &mut Vec<UiAction>,
 ) {
     let loc = model.locale;
+    let (configured_cnt, total_cnt) = model.configured_counts();
+    let pct = (configured_cnt * 100)
+        .checked_div(total_cnt)
+        .unwrap_or(0)
+        .min(100) as u8;
+    let all_done = total_cnt > 0 && configured_cnt >= total_cnt;
+
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(loc.t("客户端", "Clients"))
-                .size(13.5)
-                .strong()
-                .color(Palette::INK),
-        );
+        ui.label(text_semibold(
+            loc.t("客户端", "Clients"),
+            14.0,
+            Palette::INK,
+        ));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
                 .add_enabled_ui(!model.busy, |ui| {
-                    quiet_button(ui, loc.t("扫描", "Scan"), 11.5)
+                    quiet_button(ui, loc.t("扫描", "Scan"), 12.0)
                 })
                 .inner
                 .clicked()
@@ -108,7 +111,36 @@ fn render_client_master_list(
             }
         });
     });
-    ui.add_space(5.0);
+
+    ui.add_space(3.0);
+    ui.horizontal(|ui| {
+        let progress_label = if loc.is_en() {
+            format!("Configured {configured_cnt}/{total_cnt}")
+        } else {
+            format!("已配置 {configured_cnt}/{total_cnt}")
+        };
+        ui.label(text_semibold(
+            progress_label,
+            12.0,
+            if all_done {
+                Palette::OK_INK
+            } else {
+                Palette::MUTED
+            },
+        ));
+    });
+    ui.add_space(4.0);
+    progress_bar_colored(
+        ui,
+        pct,
+        4.0,
+        if all_done {
+            Palette::OK_DOT
+        } else {
+            Palette::ACCENT
+        },
+    );
+    ui.add_space(8.0);
 
     for &client in visible {
         let card = model.client_card_view(client);
@@ -125,8 +157,8 @@ fn render_client_master_list(
         let frame_resp = Frame::new()
             .fill(bg)
             .stroke(border)
-            .corner_radius(CornerRadius::same(9))
-            .inner_margin(Margin::symmetric(10, 7))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -137,16 +169,15 @@ fn render_client_master_list(
                     };
                     status_dot(ui, dot_color, 3.5);
                     ui.add(
-                        Label::new(
-                            RichText::new(card.display_name)
-                                .size(13.0)
-                                .strong()
-                                .color(if selected {
-                                    Palette::ACCENT_INK
-                                } else {
-                                    Palette::INK
-                                }),
-                        )
+                        Label::new(text_semibold(
+                            card.display_name,
+                            13.0,
+                            if selected {
+                                Palette::ACCENT_INK
+                            } else {
+                                Palette::INK
+                            },
+                        ))
                         .truncate(),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -155,11 +186,7 @@ fn render_client_master_list(
                             BadgeTone::Attention => Palette::WARN_INK,
                             BadgeTone::Neutral => Palette::MUTED,
                         };
-                        ui.label(
-                            RichText::new(card.badge_text)
-                                .size(11.0)
-                                .color(badge_color),
-                        );
+                        ui.label(RichText::new(card.badge_text).size(12.0).color(badge_color));
                     });
                 });
                 ui.add_space(3.0);
@@ -175,20 +202,16 @@ fn render_client_master_list(
                     } else {
                         loc.t("未安装", "Not Installed").to_owned()
                     };
-                    ui.label(RichText::new(ver_label).size(11.0).color(Palette::MUTED));
-                    ui.label(RichText::new("·").size(11.0).color(Palette::BORDER_HOVER));
+                    ui.label(RichText::new(ver_label).size(12.0).color(Palette::MUTED));
+                    ui.label(RichText::new("·").size(12.0).color(Palette::MUTED));
                     ui.label(
                         RichText::new(card.config_mode_label)
-                            .size(11.0)
+                            .size(12.0)
                             .color(Palette::MUTED),
                     );
                     if let Some(ms) = card.last_latency_ms {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!("{ms}ms"))
-                                    .size(11.0)
-                                    .color(Palette::OK_INK),
-                            );
+                            ui.label(text_semibold(format!("{ms}ms"), 11.5, Palette::OK_INK));
                         });
                     }
                 });
@@ -202,7 +225,7 @@ fn render_client_master_list(
         if click_resp.hovered() && !selected {
             ui.painter().rect_stroke(
                 frame_resp.response.rect,
-                CornerRadius::same(9),
+                CornerRadius::same(10),
                 Stroke::new(1.0_f32, Palette::BORDER_HOVER),
                 egui::StrokeKind::Inside,
             );
@@ -229,7 +252,7 @@ fn render_client_master_list(
         if quiet_button_colored(
             ui,
             loc.t("+ 显示 Claude Desktop", "+ Show Claude Desktop"),
-            11.5,
+            12.0,
             Palette::MUTED,
         )
         .clicked()
@@ -270,12 +293,11 @@ fn render_client_detail_pane(
         // Title + Version + Status Badge (+ Metadata Pills on same row for Cursor)
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-            ui.label(
-                RichText::new(card.display_name)
-                    .size(if is_cursor { 16.0 } else { 17.0 })
-                    .strong()
-                    .color(Palette::INK),
-            );
+            ui.label(text_semibold(
+                card.display_name,
+                if is_cursor { 16.5 } else { 18.0 },
+                Palette::INK,
+            ));
             let ver_label = if let Some(ver) = &card.version {
                 if ver.starts_with('v') {
                     ver.clone()
@@ -299,9 +321,10 @@ fn render_client_detail_pane(
                     Palette::MUTED,
                 );
                 if let Some(latency_ms) = card.last_latency_ms {
-                    pill_chip(
+                    pill_chip_with_icon(
                         ui,
-                        &format!("✓ {latency_ms}ms"),
+                        UiIcon::Check,
+                        &format!("{latency_ms}ms"),
                         Palette::OK_BG,
                         Palette::OK_BORDER,
                         Palette::OK_INK,
@@ -341,9 +364,10 @@ fn render_client_detail_pane(
                     .on_hover_text(loc.t("Korvexor 智能自动路由", "Korvexor smart auto-routing"));
                 }
                 if let Some(latency_ms) = card.last_latency_ms {
-                    pill_chip(
+                    pill_chip_with_icon(
                         ui,
-                        &format!("✓ {latency_ms}ms"),
+                        UiIcon::Check,
+                        &format!("{latency_ms}ms"),
                         Palette::OK_BG,
                         Palette::OK_BORDER,
                         Palette::OK_INK,
@@ -367,12 +391,12 @@ fn render_client_detail_pane(
             Frame::new()
                 .fill(Palette::SURFACE)
                 .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                .corner_radius(CornerRadius::same(7))
+                .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(10, 4))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.allocate_ui_with_layout(
-                        vec2(ui.available_width(), 22.0),
+                        vec2(ui.available_width(), 24.0),
                         Layout::right_to_left(Align::Center),
                         |ui| {
                             if ui
@@ -380,7 +404,7 @@ fn render_client_detail_pane(
                                     quiet_button_colored(
                                         ui,
                                         loc.t("打开目录", "Open Folder"),
-                                        11.5,
+                                        12.0,
                                         Palette::ACCENT_INK,
                                     )
                                 })
@@ -389,7 +413,7 @@ fn render_client_detail_pane(
                             {
                                 actions.push(UiAction::OpenConfigDir(client));
                             }
-                            if quiet_button(ui, loc.t("复制", "Copy"), 11.5).clicked() {
+                            if quiet_button(ui, loc.t("复制", "Copy"), 12.0).clicked() {
                                 let toast = if loc.is_en() {
                                     format!("Copied config path: {path}")
                                 } else {
@@ -402,14 +426,14 @@ fn render_client_detail_pane(
                             }
                             let left_w = ui.available_width().max(60.0);
                             ui.allocate_ui_with_layout(
-                                vec2(left_w, 20.0),
+                                vec2(left_w, 22.0),
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
                                     ui.add(
                                         Label::new(
                                             RichText::new(path)
                                                 .monospace()
-                                                .size(11.5)
+                                                .size(12.0)
                                                 .color(Palette::MUTED),
                                         )
                                         .truncate(),
@@ -575,10 +599,10 @@ fn render_client_detail_pane(
 
             if card.installed
                 && card.supports_relay_installer
-                && quiet_button_colored(
+                && quiet_link_with_arrow(
                     ui,
-                    loc.t("安装包 →", "Installers →"),
-                    12.0,
+                    loc.t("安装包", "Installers"),
+                    12.5,
                     Palette::ACCENT_INK,
                 )
                 .clicked()
@@ -657,15 +681,14 @@ fn render_client_detail_pane(
                 .inner_margin(Margin::symmetric(12, 9))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new(loc.t(
+                    ui.label(text_semibold(
+                        loc.t(
                             "待完成：导入 Claude Desktop 配置文件",
                             "Action Needed: Import Claude Desktop Profile",
-                        ))
-                        .size(13.0)
-                        .strong()
-                        .color(Palette::ACCENT_INK),
-                    );
+                        ),
+                        13.0,
+                        Palette::ACCENT_INK,
+                    ));
                     ui.add_space(3.0);
                     ui.add(
                         Label::new(
@@ -721,15 +744,14 @@ fn render_client_detail_pane(
                 .inner_margin(Margin::symmetric(12, 9))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new(loc.t(
+                    ui.label(text_semibold(
+                        loc.t(
                             "待确认：切回原始配置",
                             "Confirm: Switch Back to Original Settings",
-                        ))
-                        .size(13.0)
-                        .strong()
-                        .color(Palette::WARN_INK),
-                    );
+                        ),
+                        13.0,
+                        Palette::WARN_INK,
+                    ));
                     ui.add_space(3.0);
                     let detail = if matches!(client, Client::Cursor) {
                         loc.t(
@@ -785,18 +807,13 @@ fn render_client_detail_pane(
                 .inner_margin(Margin::symmetric(11, 7))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new(&note.label)
-                            .size(12.0)
-                            .strong()
-                            .color(title_fg),
-                    );
+                    ui.label(text_semibold(&note.label, 12.5, title_fg));
                     if !note.detail.trim().is_empty() {
                         ui.add_space(2.0);
                         ui.add(
                             Label::new(
                                 RichText::new(&note.detail)
-                                    .size(11.5)
+                                    .size(12.0)
                                     .color(Palette::INK_SUB),
                             )
                             .wrap(),
@@ -818,19 +835,15 @@ fn render_client_detail_pane(
     }
 }
 
-fn render_compact_cursor_key_strip(
-    ui: &mut Ui,
-    model: &mut AppModel,
-    actions: &mut Vec<UiAction>,
-) {
+fn render_compact_cursor_key_strip(ui: &mut Ui, model: &mut AppModel, actions: &mut Vec<UiAction>) {
     let loc = model.locale;
     let card = model.client_card_view(Client::Cursor);
     let idx = client_index(Client::Cursor);
     let busy = model.busy;
     let signed_in = model.account.signed_in;
     let has_saved_key = card.key_mask.is_some();
-    let has_input_or_err =
-        !model.client_key_forms[idx].input.is_empty() || !model.client_key_forms[idx].error.is_empty();
+    let has_input_or_err = !model.client_key_forms[idx].input.is_empty()
+        || !model.client_key_forms[idx].error.is_empty();
     let expanded = !signed_in || model.manual_key_expanded[idx] || has_input_or_err;
 
     card_frame()
@@ -839,14 +852,12 @@ fn render_compact_cursor_key_strip(
             ui.set_width(ui.available_width());
 
             if signed_in {
-                let arrow = if expanded { "▾" } else { "▸" };
-                let toggle_text = if loc.is_en() {
-                    format!("{arrow} Advanced: Enter API Key Manually")
-                } else {
-                    format!("{arrow} 高级：手动填写 API Key")
-                };
+                let toggle_text =
+                    loc.t("高级：手动填写 API Key", "Advanced: Enter API Key Manually");
                 ui.horizontal(|ui| {
-                    if quiet_button_colored(ui, &toggle_text, 12.0, Palette::SLATE_600).clicked() {
+                    if disclosure_button(ui, expanded, toggle_text, 12.5, Palette::SLATE_600)
+                        .clicked()
+                    {
                         model.manual_key_expanded[idx] = !model.manual_key_expanded[idx];
                     }
                     if has_saved_key {
@@ -884,12 +895,11 @@ fn render_compact_cursor_key_strip(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if !signed_in {
-                    ui.label(
-                        RichText::new(loc.t("手动 Key", "Manual Key"))
-                            .size(12.0)
-                            .strong()
-                            .color(Palette::INK),
-                    );
+                    ui.label(text_semibold(
+                        loc.t("手动 Key", "Manual Key"),
+                        12.5,
+                        Palette::INK,
+                    ));
                 }
 
                 let toggle_w = 50.0;
@@ -921,7 +931,7 @@ fn render_compact_cursor_key_strip(
                 };
                 if ui
                     .add_enabled_ui(card.can_apply, |ui| {
-                        secondary_button(ui, eye_label, Some(vec2(toggle_w, 28.0)), 11.5)
+                        secondary_button(ui, eye_label, Some(vec2(toggle_w, 28.0)), 12.0)
                     })
                     .inner
                     .clicked()
@@ -932,7 +942,7 @@ fn render_compact_cursor_key_strip(
                 let submitted_key = form.submitted_key();
                 if ui
                     .add_enabled_ui(can_submit, |ui| {
-                        primary_button(ui, card.submit_label, Some(vec2(save_w, 28.0)), 12.0)
+                        primary_button(ui, card.submit_label, Some(vec2(save_w, 28.0)), 12.5)
                     })
                     .inner
                     .clicked()
@@ -949,7 +959,7 @@ fn render_compact_cursor_key_strip(
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(&model.client_key_forms[idx].error)
-                        .size(11.5)
+                        .size(12.0)
                         .color(Palette::ERR_INK),
                 );
             }
@@ -972,8 +982,8 @@ fn render_inline_key_editor_card(
     let has_saved_key = card.key_mask.is_some();
     let info_automatic = model.client_state(client).automatic;
     let info_supports_restart = model.client_state(client).supports_restart;
-    let has_input_or_err =
-        !model.client_key_forms[idx].input.is_empty() || !model.client_key_forms[idx].error.is_empty();
+    let has_input_or_err = !model.client_key_forms[idx].input.is_empty()
+        || !model.client_key_forms[idx].error.is_empty();
     let expanded = !signed_in || model.manual_key_expanded[idx] || has_input_or_err;
 
     card_frame()
@@ -986,15 +996,12 @@ fn render_inline_key_editor_card(
             ui.set_width(ui.available_width());
 
             if signed_in {
-                let arrow = if expanded { "▾" } else { "▸" };
-                let toggle_text = if loc.is_en() {
-                    format!("{arrow} Advanced: Enter API Key Manually")
-                } else {
-                    format!("{arrow} 高级：手动填写 API Key")
-                };
+                let toggle_text = loc.t("高级：手动填写 API Key", "Advanced: Enter API Key Manually");
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                    if quiet_button_colored(ui, &toggle_text, 12.5, Palette::INK_SUB).clicked() {
+                    if disclosure_button(ui, expanded, toggle_text, 12.5, Palette::INK_SUB)
+                        .clicked()
+                    {
                         model.manual_key_expanded[idx] = !model.manual_key_expanded[idx];
                     }
                     if has_saved_key {
@@ -1013,15 +1020,11 @@ fn render_inline_key_editor_card(
                 ui.add_space(6.0);
             } else {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(loc.t(
-                            "高级：手动填写 API Key",
-                            "Advanced: Enter API Key Manually",
-                        ))
-                        .size(14.5)
-                        .strong()
-                        .color(Palette::INK),
-                    );
+                    ui.label(text_semibold(
+                        loc.t("高级：手动填写 API Key", "Advanced: Enter API Key Manually"),
+                        15.0,
+                        Palette::INK,
+                    ));
                     if has_saved_key {
                         pill_chip(
                             ui,
@@ -1037,27 +1040,24 @@ fn render_inline_key_editor_card(
             ui.add_space(4.0);
             let subtitle = if !card.can_apply {
                 if loc.is_en() {
-                    format!(
-                        "Install {} from Downloads before writing configuration.",
-                        card.short_name
-                    )
+                    format!("Install {} from Downloads first.", card.short_name)
                 } else {
-                    format!("请先在「下载」安装 {} 后再写入配置。", card.short_name)
+                    format!("请先在「下载」安装 {}。", card.short_name)
                 }
             } else if info_automatic && info_supports_restart && !sandbox {
                 loc.t(
-                    "输入新 Key（或留空沿用已保存 Key），保存后自动写入并重启客户端。",
-                    "Enter a new key (or leave blank to reuse saved key) to write config and restart.",
+                    "填入新 Key（留空沿用已保存 Key），保存后自动重启生效。",
+                    "Enter a key (or leave blank to reuse saved) to write and restart.",
                 )
                 .to_owned()
             } else {
                 loc.t(
-                    "输入 Gateway API Key（或留空沿用已保存 Key）并写入本地配置。",
-                    "Enter a Gateway API Key (or leave blank to reuse saved key) to write local config.",
+                    "填入 Gateway API Key（留空沿用已保存 Key）写入本地配置。",
+                    "Enter a Gateway API Key (or leave blank to reuse saved) to write config.",
                 )
                 .to_owned()
             };
-            ui.add(Label::new(RichText::new(subtitle).size(12.0).color(Palette::INK_SUB)).wrap());
+            ui.add(Label::new(RichText::new(subtitle).size(12.5).color(Palette::INK_SUB)).wrap());
 
             ui.add_space(9.0);
 
@@ -1203,10 +1203,11 @@ fn render_inline_key_editor_card(
                     );
                     if ui
                         .add_enabled_ui(prompt_enabled, |ui| {
-                            link_button(
+                            quiet_link_with_arrow(
                                 ui,
-                                loc.t("登录账号自动获取 →", "Sign in to provision →"),
+                                loc.t("登录账号自动获取", "Sign in to provision"),
                                 12.0,
+                                Palette::ACCENT,
                             )
                         })
                         .inner
@@ -1223,19 +1224,19 @@ fn render_inline_key_editor_card(
 
             let fresh_pc_tip = match client {
                 Client::Codex => Some(loc.t(
-                    "提示：若 Codex Desktop 提示登录 ChatGPT，可直接使用 Codex CLI，无需 OpenAI 账号。",
-                    "Tip: If Codex Desktop prompts ChatGPT sign-in, Codex CLI works directly with no OpenAI account.",
+                    "提示：若 Codex Desktop 提示登录 ChatGPT，可直接使用 CLI，无需 OpenAI 账号。",
+                    "Tip: If Codex Desktop prompts ChatGPT sign-in, use the CLI with no OpenAI account.",
                 )),
                 Client::Claude => Some(loc.t(
                     "提示：macOS 版 Claude Desktop 需先开启「开发者模式」再导入第三方配置。",
-                    "Tip: macOS Claude Desktop requires enabling Developer Mode before importing third-party config.",
+                    "Tip: macOS Claude Desktop requires Developer Mode before importing third-party config.",
                 )),
                 _ => None,
             };
             if let Some(tip) = fresh_pc_tip {
                 ui.add_space(6.0);
                 ui.add(
-                    Label::new(RichText::new(tip).size(11.0).color(Palette::MUTED)).truncate(),
+                    Label::new(RichText::new(tip).size(12.0).color(Palette::MUTED)).truncate(),
                 )
                 .on_hover_text(tip);
             }
@@ -1263,12 +1264,11 @@ fn render_inline_cursor_guide(
 
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(7.0, 3.0);
-                ui.label(
-                    RichText::new(loc.t("Cursor 4 步配置引导", "Cursor 4-Step Setup Guide"))
-                        .size(14.5)
-                        .strong()
-                        .color(Palette::INK),
-                );
+                ui.label(text_semibold(
+                    loc.t("Cursor 4 步配置引导", "Cursor 4-Step Setup Guide"),
+                    15.0,
+                    Palette::INK,
+                ));
                 pill_chip(
                     ui,
                     loc.t("安全不改本地文件", "Safe · Read-Only"),
@@ -1301,74 +1301,66 @@ fn render_inline_cursor_guide(
                 ui.spacing_mut().item_spacing.x = gap;
 
                 // Col 1: Step 1 Base URL
-                ui.allocate_ui_with_layout(
-                    vec2(col_w, 0.0),
-                    Layout::top_down(Align::LEFT),
-                    |ui| {
-                        ui.set_width(col_w);
-                        step_header(
-                            ui,
-                            "1",
-                            loc.t("Base URL", "Base URL"),
-                            Some(loc.t("含 /v1", "/v1 required")),
-                        );
-                        ui.add_space(4.0);
-                        let base_url = model.cursor_setup.guide.base_url.clone();
-                        if copyable_value_box(
-                            ui,
-                            &base_url,
-                            loc.t("复制", "Copy"),
-                            model.cursor_setup.copied_field == Some("base_url"),
-                            !busy,
-                            loc,
-                        ) {
-                            ctx.copy_text(base_url);
-                            model.cursor_setup.copied_field = Some("base_url");
-                        }
-                    },
-                );
+                ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
+                    ui.set_width(col_w);
+                    step_header(
+                        ui,
+                        "1",
+                        loc.t("Base URL", "Base URL"),
+                        Some(loc.t("含 /v1", "/v1 required")),
+                    );
+                    ui.add_space(4.0);
+                    let base_url = model.cursor_setup.guide.base_url.clone();
+                    if copyable_value_box(
+                        ui,
+                        &base_url,
+                        loc.t("复制", "Copy"),
+                        model.cursor_setup.copied_field == Some("base_url"),
+                        !busy,
+                        loc,
+                    ) {
+                        ctx.copy_text(base_url);
+                        model.cursor_setup.copied_field = Some("base_url");
+                    }
+                });
 
                 // Col 2: Step 2 Gateway API Key
-                ui.allocate_ui_with_layout(
-                    vec2(col_w, 0.0),
-                    Layout::top_down(Align::LEFT),
-                    |ui| {
-                        ui.set_width(col_w);
-                        step_header(
-                            ui,
-                            "2",
-                            loc.t("Gateway API Key", "Gateway API Key"),
-                            Some(loc.t("60s 自动清空", "60s auto-clear")),
-                        );
-                        ui.add_space(4.0);
-                        let display_key = cursor_key_mask
-                            .as_deref()
-                            .map(|m| format!("kvx_{m}"))
-                            .unwrap_or_else(|| {
-                                if model.cursor_setup.raw_key.is_some() {
-                                    "kvx_••••••••••••".to_owned()
-                                } else if cursor_has_key {
-                                    loc.t("正在读取凭据…", "Loading key…").to_owned()
-                                } else {
-                                    loc.t("尚未保存 Key", "No key saved yet").to_owned()
-                                }
-                            });
-                        let can_copy_key = !busy && model.cursor_setup.raw_key.is_some();
-                        let key_copied = model.cursor_setup.copied_field == Some("api_key");
-                        if copyable_value_box(
-                            ui,
-                            &display_key,
-                            loc.t("复制", "Copy"),
-                            key_copied,
-                            can_copy_key,
-                            loc,
-                        ) && let Some(secret) = model.cursor_setup.raw_key.clone()
-                        {
-                            model.cursor_setup.copied_field = Some("api_key");
-                            actions.push(UiAction::CopySecretWithAutoClear { text: secret });
-                        }
-                    },
-                );
+                ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
+                    ui.set_width(col_w);
+                    step_header(
+                        ui,
+                        "2",
+                        loc.t("Gateway API Key", "Gateway API Key"),
+                        Some(loc.t("60s 自动清空", "60s auto-clear")),
+                    );
+                    ui.add_space(4.0);
+                    let display_key = cursor_key_mask
+                        .as_deref()
+                        .map(|m| format!("kvx_{m}"))
+                        .unwrap_or_else(|| {
+                            if model.cursor_setup.raw_key.is_some() {
+                                "kvx_••••••••••••".to_owned()
+                            } else if cursor_has_key {
+                                loc.t("正在读取凭据…", "Loading key…").to_owned()
+                            } else {
+                                loc.t("尚未保存 Key", "No key saved yet").to_owned()
+                            }
+                        });
+                    let can_copy_key = !busy && model.cursor_setup.raw_key.is_some();
+                    let key_copied = model.cursor_setup.copied_field == Some("api_key");
+                    if copyable_value_box(
+                        ui,
+                        &display_key,
+                        loc.t("复制", "Copy"),
+                        key_copied,
+                        can_copy_key,
+                        loc,
+                    ) && let Some(secret) = model.cursor_setup.raw_key.clone()
+                    {
+                        model.cursor_setup.copied_field = Some("api_key");
+                        actions.push(UiAction::CopySecretWithAutoClear { text: secret });
+                    }
+                });
             });
 
             ui.add_space(7.0);
@@ -1388,11 +1380,11 @@ fn render_inline_cursor_guide(
                 if !model.cursor_setup.guide.virtual_models.is_empty() {
                     ui.label(
                         RichText::new(loc.t("常用：", "Also:"))
-                            .size(11.0)
+                            .size(12.0)
                             .color(Palette::MUTED),
                     );
                     for vm in model.cursor_setup.guide.virtual_models.clone() {
-                        if quiet_button_colored(ui, &vm, 11.0, Palette::ACCENT_INK).clicked() {
+                        if quiet_button_colored(ui, &vm, 12.0, Palette::ACCENT_INK).clicked() {
                             ctx.copy_text(vm.clone());
                             model.cursor_setup.copied_field = Some("virtual_model");
                             let toast = if loc.is_en() {
@@ -1446,7 +1438,7 @@ fn render_inline_cursor_guide(
                     ui.spacing_mut().item_spacing.y = 2.0;
                     for step in checklist {
                         ui.add(
-                            Label::new(RichText::new(step).size(11.5).color(Palette::INK_SUB))
+                            Label::new(RichText::new(step).size(12.0).color(Palette::INK_SUB))
                                 .wrap(),
                         );
                     }
@@ -1457,14 +1449,14 @@ fn render_inline_cursor_guide(
                 Frame::new()
                     .fill(Palette::ERR_BG)
                     .stroke(Stroke::new(1.0_f32, Palette::ERR_BORDER))
-                    .corner_radius(CornerRadius::same(7))
+                    .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::symmetric(10, 5))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.add(
                             Label::new(
                                 RichText::new(&model.cursor_setup.error)
-                                    .size(11.5)
+                                    .size(12.0)
                                     .color(Palette::ERR_INK),
                             )
                             .wrap(),
@@ -1480,12 +1472,7 @@ fn render_inline_cursor_guide(
                 ui.spacing_mut().item_spacing = vec2(8.0, 5.0);
                 if ui
                     .add_enabled_ui(!busy && cursor_has_key, |ui| {
-                        primary_button(
-                            ui,
-                            loc.t("已完成", "Done"),
-                            Some(vec2(0.0, 28.0)),
-                            12.0,
-                        )
+                        primary_button(ui, loc.t("已完成", "Done"), Some(vec2(0.0, 28.0)), 12.0)
                     })
                     .inner
                     .clicked()
@@ -1498,12 +1485,7 @@ fn render_inline_cursor_guide(
                 }
                 if ui
                     .add_enabled_ui(!busy && cursor_has_key, |ui| {
-                        accent_soft_button(
-                            ui,
-                            loc.t("测试", "Test"),
-                            Some(vec2(0.0, 28.0)),
-                            12.0,
-                        )
+                        accent_soft_button(ui, loc.t("测试", "Test"), Some(vec2(0.0, 28.0)), 12.0)
                     })
                     .inner
                     .clicked()
@@ -1516,12 +1498,7 @@ fn render_inline_cursor_guide(
                 }
                 if ui
                     .add_enabled_ui(!busy && cursor_installed, |ui| {
-                        secondary_button(
-                            ui,
-                            loc.t("启动", "Launch"),
-                            Some(vec2(0.0, 28.0)),
-                            12.0,
-                        )
+                        secondary_button(ui, loc.t("启动", "Launch"), Some(vec2(0.0, 28.0)), 12.0)
                     })
                     .inner
                     .clicked()
@@ -1579,15 +1556,14 @@ fn render_smart_top_banner(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAc
                             |ui| {
                                 status_dot(ui, Palette::ACCENT, 4.0);
                                 ui.add(
-                                    Label::new(
-                                        RichText::new(loc.t(
-                                            "尚未登录 · 登录后可一键配置全部工具并查看用量",
-                                            "Not signed in · Sign in for one-click setup across all tools and usage stats",
-                                        ))
-                                        .size(12.5)
-                                        .strong()
-                                        .color(Palette::ACCENT_INK),
-                                    )
+                                    Label::new(text_semibold(
+                                        loc.t(
+                                            "尚未登录 · 登录后一键配置全部客户端",
+                                            "Not signed in · Sign in for one-click setup",
+                                        ),
+                                        12.5,
+                                        Palette::ACCENT_INK,
+                                    ))
                                     .truncate(),
                                 );
                             },
@@ -1640,37 +1616,29 @@ fn render_smart_top_banner(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAc
                                     || (s.trial_provisioned && s.trial_remaining_tokens == 0);
                                 let (title, subtitle) = if exhausted {
                                     (
+                                        loc.t("额度已用完或套餐到期", "Quota Exhausted or Expired"),
                                         loc.t(
-                                            "平台额度已用完或套餐已到期",
-                                            "Platform Quota Exhausted or Plan Expired",
-                                        ),
-                                        loc.t(
-                                            "前往「账号」兑换体验卡 / 月卡激活码，或绑定自有模型 Key 立即恢复调用。",
-                                            "Redeem a 7-Day Pass / monthly code in Account or bind your own model key to resume.",
+                                            "在「账号」兑换激活码或绑定自有 Key 立即恢复。",
+                                            "Redeem a code or bind your own key in Account to resume.",
                                         ),
                                     )
                                 } else {
                                     (
                                         loc.t("待激活 · 暂无可用额度", "Inactive · No Active Quota"),
                                         loc.t(
-                                            "前往「账号」兑换 7天体验卡 / 月卡激活码，或绑定自有模型 Key 开始使用。",
-                                            "Redeem a 7-Day Pass / monthly code in Account or bind your own model key to get started.",
+                                            "在「账号」兑换激活码或绑定自有 Key 即可开始使用。",
+                                            "Redeem a code or bind your own key in Account to get started.",
                                         ),
                                     )
                                 };
                                 ui.add(
-                                    Label::new(
-                                        RichText::new(title)
-                                            .size(13.0)
-                                            .strong()
-                                            .color(Palette::WARN_INK),
-                                    )
-                                    .truncate(),
+                                    Label::new(text_semibold(title, 13.0, Palette::WARN_INK))
+                                        .truncate(),
                                 );
                                 ui.add(
                                     Label::new(
                                         RichText::new(subtitle)
-                                            .size(11.5)
+                                            .size(12.0)
                                             .color(Palette::WARN_SUB),
                                     )
                                     .truncate(),
@@ -1768,8 +1736,8 @@ fn render_smart_top_banner(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAc
             }
         } else {
             loc.t(
-                "工作区已就绪 · 选择左侧客户端即可查看状态或一键配置",
-                "Workspace ready · Select a client on the left to inspect or configure",
+                "工作区已就绪 · 选择左侧客户端查看或配置",
+                "Workspace ready · Select a client on the left",
             )
             .into()
         };
@@ -1817,18 +1785,12 @@ fn render_smart_top_banner(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAc
                         |ui| {
                             ui.spacing_mut().item_spacing.y = 1.0;
                             ui.add(
-                                Label::new(
-                                    RichText::new(&title)
-                                        .size(13.0)
-                                        .strong()
-                                        .color(Palette::INK),
-                                )
-                                .truncate(),
+                                Label::new(text_semibold(&title, 13.0, Palette::INK)).truncate(),
                             )
                             .on_hover_text(&title);
                             ui.add(
                                 Label::new(
-                                    RichText::new(&sub).size(11.5).color(Palette::SLATE_600),
+                                    RichText::new(&sub).size(12.0).color(Palette::SLATE_600),
                                 )
                                 .truncate(),
                             )

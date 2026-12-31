@@ -103,15 +103,9 @@ pub fn format_tier_localized(tier: Option<&str>, locale: Locale) -> String {
         return "Korvexor".into();
     }
     match raw.to_ascii_lowercase().as_str() {
-        "free" | "free_default" | "gateway_free_default" => {
-            locale.t("待激活", "Inactive").into()
-        }
-        "trial" | "trial_7d" | "gateway_trial_7d" => {
-            locale.t("7天体验卡", "7-Day Pass").into()
-        }
-        "byok" | "byok_30d" | "gateway_byok_30d" => {
-            locale.t("轻量月卡", "Lite Monthly").into()
-        }
+        "free" | "free_default" | "gateway_free_default" => locale.t("待激活", "Inactive").into(),
+        "trial" | "trial_7d" | "gateway_trial_7d" => locale.t("7天体验卡", "7-Day Pass").into(),
+        "byok" | "byok_30d" | "gateway_byok_30d" => locale.t("轻量月卡", "Lite Monthly").into(),
         "starter" | "starter_30d" | "gateway_starter_30d" => {
             locale.t("进阶月卡", "Pro Monthly").into()
         }
@@ -201,7 +195,10 @@ pub fn validate_login_inputs(email: &str, password: &str) -> Result<(String, Str
 }
 
 pub fn initial_client_state(client: Client) -> ClientState {
-    let automatic = matches!(client, Client::Codex | Client::ClaudeCode | Client::OpenCode);
+    let automatic = matches!(
+        client,
+        Client::Codex | Client::ClaudeCode | Client::OpenCode
+    );
     ClientState {
         client,
         installed: false,
@@ -761,7 +758,9 @@ impl Default for AppModel {
             settings_loaded: false,
             settings_feedback: None,
             autostart_status: AutostartStatus::Unavailable("正在检查开机启动状态…".into()),
-            update_state: UpdateUiState::Idle { last_checked_unix: 0 },
+            update_state: UpdateUiState::Idle {
+                last_checked_unix: 0,
+            },
             update_status: String::new(),
             update_status_error: false,
 
@@ -1038,11 +1037,25 @@ impl AppModel {
             .count()
     }
 
+    pub fn configured_counts(&self) -> (usize, usize) {
+        let visible = self.visible_clients();
+        let configured = visible
+            .iter()
+            .filter(|&&c| self.client_state(c).configured)
+            .count();
+        (configured, visible.len())
+    }
+
     pub fn active_installer_download_count(&self) -> usize {
         self.installs
             .iter()
             .flatten()
-            .filter(|p| matches!(p.phase.as_str(), "authorizing" | "downloading" | "verifying"))
+            .filter(|p| {
+                matches!(
+                    p.phase.as_str(),
+                    "authorizing" | "downloading" | "verifying"
+                )
+            })
             .count()
     }
 
@@ -1098,7 +1111,10 @@ impl AppModel {
         self.oidc_error = None;
         self.account_opened_from_welcome = false;
         self.apply_account_summary(summary);
-        let target = self.post_login_route.take().unwrap_or(WorkspaceRoute::Clients);
+        let target = self
+            .post_login_route
+            .take()
+            .unwrap_or(WorkspaceRoute::Clients);
         self.navigate_to(target);
     }
 
@@ -1322,17 +1338,18 @@ impl AppModel {
                     format!("有效期至 {exp}")
                 }
             } else {
-                loc.t("已绑定自有模型 Key", "Own model key active").to_owned()
+                loc.t("已绑定自有模型 Key", "Own model key active")
+                    .to_owned()
             };
-            (
-                loc.t("自有 Key 不限额", "Own Key").to_owned(),
-                sub,
-                false,
-            )
+            (loc.t("自有 Key 不限额", "Own Key").to_owned(), sub, false)
         } else if s.workspace_mode == "setup_required" {
             (
                 loc.t("待激活", "Inactive").to_owned(),
-                loc.t("兑换下方激活码即可开始使用", "Redeem a code below to activate").to_owned(),
+                loc.t(
+                    "兑换下方激活码即可开始使用",
+                    "Redeem a code below to activate",
+                )
+                .to_owned(),
                 true,
             )
         } else {
@@ -1372,20 +1389,19 @@ impl AppModel {
         } else {
             (
                 "0 Token".to_owned(),
-                loc.t("近 30 天暂无调用", "No usage in last 30 days").to_owned(),
+                loc.t("近 30 天暂无调用", "No usage in last 30 days")
+                    .to_owned(),
             )
         };
 
-        let visible = self.visible_clients();
-        let configured_cnt = visible
-            .iter()
-            .filter(|&&c| self.client_state(c).configured)
-            .count();
-        let configured_value = format!("{configured_cnt} / {}", visible.len());
+        let (configured_cnt, visible_total) = self.configured_counts();
+        let configured_value = format!("{configured_cnt} / {visible_total}");
         let configured_sub = if configured_cnt > 0 {
-            loc.t("已接入 Korvexor 网关", "Connected to Korvexor").to_owned()
+            loc.t("已接入 Korvexor 网关", "Connected to Korvexor")
+                .to_owned()
         } else {
-            loc.t("前往「客户端」一键配置", "Configure in Clients").to_owned()
+            loc.t("前往「客户端」一键配置", "Configure in Clients")
+                .to_owned()
         };
 
         AccountProfileView {
@@ -1441,7 +1457,10 @@ impl AppModel {
                     "Switch back to official settings in Claude Desktop and relaunch, then confirm restore.",
                 )
             };
-            return Some(ClientNote::info(loc.t("确认恢复", "Confirm Restore"), detail));
+            return Some(ClientNote::info(
+                loc.t("确认恢复", "Confirm Restore"),
+                detail,
+            ));
         }
         if let Some(note) = &self.notes[idx] {
             return Some(note.clone());
@@ -1790,12 +1809,15 @@ impl AppModel {
             match item.state.as_str() {
                 "error" => {
                     let msg = if item.message.trim().is_empty() {
-                        loc.t("自动配置失败", "Auto-configuration failed").to_owned()
+                        loc.t("自动配置失败", "Auto-configuration failed")
+                            .to_owned()
                     } else {
                         item.message
                     };
-                    self.notes[idx] =
-                        Some(ClientNote::error(loc.t("操作未完成", "Action Failed"), &msg));
+                    self.notes[idx] = Some(ClientNote::error(
+                        loc.t("操作未完成", "Action Failed"),
+                        &msg,
+                    ));
                     self.client_key_forms[idx].error = msg.clone();
                     if first_error.is_none() {
                         first_error = Some((item.client, msg));
@@ -1914,7 +1936,8 @@ impl AppModel {
                 self.pending_verify_email = target_email.clone();
                 self.resend_seconds = cooldown_seconds(response.retry_after_seconds);
                 let hint = if response.message.trim().is_empty() {
-                    loc.t("未收到验证码？", "Didn't receive the code?").to_owned()
+                    loc.t("未收到验证码？", "Didn't receive the code?")
+                        .to_owned()
                 } else {
                     response.message
                 };
@@ -2146,12 +2169,12 @@ impl AppModel {
         match result {
             Ok(status) => {
                 let msg = match &status {
-                    AutostartStatus::Enabled => {
-                        loc.t("已开启开机自动启动", "Launch on startup enabled").to_owned()
-                    }
-                    AutostartStatus::Disabled => {
-                        loc.t("已关闭开机自动启动", "Launch on startup disabled").to_owned()
-                    }
+                    AutostartStatus::Enabled => loc
+                        .t("已开启开机自动启动", "Launch on startup enabled")
+                        .to_owned(),
+                    AutostartStatus::Disabled => loc
+                        .t("已关闭开机自动启动", "Launch on startup disabled")
+                        .to_owned(),
                     AutostartStatus::DisabledBySystem => loc
                         .t(
                             "已在系统任务管理器中被禁用，请检查启动项设置",
@@ -2204,7 +2227,10 @@ impl AppModel {
         }
         self.update_state = UpdateUiState::Checking { manual };
         if manual {
-            self.update_status = self.locale.t("正在检查更新…", "Checking for updates…").into();
+            self.update_status = self
+                .locale
+                .t("正在检查更新…", "Checking for updates…")
+                .into();
             self.update_status_error = false;
         }
     }
@@ -2369,7 +2395,8 @@ impl AppModel {
                 self.update_status_error = false;
             }
             Err(error) => {
-                if error.contains("下载已取消") || error.to_ascii_lowercase().contains("cancel") {
+                if error.contains("下载已取消") || error.to_ascii_lowercase().contains("cancel")
+                {
                     self.update_state = UpdateUiState::Idle {
                         last_checked_unix: self.settings.last_update_check_unix,
                     };
@@ -2586,7 +2613,11 @@ mod tests {
 
         // Fresh signed-out launch still stays in unified workspace and honors post_login_route
         let mut fresh = AppModel::new();
-        fresh.open_account_view(AccountPanel::Register, false, Some(WorkspaceRoute::Installers));
+        fresh.open_account_view(
+            AccountPanel::Register,
+            false,
+            Some(WorkspaceRoute::Installers),
+        );
         assert!(!fresh.show_welcome_stage());
         assert_eq!(fresh.active_route, WorkspaceRoute::Account);
         assert_eq!(fresh.account_form.panel, AccountPanel::Register);
@@ -2944,7 +2975,10 @@ mod tests {
     fn download_eligibility_gates_on_login_and_quota() {
         let mut model = AppModel::new();
         // Not signed in
-        assert_eq!(model.download_eligibility(), DownloadEligibility::NotSignedIn);
+        assert_eq!(
+            model.download_eligibility(),
+            DownloadEligibility::NotSignedIn
+        );
         assert!(!model.client_card_view(Client::Codex).can_prepare_installer);
 
         // Signed in, no quota (setup_required, trial exhausted)
@@ -2998,7 +3032,10 @@ mod tests {
         model.begin_cdk_redeem();
         model.apply_cdk_redeem_error_with_session("无效的兑换码", false);
         assert!(model.account.signed_in);
-        assert_eq!(model.cdk_redeem.feedback_err.as_deref(), Some("无效的兑换码"));
+        assert_eq!(
+            model.cdk_redeem.feedback_err.as_deref(),
+            Some("无效的兑换码")
+        );
 
         // Session-expired error transitions account to signed_out and keeps red error message
         model.begin_cdk_redeem();
@@ -3066,7 +3103,10 @@ mod tests {
             String::new(),
         );
         assert_eq!(model.locale, Locale::EnUs);
-        assert_eq!(format_tier_localized(Some("free"), Locale::EnUs), "Inactive");
+        assert_eq!(
+            format_tier_localized(Some("free"), Locale::EnUs),
+            "Inactive"
+        );
         assert_eq!(
             format_tier_localized(Some("free_default"), Locale::EnUs),
             "Inactive"
@@ -3115,7 +3155,7 @@ mod tests {
     fn diagnostic_upload_modal_and_clear_events_state_transitions() {
         let mut model = AppModel::new();
         assert!(!model.diagnostic_upload.open);
-        assert!(!model.settings.diagnostics_auto_upload);
+        assert!(model.settings.diagnostics_auto_upload);
 
         model.begin_diagnostic_report_preview();
         assert!(model.diagnostic_upload.open);
@@ -3243,5 +3283,21 @@ mod tests {
             ]
         );
         assert!(!WorkspaceRoute::PRIMARY_NAV.contains(&WorkspaceRoute::Account));
+    }
+
+    #[test]
+    fn configured_counts_unifies_visible_denominator() {
+        let mut model = AppModel::new();
+        assert_eq!(model.configured_counts(), (0, 4));
+
+        model.clients[client_index(Client::Codex)].configured = true;
+        model.clients[client_index(Client::Cursor)].configured = true;
+        assert_eq!(model.configured_counts(), (2, 4));
+
+        model.settings.show_claude_desktop = true;
+        assert_eq!(model.configured_counts(), (2, 5));
+
+        model.clients[client_index(Client::Claude)].configured = true;
+        assert_eq!(model.configured_counts(), (3, 5));
     }
 }

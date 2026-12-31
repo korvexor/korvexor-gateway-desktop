@@ -1,25 +1,23 @@
 use crate::desktop::autostart::AutostartStatus;
 use crate::desktop::updater::UpdateUiState;
 use crate::desktop::worker::SupportDir;
-use crate::gateway::GATEWAY_ROOT;
 use crate::ui::components::{
-    accent_soft_button, card_frame, copyable_value_box, danger_button, format_bytes,
-    format_relative_check_time, horizontal_divider, inline_confirm_strip, pill_chip,
-    primary_button, progress_bar, quiet_button, secondary_button, tab_button, toggle_switch,
+    UiIcon, card_frame, copyable_value_box, danger_button, external_link, format_bytes,
+    format_relative_check_time, horizontal_divider, icon_label, inline_confirm_strip, link_button,
+    pill_chip, primary_button, progress_bar, quiet_button, secondary_button, tab_button,
+    toggle_switch,
 };
 use crate::ui::i18n::Locale;
 use crate::ui::model::{
     AppModel, InlineConfirm, PRIVACY_URL, REFUND_URL, TERMS_URL, WEBSITE_URL, clamped_percent,
 };
-use crate::ui::theme::Palette;
+use crate::ui::theme::{Palette, text_semibold};
 use crate::ui::view::UiAction;
-use egui::{Align, CornerRadius, Frame, Label, Layout, Margin, RichText, ScrollArea, Stroke, Ui, vec2};
+use egui::{
+    Align, CornerRadius, Frame, Label, Layout, Margin, RichText, ScrollArea, Stroke, Ui, vec2,
+};
 
-pub(super) fn render_settings_view(
-    ui: &mut Ui,
-    model: &AppModel,
-    actions: &mut Vec<UiAction>,
-) {
+pub(super) fn render_settings_view(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction>) {
     ScrollArea::vertical()
         .id_salt("settings_scroll")
         .auto_shrink([false, false])
@@ -37,7 +35,7 @@ pub(super) fn render_settings_view(
                     .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.add(Label::new(RichText::new(msg).size(12.0).color(fg)).wrap());
+                        ui.add(Label::new(RichText::new(msg).size(12.5).color(fg)).wrap());
                     });
                 ui.add_space(10.0);
             }
@@ -48,7 +46,9 @@ pub(super) fn render_settings_view(
             ui.add_space(12.0);
             render_display_section(ui, model, actions);
             ui.add_space(12.0);
-            render_gateway_and_data_section(ui, model, actions);
+            render_diagnostics_privacy_section(ui, model, actions);
+            ui.add_space(12.0);
+            render_security_and_data_section(ui, model, actions);
             ui.add_space(12.0);
             render_about_section(ui, model, actions);
             ui.add_space(10.0);
@@ -67,12 +67,11 @@ fn render_updates_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAct
 
         // Header Row
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(loc.t("软件更新", "Software Updates"))
-                    .size(15.0)
-                    .strong()
-                    .color(Palette::INK),
-            );
+            ui.label(text_semibold(
+                loc.t("软件更新", "Software Updates"),
+                15.0,
+                Palette::INK,
+            ));
             pill_chip(
                 ui,
                 &format!("v{}", model.app_version),
@@ -88,7 +87,7 @@ fn render_updates_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAct
                 };
                 if ui
                     .add_enabled_ui(can_check, |ui| {
-                        secondary_button(ui, check_label, Some(vec2(0.0, 28.0)), 12.0)
+                        secondary_button(ui, check_label, Some(vec2(0.0, 28.0)), 12.5)
                     })
                     .inner
                     .clicked()
@@ -103,9 +102,9 @@ fn render_updates_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAct
         let check_sub = if loc.is_en() {
             format!("Last checked: {rel_time} · Verified with official digital signature")
         } else {
-            format!("上次检查：{rel_time} · 更新包经官方数字签名安全校验")
+            format!("上次检查：{rel_time} · 官方数字签名校验")
         };
-        ui.label(RichText::new(check_sub).size(11.5).color(Palette::MUTED));
+        ui.label(RichText::new(check_sub).size(12.0).color(Palette::MUTED));
 
         ui.add_space(10.0);
 
@@ -141,13 +140,11 @@ fn render_updates_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAct
                             } else {
                                 format!("已跳过版本 v{skipped}（点击「检查更新」可重新获取）")
                             };
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new(skipped_text)
-                                        .size(12.0)
-                                        .color(Palette::MUTED),
-                                );
-                            });
+                            ui.label(
+                                RichText::new(skipped_text)
+                                    .size(12.0)
+                                    .color(Palette::MUTED),
+                            );
                         });
                 }
             }
@@ -178,16 +175,11 @@ fn render_updates_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAct
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         let text = if loc.is_en() {
-                            format!("✓ v{} is up to date", model.app_version)
+                            format!("v{} is up to date", model.app_version)
                         } else {
-                            format!("✓ 当前 v{} 已是最新版本", model.app_version)
+                            format!("当前 v{} 已是最新版本", model.app_version)
                         };
-                        ui.label(
-                            RichText::new(text)
-                                .size(12.5)
-                                .strong()
-                                .color(Palette::OK_INK),
-                        );
+                        icon_label(ui, UiIcon::Check, &text, 12.5, true, Palette::OK_INK);
                     });
             }
             UpdateUiState::Available { update } => {
@@ -204,12 +196,7 @@ fn render_updates_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAct
                             } else {
                                 format!("发现新版本 v{}", update.version)
                             };
-                            ui.label(
-                                RichText::new(heading)
-                                    .size(13.5)
-                                    .strong()
-                                    .color(Palette::ACCENT_INK),
-                            );
+                            ui.label(text_semibold(heading, 13.5, Palette::ACCENT_INK));
                             if let Some(sz) = update.size {
                                 pill_chip(
                                     ui,
@@ -265,14 +252,9 @@ fn render_updates_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAct
                             let dl_text = if loc.is_en() {
                                 format!("Downloading v{version} in background…")
                             } else {
-                                format!("正在后台下载 v{version}（不影响当前操作）")
+                                format!("正在后台下载 v{version}…")
                             };
-                            ui.label(
-                                RichText::new(dl_text)
-                                    .size(12.5)
-                                    .strong()
-                                    .color(Palette::ACCENT_INK),
-                            );
+                            ui.label(text_semibold(dl_text, 12.5, Palette::ACCENT_INK));
                             if let Some(total) = *total
                                 && total > 0
                             {
@@ -285,7 +267,7 @@ fn render_updates_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAct
                                             format_bytes(total)
                                         ))
                                         .monospace()
-                                        .size(11.5)
+                                        .size(12.0)
                                         .color(Palette::ACCENT_INK),
                                     );
                                 });
@@ -300,7 +282,7 @@ fn render_updates_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAct
                         if let Some(notes) = notes.as_deref().filter(|s| !s.trim().is_empty()) {
                             ui.add_space(5.0);
                             ui.add(
-                                Label::new(RichText::new(notes).size(11.5).color(Palette::SLATE_600))
+                                Label::new(RichText::new(notes).size(12.0).color(Palette::SLATE_600))
                                     .wrap(),
                             );
                         }
@@ -327,16 +309,11 @@ fn render_updates_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAct
                         ui.set_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
                             let ready_title = if loc.is_en() {
-                                format!("✓ v{} downloaded and signature verified", staged.version)
+                                format!("v{} downloaded and verified", staged.version)
                             } else {
-                                format!("✓ v{} 已下载并完成安全签名校验", staged.version)
+                                format!("v{} 已下载并完成签名校验", staged.version)
                             };
-                            ui.label(
-                                RichText::new(ready_title)
-                                    .size(13.5)
-                                    .strong()
-                                    .color(Palette::OK_INK),
-                            );
+                            icon_label(ui, UiIcon::Check, &ready_title, 13.5, true, Palette::OK_INK);
                             pill_chip(
                                 ui,
                                 &format_bytes(staged.size_bytes),
@@ -349,8 +326,8 @@ fn render_updates_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAct
                         ui.add(
                             Label::new(
                                 RichText::new(loc.t(
-                                    "你可以随时继续当前工作，准备好后再手动点击安装重启。",
-                                    "Keep working as normal and install & restart whenever you're ready.",
+                                    "可继续当前工作，准备好后点击安装并重启。",
+                                    "Keep working and install & restart whenever you're ready.",
                                 ))
                                 .size(12.0)
                                 .color(Palette::INK_SUB),
@@ -373,13 +350,13 @@ fn render_updates_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAct
                             ui.add_space(8.0);
                             let detail = if cfg!(windows) {
                                 loc.t(
-                                    "应用将退出并启动官方安装程序，安装完成后自动重新打开 Korvexor Gateway。",
-                                    "The app will close, run the official installer, and reopen automatically.",
+                                    "应用将退出并启动官方安装程序，完成后自动重新打开。",
+                                    "The app will close, run the installer, and reopen automatically.",
                                 )
                             } else {
                                 loc.t(
-                                    "应用将替换程序包并在完成后自动重新打开 Korvexor Gateway。",
-                                    "The app bundle will be replaced and Korvexor Gateway will reopen automatically.",
+                                    "应用将替换程序包并在完成后自动重新打开。",
+                                    "The app bundle will be replaced and reopen automatically.",
                                 )
                             };
                             let confirm_title = if loc.is_en() {
@@ -468,10 +445,8 @@ fn render_updates_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAct
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.add(
-                            Label::new(
-                                RichText::new(message).size(12.0).color(Palette::ERR_INK),
-                            )
-                            .wrap(),
+                            Label::new(RichText::new(message).size(12.0).color(Palette::ERR_INK))
+                                .wrap(),
                         );
                         if *retryable {
                             ui.add_space(6.0);
@@ -498,13 +473,13 @@ fn render_updates_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAct
         horizontal_divider(ui);
         ui.add_space(10.0);
 
-        // Toggle: Auto Check Updates
         render_setting_toggle_row(
             ui,
+            "settings_auto_check_updates",
             loc.t("自动检查更新", "Check for updates automatically"),
             loc.t(
-                "应用启动时及每 4 小时在后台静默检查新版本。",
-                "Silently check on startup and every 4 hours in the background.",
+                "启动时及每 4 小时静默检查新版本。",
+                "Silently check on startup and every 4 hours.",
             ),
             model.settings.auto_check_updates,
             !model.busy,
@@ -517,16 +492,13 @@ fn render_updates_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAct
 
         ui.add_space(10.0);
 
-        // Toggle: Auto Download Updates
         render_setting_toggle_row(
             ui,
+            "settings_auto_download_updates",
+            loc.t("后台自动下载更新", "Download updates in background"),
             loc.t(
-                "发现新版本时自动在后台下载",
-                "Download updates automatically in background",
-            ),
-            loc.t(
-                "下载完成后通知你，由你决定何时安装重启，绝不打断正在进行的工作。",
-                "Notifies you when ready; never interrupts your active work.",
+                "下载完成后提醒安装，不打断当前工作。",
+                "Notifies when ready without interrupting your work.",
             ),
             model.settings.auto_download_updates,
             !model.busy && model.settings.auto_check_updates,
@@ -547,12 +519,11 @@ fn render_autostart_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(loc.t("启动与系统集成", "Startup & System Integration"))
-                    .size(15.0)
-                    .strong()
-                    .color(Palette::INK),
-            );
+            ui.label(text_semibold(
+                loc.t("启动与系统集成", "Startup & System Integration"),
+                15.0,
+                Palette::INK,
+            ));
             let (badge_text, bg, border, fg) = match &model.autostart_status {
                 AutostartStatus::Enabled => (
                     loc.t("已启用", "Enabled"),
@@ -587,12 +558,13 @@ fn render_autostart_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
         let desc = match &model.autostart_status {
             AutostartStatus::Unavailable(reason) => reason.as_str(),
             _ => loc.t(
-                "登录系统时自动启动 Korvexor Gateway，无需手动打开。",
-                "Automatically launch Korvexor Gateway when you sign in.",
+                "登录系统时自动启动 Korvexor Gateway。",
+                "Launch Korvexor Gateway automatically when you sign in.",
             ),
         };
         render_setting_toggle_row(
             ui,
+            "settings_launch_on_startup",
             loc.t("开机自动启动", "Launch on startup"),
             desc,
             enabled_on_os,
@@ -607,17 +579,17 @@ fn render_autostart_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
             Frame::new()
                 .fill(Palette::WARN_BG)
                 .stroke(Stroke::new(1.0_f32, Palette::WARN_BORDER))
-                .corner_radius(CornerRadius::same(7))
+                .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(10, 7))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.add(
                         Label::new(
                             RichText::new(loc.t(
-                                "提示：此启动项当前在 Windows 任务管理器「启动应用」中被禁用。重新开启上方开关可尝试恢复启用。",
-                                "Note: Startup is currently disabled in Windows Task Manager → Startup Apps. Toggle the switch above to re-enable.",
+                                "启动项已在任务管理器「启动应用」中被禁用，重新开启上方开关可恢复。",
+                                "Startup is disabled in Task Manager → Startup Apps. Toggle above to restore.",
                             ))
-                            .size(11.5)
+                            .size(12.0)
                             .color(Palette::WARN_INK),
                         )
                         .wrap(),
@@ -628,10 +600,11 @@ fn render_autostart_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
         ui.add_space(10.0);
         render_setting_toggle_row(
             ui,
-            loc.t("关闭窗口时最小化到系统托盘", "Minimize to tray on close"),
+            "settings_close_to_tray",
+            loc.t("关闭时最小化到托盘", "Minimize to tray on close"),
             loc.t(
-                "点击右上角关闭按钮时最小化到系统托盘，点击托盘图标随时唤起。",
-                "Minimize to system tray when closing the window; click the tray icon to restore.",
+                "关闭窗口时常驻系统托盘，点击托盘图标随时唤起。",
+                "Keep running in the tray on close; click the tray icon to restore.",
             ),
             model.settings.close_to_tray,
             !model.busy,
@@ -645,10 +618,11 @@ fn render_autostart_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
         ui.add_space(10.0);
         render_setting_toggle_row(
             ui,
-            loc.t("开机自启时最小化窗口", "Start minimized on autostart"),
+            "settings_start_minimized",
+            loc.t("开机自启时最小化", "Start minimized on autostart"),
             loc.t(
-                "开机静默启动到托盘，不弹出窗口。",
-                "Start silently in the system tray without opening a window.",
+                "开机静默启动到托盘，不主动弹出主窗口。",
+                "Start silently in the tray without opening the window.",
             ),
             model.settings.start_minimized_on_autostart,
             available && !model.busy,
@@ -683,7 +657,7 @@ fn render_autostart_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
                     "完全退出 Korvexor Gateway",
                     "Completely quit Korvexor Gateway",
                 ))
-                .size(12.0)
+                .size(12.5)
                 .color(Palette::MUTED),
             );
         });
@@ -694,43 +668,36 @@ fn render_display_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAct
     let loc = model.locale;
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(
-            RichText::new(loc.t("界面与客户端显示", "Display & Language"))
-                .size(15.0)
-                .strong()
-                .color(Palette::INK),
-        );
+        ui.label(text_semibold(
+            loc.t("界面与客户端显示", "Display & Language"),
+            15.0,
+            Palette::INK,
+        ));
         ui.add_space(10.0);
 
-        // Segmented Language Selector: 中文 | English
         ui.horizontal(|ui| {
             let selector_w = 166.0;
             let text_w = (ui.available_width() - selector_w - 12.0).max(160.0);
-            ui.allocate_ui_with_layout(
-                vec2(text_w, 0.0),
-                Layout::top_down(Align::LEFT),
-                |ui| {
-                    ui.set_width(text_w);
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(
-                        RichText::new(loc.t("界面语言", "Language"))
-                            .size(13.0)
-                            .strong()
-                            .color(Palette::INK),
-                    );
-                    ui.add(
-                        Label::new(
-                            RichText::new(loc.t(
-                                "即时切换界面与托盘菜单语言（默认跟随系统语言）。",
-                                "Switch app and tray menu language immediately (follows OS by default).",
-                            ))
-                            .size(12.0)
-                            .color(Palette::INK_SUB),
-                        )
-                        .wrap(),
-                    );
-                },
-            );
+            ui.allocate_ui_with_layout(vec2(text_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
+                ui.set_width(text_w);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(text_semibold(
+                    loc.t("界面语言", "Language"),
+                    13.0,
+                    Palette::INK,
+                ));
+                ui.add(
+                    Label::new(
+                        RichText::new(loc.t(
+                            "即时切换界面与托盘菜单语言，默认跟随系统。",
+                            "Switch app and tray language immediately (follows OS by default).",
+                        ))
+                        .size(12.5)
+                        .color(Palette::INK_SUB),
+                    )
+                    .wrap(),
+                );
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 Frame::new()
                     .fill(Palette::SURFACE_2)
@@ -757,13 +724,11 @@ fn render_display_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAct
 
         render_setting_toggle_row(
             ui,
+            "settings_show_claude_desktop",
+            loc.t("始终显示 Claude Desktop", "Always show Claude Desktop"),
             loc.t(
-                "始终在客户端列表显示 Claude Desktop",
-                "Always show Claude Desktop in client list",
-            ),
-            loc.t(
-                "默认仅在本机检测到 Claude Desktop 或已配置时展示；开启后将始终显示在列表中。",
-                "Shown only when detected or configured by default; enable to always show it.",
+                "默认仅在检测到或已配置时展示，开启后常驻客户端列表。",
+                "Shown only when detected or configured by default.",
             ),
             model.settings.show_claude_desktop,
             !model.busy,
@@ -776,16 +741,85 @@ fn render_display_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAct
     });
 }
 
-fn render_gateway_and_data_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction>) {
+fn render_diagnostics_privacy_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction>) {
+    let loc = model.locale;
+    let can_manual_upload = !model.busy
+        && !model.diagnostics_running
+        && !model.diagnostic_upload.loading_preview
+        && !model.diagnostic_upload.uploading;
+
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(text_semibold(
+            loc.t("诊断与隐私", "Diagnostics & Privacy"),
+            15.0,
+            Palette::INK,
+        ));
+        ui.add_space(10.0);
+
+        render_setting_toggle_row(
+            ui,
+            "settings_diagnostics_auto_upload",
+            loc.t("自动上传诊断报告", "Automatic Diagnostic Reports"),
+            loc.t(
+                "默认开启。发生连接或配置异常时自动上报脱敏诊断摘要（不含密钥与本地路径，保留 30 天）。",
+                "On by default. Automatically sends anonymized summaries on errors (no keys or local paths; retained 30 days).",
+            ),
+            model.settings.diagnostics_auto_upload,
+            !model.busy,
+            || {
+                let mut next = model.settings.clone();
+                next.diagnostics_auto_upload = !next.diagnostics_auto_upload;
+                actions.push(UiAction::SaveSettings(next));
+            },
+        );
+
+        ui.add_space(10.0);
+        horizontal_divider(ui);
+        ui.add_space(8.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+            if ui
+                .add_enabled_ui(can_manual_upload, |ui| {
+                    link_button(
+                        ui,
+                        loc.t("手动上传诊断报告", "Upload Diagnostic Report Manually"),
+                        12.5,
+                    )
+                })
+                .inner
+                .on_hover_text(loc.t(
+                    "预览脱敏诊断信息并手动上传获取报告编号",
+                    "Preview anonymized diagnostic info and upload for a support report ID",
+                ))
+                .clicked()
+            {
+                actions.push(UiAction::OpenDiagnosticUploadModal);
+            }
+            ui.label(RichText::new("·").size(12.5).color(Palette::MUTED));
+            if ui
+                .add_enabled_ui(!model.busy, |ui| {
+                    quiet_button(ui, loc.t("清除本地日志", "Clear Local Logs"), 12.5)
+                })
+                .inner
+                .clicked()
+            {
+                actions.push(UiAction::ClearDiagnosticEvents);
+            }
+        });
+    });
+}
+
+fn render_security_and_data_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction>) {
     let loc = model.locale;
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(
-            RichText::new(loc.t("网关、安全与本地数据", "Gateway, Security & Local Data"))
-                .size(15.0)
-                .strong()
-                .color(Palette::INK),
-        );
+        ui.label(text_semibold(
+            loc.t("安全与本地数据", "Security & Local Data"),
+            15.0,
+            Palette::INK,
+        ));
         ui.add_space(10.0);
 
         let vault_name = if cfg!(windows) {
@@ -805,7 +839,6 @@ fn render_gateway_and_data_section(ui: &mut Ui, model: &AppModel, actions: &mut 
         };
 
         for (k, v) in [
-            (loc.t("默认网关节点", "Gateway Endpoint"), GATEWAY_ROOT),
             (loc.t("密钥存储方式", "Credential Store"), vault_name),
             (
                 loc.t("剪贴板保护", "Clipboard Protection"),
@@ -833,8 +866,8 @@ fn render_gateway_and_data_section(ui: &mut Ui, model: &AppModel, actions: &mut 
             ui.add_space(6.0);
             ui.label(
                 RichText::new(loc.t(
-                    "统一数据目录（设置、日志、下载、更新缓存）",
-                    "Unified Data Directory (settings, logs, downloads, update cache)",
+                    "统一数据目录（设置、日志、下载与更新缓存）",
+                    "Data Directory (settings, logs, downloads, update cache)",
                 ))
                 .size(12.0)
                 .color(Palette::INK_SUB),
@@ -864,26 +897,6 @@ fn render_gateway_and_data_section(ui: &mut Ui, model: &AppModel, actions: &mut 
         horizontal_divider(ui);
         ui.add_space(10.0);
 
-        render_setting_toggle_row(
-            ui,
-            loc.t("自动上报异常日志", "Auto-upload error logs"),
-            loc.t(
-                "默认关闭。开启后，仅在发生连接或配置异常时自动上报匿名错误摘要（不含密钥与个人路径，保留 30 天）。",
-                "Off by default. When enabled, automatically sends anonymous error summaries on failures (no keys or local paths; retained 30 days).",
-            ),
-            model.settings.diagnostics_auto_upload,
-            !model.busy,
-            || {
-                let mut next = model.settings.clone();
-                next.diagnostics_auto_upload = !next.diagnostics_auto_upload;
-                actions.push(UiAction::SaveSettings(next));
-            },
-        );
-
-        ui.add_space(10.0);
-        horizontal_divider(ui);
-        ui.add_space(10.0);
-
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
             if ui
@@ -892,7 +905,7 @@ fn render_gateway_and_data_section(ui: &mut Ui, model: &AppModel, actions: &mut 
                         ui,
                         loc.t("打开数据目录", "Open Data Folder"),
                         Some(vec2(0.0, 30.0)),
-                        12.0,
+                        12.5,
                     )
                 })
                 .inner
@@ -906,7 +919,7 @@ fn render_gateway_and_data_section(ui: &mut Ui, model: &AppModel, actions: &mut 
                         ui,
                         loc.t("打开日志", "Open Logs"),
                         Some(vec2(0.0, 30.0)),
-                        12.0,
+                        12.5,
                     )
                 })
                 .inner
@@ -920,27 +933,13 @@ fn render_gateway_and_data_section(ui: &mut Ui, model: &AppModel, actions: &mut 
                         ui,
                         loc.t("打开下载", "Open Downloads"),
                         Some(vec2(0.0, 30.0)),
-                        12.0,
+                        12.5,
                     )
                 })
                 .inner
                 .clicked()
             {
                 actions.push(UiAction::OpenSupportDir(SupportDir::Downloads));
-            }
-            if ui
-                .add_enabled_ui(!model.busy, |ui| {
-                    secondary_button(
-                        ui,
-                        loc.t("清除本地错误日志", "Clear local error logs"),
-                        Some(vec2(0.0, 30.0)),
-                        12.0,
-                    )
-                })
-                .inner
-                .clicked()
-            {
-                actions.push(UiAction::ClearDiagnosticEvents);
             }
         });
     });
@@ -951,64 +950,38 @@ fn render_about_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiActio
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-            ui.label(
-                RichText::new(format!("Korvexor Gateway v{}", model.app_version))
-                    .size(14.0)
-                    .strong()
-                    .color(Palette::INK),
-            );
+            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+            ui.label(text_semibold(
+                format!("Korvexor Gateway v{}", model.app_version),
+                14.5,
+                Palette::INK,
+            ));
             ui.label(
                 RichText::new(loc.t(
                     "· 统一管理 AI 编程工具的网关接入与省量体验",
                     "· Unified gateway setup & token optimization for AI coding tools",
                 ))
-                .size(12.0)
+                .size(12.5)
                 .color(Palette::INK_SUB),
             );
         });
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-            if accent_soft_button(ui, loc.t("控制台 ↗", "Console ↗"), Some(vec2(0.0, 30.0)), 12.0)
-                .clicked()
-            {
-                actions.push(UiAction::OpenExternal(model.console_url()));
-            }
-            if secondary_button(ui, loc.t("官网 ↗", "Website ↗"), Some(vec2(0.0, 30.0)), 12.0)
-                .clicked()
-            {
-                actions.push(UiAction::OpenExternal(WEBSITE_URL.to_owned()));
-            }
-            if secondary_button(
-                ui,
-                loc.t("服务条款 ↗", "Terms ↗"),
-                Some(vec2(0.0, 30.0)),
-                12.0,
-            )
-            .clicked()
-            {
-                actions.push(UiAction::OpenExternal(TERMS_URL.to_owned()));
-            }
-            if secondary_button(
-                ui,
-                loc.t("隐私政策 ↗", "Privacy ↗"),
-                Some(vec2(0.0, 30.0)),
-                12.0,
-            )
-            .clicked()
-            {
-                actions.push(UiAction::OpenExternal(PRIVACY_URL.to_owned()));
-            }
-            if secondary_button(
-                ui,
-                loc.t("退款政策 ↗", "Refund ↗"),
-                Some(vec2(0.0, 30.0)),
-                12.0,
-            )
-            .clicked()
-            {
-                actions.push(UiAction::OpenExternal(REFUND_URL.to_owned()));
+            ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
+            let links = [
+                (loc.t("控制台", "Console"), model.console_url(), false),
+                (loc.t("官网", "Website"), WEBSITE_URL.to_owned(), true),
+                (loc.t("服务条款", "Terms"), TERMS_URL.to_owned(), true),
+                (loc.t("隐私政策", "Privacy"), PRIVACY_URL.to_owned(), true),
+                (loc.t("退款政策", "Refund"), REFUND_URL.to_owned(), true),
+            ];
+            for (idx, (label, url, subtle)) in links.into_iter().enumerate() {
+                if idx > 0 {
+                    ui.label(RichText::new("·").size(12.5).color(Palette::MUTED));
+                }
+                if external_link(ui, label, 12.5, subtle).clicked() {
+                    actions.push(UiAction::OpenExternal(url));
+                }
             }
         });
     });
@@ -1016,39 +989,34 @@ fn render_about_section(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiActio
 
 fn render_setting_toggle_row(
     ui: &mut Ui,
+    id_source: &str,
     title: &str,
     description: &str,
     checked: bool,
     enabled: bool,
     on_toggle: impl FnOnce(),
 ) {
+    let title_color = if enabled {
+        Palette::INK
+    } else {
+        Palette::PLACEHOLDER
+    };
+    let desc_color = if enabled {
+        Palette::INK_SUB
+    } else {
+        Palette::PLACEHOLDER
+    };
     ui.horizontal(|ui| {
-        let toggle_space = 50.0;
+        let toggle_space = 52.0;
         let text_w = (ui.available_width() - toggle_space).max(160.0);
-        ui.allocate_ui_with_layout(
-            vec2(text_w, 0.0),
-            Layout::top_down(Align::LEFT),
-            |ui| {
-                ui.set_width(text_w);
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(
-                    RichText::new(title)
-                        .size(13.0)
-                        .strong()
-                        .color(if enabled { Palette::INK } else { Palette::MUTED }),
-                );
-                ui.add(
-                    Label::new(
-                        RichText::new(description)
-                            .size(12.0)
-                            .color(Palette::INK_SUB),
-                    )
-                    .wrap(),
-                );
-            },
-        );
+        ui.allocate_ui_with_layout(vec2(text_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
+            ui.set_width(text_w);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(text_semibold(title, 13.0, title_color));
+            ui.add(Label::new(RichText::new(description).size(12.5).color(desc_color)).wrap());
+        });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if toggle_switch(ui, checked, enabled).clicked() {
+            if toggle_switch(ui, id_source, checked, enabled).clicked() {
                 on_toggle();
             }
         });

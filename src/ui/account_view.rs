@@ -1,14 +1,15 @@
 use crate::account::{extract_cdk_code_from_text, validate_cdk_code};
 use crate::ui::components::{
-    accent_soft_button, card_frame, danger_button, horizontal_divider, inline_confirm_strip,
-    kpi_stat_card, labeled_divider, link_button, pill_chip, primary_button, progress_bar,
-    quiet_button, read_clipboard_text, secondary_button, tab_button,
+    UiIcon, accent_soft_button, card_frame, danger_button, external_link, horizontal_divider,
+    icon_button, icon_label, inline_confirm_strip, kpi_stat_card, labeled_divider, link_button,
+    pill_chip, primary_button, progress_bar, quiet_link_with_arrow, read_clipboard_text,
+    secondary_button, status_dot, tab_button,
 };
 use crate::ui::i18n::Locale;
 use crate::ui::model::{
     ACCOUNTS_URL, AccountPanel, AppModel, InlineConfirm, PRIVACY_URL, TERMS_URL, WorkspaceRoute,
 };
-use crate::ui::theme::{Metrics, Palette};
+use crate::ui::theme::{Metrics, Palette, semibold_font_id, text_semibold};
 use crate::ui::view::UiAction;
 use egui::{
     Align, Color32, CornerRadius, FontId, Frame, Image, Key, Label, Layout, Margin, Rect, RichText,
@@ -180,12 +181,13 @@ fn paint_vertical_gradient(
         };
         ui.painter().rect_filled(strip, strip_radius, color);
     }
-    let accent_bar = Rect::from_min_size(
-        pos2(rect.left() + 24.0, rect.top() + 18.0),
-        vec2(36.0, 3.0),
+    let accent_bar =
+        Rect::from_min_size(pos2(rect.left() + 24.0, rect.top() + 18.0), vec2(36.0, 3.0));
+    ui.painter().rect_filled(
+        accent_bar,
+        CornerRadius::same(2),
+        Palette::BRAND_DARK_ACCENT,
     );
-    ui.painter()
-        .rect_filled(accent_bar, CornerRadius::same(2), Palette::BRAND_DARK_ACCENT);
 }
 
 fn render_brand_split_panel(
@@ -236,18 +238,17 @@ fn render_brand_split_panel(
                         }
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
-                            ui.label(
-                                RichText::new("Korvexor Gateway")
-                                    .size(16.0)
-                                    .strong()
-                                    .color(Palette::BRAND_DARK_INK),
-                            );
+                            ui.label(text_semibold(
+                                "Korvexor Gateway",
+                                16.0,
+                                Palette::BRAND_DARK_INK,
+                            ));
                             ui.label(
                                 RichText::new(loc.t(
-                                    "低延迟直连 · api.korvexor.cn",
-                                    "Direct Route · api.korvexor.cn",
+                                    "高速低延迟 AI 编程网关",
+                                    "Low-Latency AI Coding Gateway",
                                 ))
-                                .size(11.5)
+                                .size(12.0)
                                 .color(Palette::BRAND_DARK_ACCENT),
                             );
                         });
@@ -256,15 +257,14 @@ fn render_brand_split_panel(
                     ui.add_space(18.0);
 
                     ui.add(
-                        Label::new(
-                            RichText::new(loc.t(
+                        Label::new(text_semibold(
+                            loc.t(
                                 "一站式接入你的\nAI 编程工具",
                                 "One Gateway for All Your\nAI Coding Tools",
-                            ))
-                            .size(20.5)
-                            .strong()
-                            .color(Palette::BRAND_DARK_INK),
-                        )
+                            ),
+                            22.0,
+                            Palette::BRAND_DARK_INK,
+                        ))
                         .wrap(),
                     );
                     ui.add_space(6.0);
@@ -274,7 +274,7 @@ fn render_brand_split_panel(
                                 "统一管理密钥、路由与客户端配置，开箱即用。",
                                 "Manage keys, routing, and client configs from one place.",
                             ))
-                            .size(12.0)
+                            .size(12.5)
                             .color(Palette::BRAND_DARK_MUTED),
                         )
                         .wrap(),
@@ -305,24 +305,17 @@ fn render_brand_split_panel(
                     ] {
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            ui.add_space(1.0);
-                            ui.label(
-                                RichText::new("●")
-                                    .size(8.5)
-                                    .color(Palette::BRAND_DARK_ACCENT),
-                            );
                             ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 1.0;
-                                ui.label(
-                                    RichText::new(title)
-                                        .size(12.5)
-                                        .strong()
-                                        .color(Palette::BRAND_DARK_INK),
-                                );
+                                ui.add_space(4.0);
+                                status_dot(ui, Palette::BRAND_DARK_ACCENT, 3.5);
+                            });
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(text_semibold(title, 13.0, Palette::BRAND_DARK_INK));
                                 ui.add(
                                     Label::new(
                                         RichText::new(desc)
-                                            .size(11.5)
+                                            .size(12.0)
                                             .color(Palette::BRAND_DARK_MUTED),
                                     )
                                     .wrap(),
@@ -340,7 +333,7 @@ fn render_brand_split_panel(
                                     "凭据由系统加密安全保存，仅写入对应工具配置",
                                     "Credentials are encrypted by your OS and written only to tool configs.",
                                 ))
-                                .size(11.0)
+                                .size(12.0)
                                 .color(Palette::BRAND_DARK_MUTED),
                             )
                             .wrap(),
@@ -405,7 +398,7 @@ fn render_auth_right_panel(
         AccountPanel::Register => loc.t("创建账号", "Create Account"),
         AccountPanel::Login | AccountPanel::Profile => loc.t("登录账号", "Sign In"),
     };
-    ui.label(RichText::new(title).size(17.5).strong().color(Palette::INK));
+    ui.label(text_semibold(title, 18.0, Palette::INK));
     ui.add_space(3.0);
     let subtitle = match form.panel {
         AccountPanel::Verify => loc.t(
@@ -421,7 +414,7 @@ fn render_auth_right_panel(
             "Auto-configure clients and track remaining quota after sign-in",
         ),
     };
-    ui.label(RichText::new(subtitle).size(12.0).color(Palette::INK_SUB));
+    ui.label(RichText::new(subtitle).size(12.5).color(Palette::INK_SUB));
 
     if form.show_tabs() {
         ui.add_space(12.0);
@@ -480,15 +473,11 @@ fn render_auth_right_panel(
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(
-                            RichText::new(loc.t(
-                                "等待浏览器完成授权…",
-                                "Waiting for browser authorization…",
-                            ))
-                            .size(12.5)
-                            .strong()
-                            .color(Palette::ACCENT_INK),
-                        );
+                        ui.label(text_semibold(
+                            loc.t("等待浏览器完成授权…", "Waiting for browser authorization…"),
+                            12.5,
+                            Palette::ACCENT_INK,
+                        ));
                     });
                     ui.add_space(7.0);
                     ui.horizontal_wrapped(|ui| {
@@ -552,16 +541,24 @@ fn render_auth_right_panel(
                             |ui| {
                                 ui.add(
                                     Label::new(
-                                        RichText::new(&oidc_err)
-                                            .size(12.0)
-                                            .color(Palette::ERR_INK),
+                                        RichText::new(&oidc_err).size(12.0).color(Palette::ERR_INK),
                                     )
                                     .wrap(),
                                 );
                             },
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if quiet_button(ui, "✕", 11.5).clicked() {
+                            if icon_button(
+                                ui,
+                                UiIcon::Close,
+                                vec2(22.0, 22.0),
+                                9.5,
+                                Palette::ERR_INK,
+                                Palette::DANGER_BG_HOVER,
+                                Palette::ERR_INK,
+                            )
+                            .clicked()
+                            {
                                 *oidc_error = None;
                             }
                         });
@@ -598,12 +595,7 @@ fn render_auth_right_panel(
 
     match form.panel {
         AccountPanel::Login => {
-            ui.label(
-                RichText::new(loc.t("邮箱", "Email"))
-                    .size(12.5)
-                    .strong()
-                    .color(Palette::INK),
-            );
+            ui.label(text_semibold(loc.t("邮箱", "Email"), 12.5, Palette::INK));
             ui.add_space(4.0);
             let email_resp = styled_auth_input(
                 ui,
@@ -617,12 +609,7 @@ fn render_auth_right_panel(
             }
 
             ui.add_space(10.0);
-            ui.label(
-                RichText::new(loc.t("密码", "Password"))
-                    .size(12.5)
-                    .strong()
-                    .color(Palette::INK),
-            );
+            ui.label(text_semibold(loc.t("密码", "Password"), 12.5, Palette::INK));
             ui.add_space(4.0);
             let pw_resp = styled_auth_input(
                 ui,
@@ -663,12 +650,7 @@ fn render_auth_right_panel(
                         ui.add_space(6.0);
                         if ui
                             .add_enabled_ui(!locked, |ui| {
-                                accent_soft_button(
-                                    ui,
-                                    loc.t("网页登录 ↗", "Web Sign In ↗"),
-                                    Some(vec2(0.0, 28.0)),
-                                    12.0,
-                                )
+                                external_link(ui, loc.t("网页登录", "Web Sign In"), 12.5, false)
                             })
                             .inner
                             .clicked()
@@ -686,7 +668,7 @@ fn render_auth_right_panel(
                         ui,
                         loc.t("邮箱登录", "Sign in with Email"),
                         Some(vec2(full_w, 34.0)),
-                        12.5,
+                        13.0,
                     )
                 })
                 .inner
@@ -701,12 +683,7 @@ fn render_auth_right_panel(
         }
 
         AccountPanel::Register => {
-            ui.label(
-                RichText::new(loc.t("邮箱", "Email"))
-                    .size(12.5)
-                    .strong()
-                    .color(Palette::INK),
-            );
+            ui.label(text_semibold(loc.t("邮箱", "Email"), 12.5, Palette::INK));
             ui.add_space(4.0);
             let email_resp = styled_auth_input(
                 ui,
@@ -720,12 +697,7 @@ fn render_auth_right_panel(
             }
 
             ui.add_space(9.0);
-            ui.label(
-                RichText::new(loc.t("密码", "Password"))
-                    .size(12.5)
-                    .strong()
-                    .color(Palette::INK),
-            );
+            ui.label(text_semibold(loc.t("密码", "Password"), 12.5, Palette::INK));
             ui.add_space(4.0);
             let pw_resp = styled_auth_input(
                 ui,
@@ -749,7 +721,12 @@ fn render_auth_right_panel(
                     );
                     if ui
                         .add_enabled_ui(!locked, |ui| {
-                            link_button(ui, loc.t("去登录 →", "Sign in →"), 12.0)
+                            quiet_link_with_arrow(
+                                ui,
+                                loc.t("去登录", "Sign in"),
+                                12.0,
+                                Palette::ACCENT,
+                            )
                         })
                         .inner
                         .clicked()
@@ -844,12 +821,11 @@ fn render_auth_right_panel(
             });
 
             ui.add_space(12.0);
-            ui.label(
-                RichText::new(loc.t("6 位验证码", "6-Digit Code"))
-                    .size(12.5)
-                    .strong()
-                    .color(Palette::INK),
-            );
+            ui.label(text_semibold(
+                loc.t("6 位验证码", "6-Digit Code"),
+                12.5,
+                Palette::INK,
+            ));
             ui.add_space(4.0);
             let code_resp = ui
                 .add_enabled_ui(!locked, |ui| {
@@ -915,12 +891,7 @@ fn render_auth_right_panel(
                 }
                 if ui
                     .add_enabled_ui(!locked, |ui| {
-                        secondary_button(
-                            ui,
-                            loc.t("返回", "Back"),
-                            Some(vec2(80.0, 34.0)),
-                            12.5,
-                        )
+                        secondary_button(ui, loc.t("返回", "Back"), Some(vec2(80.0, 34.0)), 12.5)
                     })
                     .inner
                     .clicked()
@@ -988,7 +959,7 @@ fn render_signed_in_profile(
                             let galley = ui.fonts(|f| {
                                 f.layout_no_wrap(
                                     initial,
-                                    FontId::proportional(17.5),
+                                    semibold_font_id(17.5),
                                     Color32::WHITE,
                                 )
                             });
@@ -1010,12 +981,11 @@ fn render_signed_in_profile(
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 3.0;
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        RichText::new(&profile_view.email)
-                                            .size(15.5)
-                                            .strong()
-                                            .color(Palette::INK),
-                                    );
+                                    ui.label(text_semibold(
+                                        &profile_view.email,
+                                        15.5,
+                                        Palette::INK,
+                                    ));
                                     let (pill_bg, pill_border, pill_fg) = if profile_view.quota_warn
                                     {
                                         (Palette::WARN_BG, Palette::WARN_BORDER, Palette::WARN_INK)
@@ -1160,12 +1130,11 @@ fn render_signed_in_profile(
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
                                             |ui| {
-                                                ui.label(
-                                                    RichText::new(&meter.text)
-                                                        .size(13.0)
-                                                        .strong()
-                                                        .color(Palette::INK),
-                                                );
+                                                ui.label(text_semibold(
+                                                    &meter.text,
+                                                    13.0,
+                                                    Palette::INK,
+                                                ));
                                             },
                                         );
                                     });
@@ -1187,18 +1156,17 @@ fn render_signed_in_profile(
 
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(8.0, 3.0);
-                            ui.label(
-                                RichText::new(loc.t("兑换卡密", "Redeem Activation Code"))
-                                    .size(14.5)
-                                    .strong()
-                                    .color(Palette::INK),
-                            );
+                            ui.label(text_semibold(
+                                loc.t("兑换卡密", "Redeem Activation Code"),
+                                15.0,
+                                Palette::INK,
+                            ));
                             ui.label(
                                 RichText::new(loc.t(
                                     "输入 7天体验卡 / 月卡激活码，即时开通或续期",
                                     "Enter a 7-Day Pass or monthly code to activate or renew",
                                 ))
-                                .size(12.0)
+                                .size(12.5)
                                 .color(Palette::MUTED),
                             );
                         });
@@ -1314,36 +1282,41 @@ fn render_signed_in_profile(
                             match &validation {
                                 Ok(normalized) => {
                                     let ok_text = if loc.is_en() {
-                                        format!("✓ Ready to redeem: {normalized}")
+                                        format!("Ready to redeem: {normalized}")
                                     } else {
-                                        format!("✓ 格式有效 · 将提交：{normalized}")
+                                        format!("格式有效 · 将提交：{normalized}")
                                     };
-                                    ui.label(
-                                        RichText::new(ok_text).size(11.5).color(Palette::OK_INK),
+                                    icon_label(
+                                        ui,
+                                        UiIcon::Check,
+                                        &ok_text,
+                                        12.0,
+                                        false,
+                                        Palette::OK_INK,
                                     );
                                 }
                                 Err(err) => {
                                     ui.label(
-                                        RichText::new(err).size(11.5).color(Palette::WARN_INK),
+                                        RichText::new(err).size(12.0).color(Palette::WARN_INK),
                                     );
                                 }
                             }
                         } else if sandbox {
                             ui.label(
                                 RichText::new(loc.t(
-                                    "沙盒演示码：输入 KXV-SANDBOX-PRO 模拟升级旗舰月卡，输入 KXV-FORBIDDEN 模拟权限提示。",
+                                    "沙盒演示码：KXV-SANDBOX-PRO（旗舰月卡）或 KXV-FORBIDDEN（权限提示）。",
                                     "Sandbox demo codes: KXV-SANDBOX-PRO (Max Monthly) or KXV-FORBIDDEN (403 error).",
                                 ))
-                                .size(11.5)
+                                .size(12.0)
                                 .color(Palette::MUTED),
                             );
                         } else {
                             ui.label(
                                 RichText::new(loc.t(
-                                    "支持直接粘贴订单内容，自动提取 KXV- 激活码并忽略空格大小写。",
+                                    "支持直接粘贴订单内容，自动提取 KXV- 激活码。",
                                     "Paste order text directly — KXV- codes are detected automatically.",
                                 ))
-                                .size(11.5)
+                                .size(12.0)
                                 .color(Palette::MUTED),
                             );
                         }
@@ -1358,14 +1331,14 @@ fn render_signed_in_profile(
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.allocate_ui_with_layout(
-                                        vec2(ui.available_width(), 38.0),
+                                        vec2(ui.available_width(), 40.0),
                                         Layout::right_to_left(Align::Center),
                                         |ui| {
                                             if primary_button(
                                                 ui,
                                                 loc.t("去配置", "Configure"),
                                                 Some(vec2(84.0, 28.0)),
-                                                12.0,
+                                                12.5,
                                             )
                                             .clicked()
                                             {
@@ -1376,22 +1349,24 @@ fn render_signed_in_profile(
                                             ui.add_space(8.0);
                                             let left_w = ui.available_width().max(120.0);
                                             ui.allocate_ui_with_layout(
-                                                vec2(left_w, 36.0),
+                                                vec2(left_w, 38.0),
                                                 Layout::top_down(Align::LEFT),
                                                 |ui| {
-                                                    ui.label(
-                                                        RichText::new(loc.t(
-                                                            "✓ 激活 / 续期成功",
-                                                            "✓ Activated / Renewed",
-                                                        ))
-                                                        .size(12.5)
-                                                        .strong()
-                                                        .color(Palette::OK_INK),
+                                                    icon_label(
+                                                        ui,
+                                                        UiIcon::Check,
+                                                        loc.t(
+                                                            "激活 / 续期成功",
+                                                            "Activated / Renewed",
+                                                        ),
+                                                        12.5,
+                                                        true,
+                                                        Palette::OK_INK,
                                                     );
                                                     ui.add(
                                                         Label::new(
                                                             RichText::new(ok_msg)
-                                                                .size(11.5)
+                                                                .size(12.0)
                                                                 .color(Palette::INK_SUB),
                                                         )
                                                         .truncate(),
@@ -1449,14 +1424,14 @@ fn render_signed_in_profile(
                         ui.add_space(10.0);
 
                         ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                            ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
                             if ui
                                 .add_enabled_ui(!locked, |ui| {
-                                    accent_soft_button(
+                                    external_link(
                                         ui,
-                                        loc.t("打开控制台 ↗", "Open Console ↗"),
-                                        Some(vec2(0.0, 30.0)),
+                                        loc.t("打开控制台", "Open Console"),
                                         12.5,
+                                        false,
                                     )
                                 })
                                 .inner
@@ -1464,13 +1439,14 @@ fn render_signed_in_profile(
                             {
                                 actions.push(UiAction::OpenExternal(console_url.to_owned()));
                             }
+                            ui.label(RichText::new("·").size(12.5).color(Palette::MUTED));
                             if ui
                                 .add_enabled_ui(!locked, |ui| {
-                                    secondary_button(
+                                    external_link(
                                         ui,
-                                        loc.t("管理套餐 / 绑自有 Key ↗", "Manage Plan / Own Key ↗"),
-                                        Some(vec2(0.0, 30.0)),
+                                        loc.t("管理套餐 / 绑自有 Key", "Manage Plan / Own Key"),
                                         12.5,
+                                        true,
                                     )
                                 })
                                 .inner
@@ -1478,12 +1454,14 @@ fn render_signed_in_profile(
                             {
                                 actions.push(UiAction::OpenExternal(upgrade_url.to_owned()));
                             }
+                            ui.label(RichText::new("·").size(12.5).color(Palette::MUTED));
                             if ui
                                 .add_enabled_ui(!locked, |ui| {
-                                    quiet_button(
+                                    external_link(
                                         ui,
-                                        loc.t("网页兑换 ↗", "Web Redeem ↗"),
-                                        12.0,
+                                        loc.t("网页兑换", "Web Redeem"),
+                                        12.5,
+                                        true,
                                     )
                                 })
                                 .inner

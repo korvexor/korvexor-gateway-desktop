@@ -1,40 +1,30 @@
 use crate::desktop::Client;
-use crate::gateway::GATEWAY_ROOT;
 use crate::ui::components::{
-    accent_soft_button, card_frame, horizontal_divider, link_button, pill_chip, primary_button,
-    quiet_button, quiet_button_colored, secondary_button, status_badge,
+    UiIcon, accent_soft_button, card_frame, external_link, horizontal_divider, icon_button,
+    icon_label, pill_chip, primary_button, quiet_button, quiet_button_colored,
+    quiet_link_with_arrow, secondary_button, status_badge,
 };
 use crate::ui::i18n::Locale;
 use crate::ui::model::{
     AccountPanel, AppModel, BadgeTone, ClientOperation, PRIVACY_URL, client_display_name,
     client_index, client_protocol_label,
 };
-use crate::ui::theme::Palette;
+use crate::ui::theme::{Palette, text_semibold};
 use crate::ui::view::UiAction;
 use egui::{
     Align, Align2, Area, Color32, CornerRadius, Frame, Id, Key, Label, Layout, Margin, Order,
     RichText, ScrollArea, Sense, Shadow, Stroke, Ui, vec2,
 };
 
-pub(super) fn render_diagnostics_tab(
-    ui: &mut Ui,
-    model: &AppModel,
-    actions: &mut Vec<UiAction>,
-) {
+pub(super) fn render_diagnostics_tab(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction>) {
     render_diagnostics_toolbar(ui, model, actions);
     ui.add_space(12.0);
 
+    let visible = model.visible_clients();
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            let ordered = [
-                Client::Codex,
-                Client::ClaudeCode,
-                Client::Cursor,
-                Client::OpenCode,
-                Client::Claude,
-            ];
-            for client in ordered {
+            for client in visible {
                 render_diagnostic_client_row(ui, model, client, actions);
                 ui.add_space(8.0);
             }
@@ -43,10 +33,11 @@ pub(super) fn render_diagnostics_tab(
 
 fn render_diagnostics_toolbar(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction>) {
     let loc = model.locale;
-    let testable_count = model
-        .clients
+    let visible = model.visible_clients();
+    let total_count = visible.len();
+    let testable_count = visible
         .iter()
-        .filter(|c| c.key_mask.is_some())
+        .filter(|&&c| model.client_state(c).key_mask.is_some())
         .count();
     let can_run_all = !model.busy && !model.diagnostics_running && testable_count > 0;
     let run_label = if model.diagnostics_running {
@@ -56,43 +47,18 @@ fn render_diagnostics_toolbar(ui: &mut Ui, model: &AppModel, actions: &mut Vec<U
     };
 
     card_frame()
-        .inner_margin(Margin::symmetric(16, 12))
+        .inner_margin(Margin::symmetric(18, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.allocate_ui_with_layout(
-                vec2(ui.available_width(), 38.0),
+                vec2(ui.available_width(), 40.0),
                 Layout::right_to_left(Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
 
-                    if ui
-                        .add_enabled_ui(
-                            !model.busy
-                                && !model.diagnostics_running
-                                && !model.diagnostic_upload.loading_preview
-                                && !model.diagnostic_upload.uploading,
-                            |ui| {
-                                accent_soft_button(
-                                    ui,
-                                    loc.t("上传诊断报告", "Upload Diagnostic Report"),
-                                    Some(vec2(0.0, 32.0)),
-                                    12.5,
-                                )
-                            },
-                        )
-                        .inner
-                        .on_hover_text(loc.t(
-                            "预览诊断信息（已隐藏密钥与路径）并上传给技术支持",
-                            "Preview diagnostic info (keys & paths hidden) before uploading to support",
-                        ))
-                        .clicked()
-                    {
-                        actions.push(UiAction::OpenDiagnosticUploadModal);
-                    }
-
                     let run_btn = ui
                         .add_enabled_ui(can_run_all, |ui| {
-                            primary_button(ui, run_label, Some(vec2(96.0, 32.0)), 12.5)
+                            primary_button(ui, run_label, Some(vec2(96.0, 32.0)), 13.0)
                         })
                         .inner;
                     let run_btn = if testable_count == 0 {
@@ -102,7 +68,9 @@ fn render_diagnostics_toolbar(ui: &mut Ui, model: &AppModel, actions: &mut Vec<U
                         ))
                     } else {
                         let tip = if loc.is_en() {
-                            format!("Test connectivity & latency for {testable_count} configured client(s)")
+                            format!(
+                                "Test connectivity & latency for {testable_count} configured client(s)"
+                            )
                         } else {
                             format!("探测全部 {testable_count} 个已配置客户端的连接与延迟")
                         };
@@ -115,31 +83,27 @@ fn render_diagnostics_toolbar(ui: &mut Ui, model: &AppModel, actions: &mut Vec<U
                     ui.add_space(8.0);
                     let left_w = ui.available_width().max(120.0);
                     ui.allocate_ui_with_layout(
-                        vec2(left_w, 36.0),
+                        vec2(left_w, 40.0),
                         Layout::top_down(Align::LEFT),
                         |ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(loc.t(
-                                        "连接与环境诊断",
-                                        "Connection & Environment Diagnostics",
-                                    ))
-                                    .size(15.0)
-                                    .strong()
-                                    .color(Palette::INK),
-                                );
+                                ui.label(text_semibold(
+                                    loc.t("连接与环境诊断", "Connection & Environment Diagnostics"),
+                                    16.5,
+                                    Palette::INK,
+                                ));
                                 if model.diagnostics_running {
                                     ui.spinner();
                                 }
                             });
                             let sub = if loc.is_en() {
-                                format!("Service node: api.korvexor.cn · Testable {testable_count} / 5")
+                                format!("Testable {testable_count} / {total_count}")
                             } else {
-                                format!("服务节点：api.korvexor.cn · 已配置可检测 {testable_count} / 5")
+                                format!("已配置可检测 {testable_count} / {total_count}")
                             };
                             ui.add(
-                                Label::new(RichText::new(sub).size(11.5).color(Palette::MUTED))
+                                Label::new(RichText::new(sub).size(12.5).color(Palette::MUTED))
                                     .truncate(),
                             );
                         },
@@ -147,14 +111,6 @@ fn render_diagnostics_toolbar(ui: &mut Ui, model: &AppModel, actions: &mut Vec<U
                 },
             );
         });
-}
-
-fn client_endpoint_path(client: Client) -> &'static str {
-    match client {
-        Client::Codex => "/v1/responses",
-        Client::Claude | Client::ClaudeCode => "/v1/messages",
-        Client::Cursor | Client::OpenCode => "/v1/chat/completions",
-    }
 }
 
 fn default_model_for_client(client: Client) -> &'static str {
@@ -174,8 +130,8 @@ fn actionable_hint_for_error(detail: &str, loc: Locale) -> (&'static str, bool) 
     {
         (
             loc.t(
-                "建议：API Key 无效或已撤销，请回到「客户端」点击一键配置或重新填入 Key。",
-                "Tip: API key is invalid or revoked. Return to Clients to auto-configure or enter a new key.",
+                "建议：API Key 无效或已撤销，请在「客户端」重新配置。",
+                "Tip: API key is invalid or revoked. Reconfigure in Clients.",
             ),
             false,
         )
@@ -187,16 +143,16 @@ fn actionable_hint_for_error(detail: &str, loc: Locale) -> (&'static str, bool) 
     {
         (
             loc.t(
-                "建议：平台额度不足或套餐已到期，请前往「账号」兑换体验卡 / 月卡激活码或绑定自有模型 Key。",
-                "Tip: Platform quota exhausted or plan expired. Go to Account to redeem a code or bind your own model key.",
+                "建议：额度不足或套餐已到期，请前往「账号」激活或绑定自有 Key。",
+                "Tip: Quota exhausted or plan expired. Activate or bind a key in Account.",
             ),
             true,
         )
     } else if lower.contains("429") || detail.contains("频率") || detail.contains("限流") {
         (
             loc.t(
-                "建议：当前触发请求速率限制，请稍等片刻后重试，或升级更高并发套餐。",
-                "Tip: Rate limit reached. Wait a moment and retry, or upgrade to a higher tier.",
+                "建议：触发请求速率限制，请稍后重试或升级更高并发套餐。",
+                "Tip: Rate limit reached. Retry shortly or upgrade your plan.",
             ),
             true,
         )
@@ -209,16 +165,16 @@ fn actionable_hint_for_error(detail: &str, loc: Locale) -> (&'static str, bool) 
     {
         (
             loc.t(
-                "建议：请检查本机网络或代理规则，确认可直连 https://api.korvexor.cn。",
-                "Tip: Check your network or proxy settings and ensure https://api.korvexor.cn is reachable.",
+                "建议：请检查本机网络或代理设置后重试。",
+                "Tip: Check your network or proxy settings and retry.",
             ),
             false,
         )
     } else {
         (
             loc.t(
-                "建议：请核对配置文件内容与 API Key 状态，必要时可在「客户端」页执行恢复并重新配置。",
-                "Tip: Verify your config file and API key, or restore & reconfigure from Clients.",
+                "建议：请检查配置文件与 Key 状态，必要时在「客户端」恢复后重配。",
+                "Tip: Check config and API key, or restore & reconfigure in Clients.",
             ),
             false,
         )
@@ -237,7 +193,6 @@ fn render_diagnostic_client_row(
     let card = model.client_card_view(client);
     let diag = model.diagnostics[idx].as_ref();
 
-    let endpoint = format!("{GATEWAY_ROOT}{}", client_endpoint_path(client));
     let model_name = diag
         .and_then(|d| d.model.as_deref())
         .or(state.model.as_deref())
@@ -255,19 +210,18 @@ fn render_diagnostic_client_row(
     };
 
     card_frame()
-        .inner_margin(Margin::symmetric(14, 11))
+        .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
 
-            // Row 1: Client Name, Version, Protocol/Endpoint/Model, Status & Latency, Single-test button
+            // Row 1: Client Name, Version, Protocol/Model/Key chips, Status & Latency, Single-test button
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(
-                    RichText::new(client_display_name(client))
-                        .size(14.0)
-                        .strong()
-                        .color(Palette::INK),
-                );
+                ui.label(text_semibold(
+                    client_display_name(client),
+                    14.5,
+                    Palette::INK,
+                ));
                 let install_tag = if let Some(ver) = &state.version {
                     if ver.starts_with('v') {
                         ver.clone()
@@ -279,7 +233,7 @@ fn render_diagnostic_client_row(
                 } else {
                     loc.t("未安装", "Not Installed").to_owned()
                 };
-                ui.label(RichText::new(install_tag).size(11.5).color(Palette::MUTED));
+                ui.label(RichText::new(install_tag).size(12.0).color(Palette::MUTED));
 
                 pill_chip(
                     ui,
@@ -295,6 +249,15 @@ fn render_diagnostic_client_row(
                     Palette::ACCENT_BORDER,
                     Palette::ACCENT_INK,
                 );
+                if let Some(mask) = &state.key_mask {
+                    pill_chip(
+                        ui,
+                        &format!("Key: {mask}"),
+                        Palette::SURFACE,
+                        Palette::BORDER,
+                        Palette::SLATE_600,
+                    );
+                }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -303,8 +266,8 @@ fn render_diagnostic_client_row(
                             secondary_button(
                                 ui,
                                 loc.t("测试", "Test"),
-                                Some(vec2(58.0, 26.0)),
-                                11.5,
+                                Some(vec2(60.0, 28.0)),
+                                12.0,
                             )
                         })
                         .inner
@@ -331,36 +294,7 @@ fn render_diagnostic_client_row(
 
             ui.add_space(7.0);
 
-            // Row 2: Endpoint + Config Path + OpenConfigDir
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                let ep_label = if loc.is_en() {
-                    format!("Endpoint: {endpoint}")
-                } else {
-                    format!("接口：{endpoint}")
-                };
-                ui.label(
-                    RichText::new(ep_label)
-                        .monospace()
-                        .size(11.5)
-                        .color(Palette::SLATE_600),
-                );
-                if let Some(mask) = &state.key_mask {
-                    let key_label = if loc.is_en() {
-                        format!("Key: {mask}")
-                    } else {
-                        format!("Key：{mask}")
-                    };
-                    ui.label(
-                        RichText::new(key_label)
-                            .monospace()
-                            .size(11.5)
-                            .color(Palette::MUTED),
-                    );
-                }
-            });
-
-            ui.add_space(4.0);
+            // Row 2: Config Path + Copy + Open Folder
             ui.allocate_ui_with_layout(
                 vec2(ui.available_width(), 24.0),
                 Layout::right_to_left(Align::Center),
@@ -372,7 +306,7 @@ fn render_diagnostic_client_row(
                                 quiet_button_colored(
                                     ui,
                                     loc.t("打开目录", "Open Folder"),
-                                    11.5,
+                                    12.0,
                                     Palette::ACCENT_INK,
                                 )
                             })
@@ -381,7 +315,7 @@ fn render_diagnostic_client_row(
                         {
                             actions.push(UiAction::OpenConfigDir(client));
                         }
-                        if quiet_button(ui, loc.t("复制", "Copy"), 11.5).clicked() {
+                        if quiet_button(ui, loc.t("复制", "Copy"), 12.0).clicked() {
                             let toast = if loc.is_en() {
                                 format!("Copied path: {path}")
                             } else {
@@ -406,7 +340,7 @@ fn render_diagnostic_client_row(
                                     Label::new(
                                         RichText::new(cfg_label)
                                             .monospace()
-                                            .size(11.5)
+                                            .size(12.0)
                                             .color(Palette::MUTED),
                                     )
                                     .truncate(),
@@ -425,7 +359,7 @@ fn render_diagnostic_client_row(
                                         "配置：未生成（可在「客户端」页一键配置）",
                                         "Config: Not generated (configure from Clients)",
                                     ))
-                                    .size(11.5)
+                                    .size(12.0)
                                     .color(Palette::MUTED),
                                 );
                             },
@@ -434,7 +368,7 @@ fn render_diagnostic_client_row(
                 },
             );
 
-            // Row 3: Diagnostic Detail & Actionable Hint (if tested or errored)
+            // Row 3: Diagnostic Detail & Actionable Hint
             let err_detail = diag
                 .filter(|d| !d.ok)
                 .map(|d| d.detail.as_str())
@@ -451,7 +385,7 @@ fn render_diagnostic_client_row(
                 Frame::new()
                     .fill(Palette::ERR_BG)
                     .stroke(Stroke::new(1.0_f32, Palette::ERR_BORDER))
-                    .corner_radius(CornerRadius::same(7))
+                    .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::symmetric(10, 7))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -461,12 +395,13 @@ fn render_diagnostic_client_row(
                         );
                         ui.add_space(3.0);
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(hint).size(11.5).color(Palette::INK_SUB));
+                            ui.label(RichText::new(hint).size(12.0).color(Palette::INK_SUB));
                             if show_plan_cta
-                                && link_button(
+                                && quiet_link_with_arrow(
                                     ui,
-                                    loc.t("前往账号激活 →", "Activate in Account →"),
-                                    11.5,
+                                    loc.t("前往账号激活", "Activate in Account"),
+                                    12.0,
+                                    Palette::ACCENT,
                                 )
                                 .clicked()
                             {
@@ -479,13 +414,16 @@ fn render_diagnostic_client_row(
                         });
                     });
             } else if let Some(entry) = diag.filter(|d| d.ok) {
-                ui.add_space(4.0);
+                ui.add_space(5.0);
                 horizontal_divider(ui);
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(format!("✓ {}", entry.detail))
-                        .size(11.5)
-                        .color(Palette::OK_INK),
+                ui.add_space(5.0);
+                icon_label(
+                    ui,
+                    UiIcon::Check,
+                    &entry.detail,
+                    12.0,
+                    false,
+                    Palette::OK_INK,
                 );
             }
         });
@@ -541,15 +479,24 @@ pub(super) fn render_diagnostic_upload_modal(
 
                     // Modal Header
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(loc.t("上传诊断报告", "Upload Diagnostic Report"))
-                                .size(15.5)
-                                .strong()
-                                .color(Palette::INK),
-                        );
+                        ui.label(text_semibold(
+                            loc.t("上传诊断报告", "Upload Diagnostic Report"),
+                            15.5,
+                            Palette::INK,
+                        ));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
-                                .add_enabled_ui(can_close, |ui| quiet_button(ui, "✕", 13.0))
+                                .add_enabled_ui(can_close, |ui| {
+                                    icon_button(
+                                        ui,
+                                        UiIcon::Close,
+                                        vec2(26.0, 26.0),
+                                        11.0,
+                                        Palette::SLATE_600,
+                                        Palette::SURFACE_2,
+                                        Palette::INK,
+                                    )
+                                })
                                 .inner
                                 .clicked()
                             {
@@ -580,7 +527,7 @@ pub(super) fn render_diagnostic_upload_modal(
                                 ui,
                                 loc.t("取消", "Cancel"),
                                 Some(vec2(0.0, 30.0)),
-                                12.0,
+                                12.5,
                             )
                             .clicked()
                             {
@@ -598,21 +545,20 @@ pub(super) fn render_diagnostic_upload_modal(
                             .inner_margin(Margin::symmetric(12, 10))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.label(
-                                    RichText::new(loc.t(
-                                        "✓ 诊断报告已上传",
-                                        "✓ Diagnostic Report Uploaded",
-                                    ))
-                                    .size(13.5)
-                                    .strong()
-                                    .color(Palette::OK_INK),
+                                icon_label(
+                                    ui,
+                                    UiIcon::Check,
+                                    loc.t("诊断报告已上传", "Diagnostic Report Uploaded"),
+                                    13.5,
+                                    true,
+                                    Palette::OK_INK,
                                 );
                                 ui.add_space(4.0);
                                 ui.add(
                                     Label::new(
                                         RichText::new(loc.t(
-                                            "请将下方报告编号提供给技术支持团队以便快速排查（报告将于 30 天后自动清理）。",
-                                            "Share the report ID below with support for faster troubleshooting (automatically deleted after 30 days).",
+                                            "请将下方报告编号提供给技术支持以便快速排查，报告 30 天后自动清理。",
+                                            "Share the report ID below with support (auto-deleted after 30 days).",
                                         ))
                                         .size(12.0)
                                         .color(Palette::INK_SUB),
@@ -640,7 +586,6 @@ pub(super) fn render_diagnostic_upload_modal(
                                             RichText::new(&uploaded.report_id)
                                                 .monospace()
                                                 .size(13.0)
-                                                .strong()
                                                 .color(Palette::INK),
                                         )
                                         .selectable(true),
@@ -685,7 +630,7 @@ pub(super) fn render_diagnostic_upload_modal(
                             } else {
                                 format!("自动过期时间：{exp}")
                             };
-                            ui.label(RichText::new(exp_label).size(11.5).color(Palette::MUTED));
+                            ui.label(RichText::new(exp_label).size(12.0).color(Palette::MUTED));
                         }
 
                         ui.add_space(12.0);
@@ -740,7 +685,7 @@ pub(super) fn render_diagnostic_upload_modal(
                                 "预览诊断信息（已隐藏密钥与路径）：",
                                 "Diagnostic info preview (keys & local paths hidden):",
                             ))
-                            .size(11.5)
+                            .size(12.0)
                             .color(Palette::INK_SUB),
                         );
 
@@ -761,7 +706,7 @@ pub(super) fn render_diagnostic_upload_modal(
                                             Label::new(
                                                 RichText::new(&preview.payload_json)
                                                     .monospace()
-                                                    .size(11.0)
+                                                    .size(12.0)
                                                     .color(Palette::SLATE_600),
                                             )
                                             .wrap()
@@ -781,19 +726,20 @@ pub(super) fn render_diagnostic_upload_modal(
                                 ui.add(
                                     Label::new(
                                         RichText::new(loc.t(
-                                            "隐私与保留说明：仅上传上方展示的诊断信息（不含密钥与个人路径），用于排查连接与配置问题；服务器最多保留 30 天后自动删除。",
-                                            "Privacy & 30-day retention: Only the diagnostic info above (no keys or local paths) is uploaded for troubleshooting and is deleted after 30 days.",
+                                            "仅上传上方脱敏摘要（不含密钥与本地路径），服务器最多保留 30 天后自动删除。",
+                                            "Only the anonymized summary above (no keys or paths) is uploaded and auto-deleted after 30 days.",
                                         ))
-                                        .size(11.5)
+                                        .size(12.0)
                                         .color(Palette::INK_SUB),
                                     )
                                     .wrap(),
                                 );
-                                ui.add_space(3.0);
-                                if link_button(
+                                ui.add_space(4.0);
+                                if external_link(
                                     ui,
-                                    loc.t("查看隐私政策 ↗", "Privacy Policy ↗"),
-                                    11.5,
+                                    loc.t("查看隐私政策", "Privacy Policy"),
+                                    12.0,
+                                    false,
                                 )
                                 .clicked()
                                 {
@@ -806,13 +752,13 @@ pub(super) fn render_diagnostic_upload_modal(
                             Frame::new()
                                 .fill(Palette::ERR_BG)
                                 .stroke(Stroke::new(1.0_f32, Palette::ERR_BORDER))
-                                .corner_radius(CornerRadius::same(7))
+                                .corner_radius(CornerRadius::same(8))
                                 .inner_margin(Margin::symmetric(10, 7))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.add(
                                         Label::new(
-                                            RichText::new(err).size(11.5).color(Palette::ERR_INK),
+                                            RichText::new(err).size(12.0).color(Palette::ERR_INK),
                                         )
                                         .wrap(),
                                     );
@@ -883,7 +829,7 @@ pub(super) fn render_diagnostic_upload_modal(
                                 ui,
                                 loc.t("重试", "Retry"),
                                 Some(vec2(0.0, 30.0)),
-                                12.0,
+                                12.5,
                             )
                             .clicked()
                             {
@@ -893,7 +839,7 @@ pub(super) fn render_diagnostic_upload_modal(
                                 ui,
                                 loc.t("取消", "Cancel"),
                                 Some(vec2(0.0, 30.0)),
-                                12.0,
+                                12.5,
                             )
                             .clicked()
                             {

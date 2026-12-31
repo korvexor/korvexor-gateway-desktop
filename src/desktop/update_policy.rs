@@ -52,7 +52,7 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let directory = temporary.path().join("Korvexor Gateway");
         std::fs::create_dir(&directory).unwrap();
-        let executable = directory.join("korvexor-gateway-desktop.exe");
+        let executable = directory.join("korvexor-gateway.exe");
         std::fs::write(&executable, []).unwrap();
 
         assert!(super::matches_registered_msi(&executable, &directory));

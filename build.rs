@@ -26,7 +26,7 @@ fn main() {
             .set("FileDescription", "Korvexor Gateway")
             .set("CompanyName", "Korvexor");
         resource
-            .compile_for("korvexor-gateway-desktop")
+            .compile_for("korvexor-gateway")
             .expect("failed to compile Windows resources");
     }
 }

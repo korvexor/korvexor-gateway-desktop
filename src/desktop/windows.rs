@@ -11,7 +11,8 @@ use std::process::Command;
 use std::time::Duration;
 
 const WINDOWS_CLIENT_SCRIPT: &str = include_str!("windows.ps1");
-const CREATE_NO_WINDOW: u32 = 0x08000000;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 const ERROR_SUCCESS: i32 = 0;
 const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
 const PACKAGE_INFORMATION_BASIC: u32 = 0x0000_0000;
@@ -114,7 +115,10 @@ fn package_full_names(family: &str) -> Vec<Vec<u16>> {
         let mut names = Vec::with_capacity(count as usize);
         for &pointer in pointers.iter().take(count as usize) {
             let address = pointer as usize;
-            if address < base || address >= end || (address - base) % size_of::<u16>() != 0 {
+            if address < base
+                || address >= end
+                || !(address - base).is_multiple_of(size_of::<u16>())
+            {
                 continue;
             }
             let offset = (address - base) / size_of::<u16>();
@@ -211,6 +215,64 @@ fn detect_msix_version(client: Client) -> Result<String, String> {
         })
         .collect();
     select_version(client, &family_versions)
+}
+
+fn select_msix_family<'a>(
+    client: Client,
+    families: &'a [&'static str],
+    family_versions: &[Vec<PackageVersion>],
+) -> Option<&'a str> {
+    families
+        .iter()
+        .zip(family_versions.iter())
+        .find_map(|(&family, versions)| {
+            let max_version = versions.iter().copied().max()?;
+            if matches!(client, Client::Claude) && max_version < MIN_CLAUDE_VERSION {
+                return None;
+            }
+            Some(family)
+        })
+}
+
+fn find_installed_msix_family(client: Client) -> Option<&'static str> {
+    let families = known_families(client);
+    let family_versions: Vec<Vec<PackageVersion>> = families
+        .iter()
+        .map(|family| {
+            package_full_names(family)
+                .into_iter()
+                .filter(|name| package_has_install_path(name))
+                .filter_map(|name| package_version(&name))
+                .collect()
+        })
+        .collect();
+    select_msix_family(client, families, &family_versions)
+}
+
+fn msix_app_id(client: Client) -> Option<&'static str> {
+    match client {
+        Client::Claude => Some("Claude"),
+        Client::Codex => Some("App"),
+        Client::ClaudeCode | Client::Cursor | Client::OpenCode => None,
+    }
+}
+
+fn msix_launch_arg(family: &str, client: Client) -> Option<String> {
+    let app_id = msix_app_id(client)?;
+    Some(format!("shell:AppsFolder\\{family}!{app_id}"))
+}
+
+fn launch_msix_app(client: Client) -> Result<(), String> {
+    let family =
+        find_installed_msix_family(client).ok_or_else(|| MISSING_CLIENT_ERROR.to_string())?;
+    let target = msix_launch_arg(family, client)
+        .ok_or_else(|| "不支持通过 MSIX 启动该客户端".to_string())?;
+    let explorer = paths::system_windows_dir()?.join("explorer.exe");
+    Command::new(explorer)
+        .arg(target)
+        .spawn()
+        .map(|_| ())
+        .map_err(|_| "无法启动桌面客户端".to_string())
 }
 
 fn env_dir(name: &str) -> Option<PathBuf> {
@@ -374,16 +436,261 @@ fn find_opencode_cli(home: &Path) -> Option<PathBuf> {
     candidates.into_iter().find(|path| path.is_file())
 }
 
-fn find_claude_code_cli(home: &Path) -> Option<PathBuf> {
-    if let Some(found) = find_on_path(&["claude.exe", "claude.cmd"]) {
+fn find_codex_cli_in(
+    local: &Path,
+    roaming: &Path,
+    path_candidate: Option<PathBuf>,
+) -> Option<PathBuf> {
+    path_candidate
+        .or_else(|| find_bundled_codex_cli(local))
+        .or_else(|| {
+            let npm = roaming.join("npm").join("codex.cmd");
+            npm.is_file().then_some(npm)
+        })
+}
+
+fn find_codex_cli(home: &Path) -> Option<PathBuf> {
+    let local = env_dir("LOCALAPPDATA").unwrap_or_else(|| home.join("AppData").join("Local"));
+    let roaming = env_dir("APPDATA").unwrap_or_else(|| home.join("AppData").join("Roaming"));
+    find_codex_cli_in(&local, &roaming, find_on_path(&["codex.exe", "codex.cmd"]))
+}
+
+fn find_claude_code_cli_in(
+    home: &Path,
+    local: &Path,
+    roaming: &Path,
+    path_candidate: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(found) = path_candidate {
         return Some(found);
     }
-    let roaming = env_dir("APPDATA").unwrap_or_else(|| home.join("AppData").join("Roaming"));
     let candidates = [
+        local
+            .join("Microsoft")
+            .join("WinGet")
+            .join("Links")
+            .join("claude.exe"),
         home.join(".local").join("bin").join("claude.exe"),
         roaming.join("npm").join("claude.cmd"),
     ];
     candidates.into_iter().find(|path| path.is_file())
+}
+
+fn find_claude_code_cli(home: &Path) -> Option<PathBuf> {
+    let local = env_dir("LOCALAPPDATA").unwrap_or_else(|| home.join("AppData").join("Local"));
+    let roaming = env_dir("APPDATA").unwrap_or_else(|| home.join("AppData").join("Roaming"));
+    find_claude_code_cli_in(
+        home,
+        &local,
+        &roaming,
+        find_on_path(&["claude.exe", "claude.cmd"]),
+    )
+}
+
+fn find_windows_terminal_in(local: &Path, path_candidate: Option<PathBuf>) -> Option<PathBuf> {
+    let app_alias = local
+        .join("Microsoft")
+        .join("WindowsApps")
+        .join("wt.exe");
+    if app_alias.is_file() {
+        return Some(app_alias);
+    }
+    path_candidate
+}
+
+fn find_windows_terminal(home: &Path) -> Option<PathBuf> {
+    let local = env_dir("LOCALAPPDATA").unwrap_or_else(|| home.join("AppData").join("Local"));
+    find_windows_terminal_in(&local, find_on_path(&["wt.exe"]))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SpawnPlan {
+    program: PathBuf,
+    args: Vec<std::ffi::OsString>,
+    current_dir: Option<PathBuf>,
+    creation_flags: u32,
+}
+
+impl SpawnPlan {
+    fn spawn(&self) -> std::io::Result<std::process::Child> {
+        let mut command = Command::new(&self.program);
+        command.args(&self.args);
+        if let Some(dir) = &self.current_dir {
+            command.current_dir(dir);
+        }
+        if self.creation_flags != 0 {
+            command.creation_flags(self.creation_flags);
+        }
+        command.spawn()
+    }
+}
+
+fn is_ps1(path: &Path) -> bool {
+    path.extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ps1"))
+}
+
+fn is_cmd_or_bat(path: &Path) -> bool {
+    path.extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+}
+
+fn build_cli_terminal_launch_plan(
+    executable: &Path,
+    home: &Path,
+    title: &str,
+    wt_exe: Option<&Path>,
+    cmd_exe: &Path,
+) -> Result<SpawnPlan, String> {
+    if is_ps1(executable) || has_unsafe_cmd_metacharacters(executable) {
+        return Err("客户端可执行路径包含不支持的特殊字符，无法自动启动".into());
+    }
+    if let Some(wt) = wt_exe {
+        return Ok(SpawnPlan {
+            program: wt.to_path_buf(),
+            args: vec![
+                "-w".into(),
+                "0".into(),
+                "nt".into(),
+                "--title".into(),
+                title.into(),
+                "-d".into(),
+                home.as_os_str().to_os_string(),
+                "--".into(),
+                cmd_exe.as_os_str().to_os_string(),
+                "/D".into(),
+                "/K".into(),
+                executable.as_os_str().to_os_string(),
+            ],
+            current_dir: None,
+            creation_flags: 0,
+        });
+    }
+    Ok(SpawnPlan {
+        program: cmd_exe.to_path_buf(),
+        args: vec![
+            "/D".into(),
+            "/K".into(),
+            executable.as_os_str().to_os_string(),
+        ],
+        current_dir: Some(home.to_path_buf()),
+        creation_flags: CREATE_NEW_CONSOLE,
+    })
+}
+
+fn build_gui_or_cmd_launch_plan(executable: &Path, cmd_exe: &Path) -> Result<SpawnPlan, String> {
+    if is_ps1(executable) {
+        return Err("不支持直接执行 PowerShell 脚本启动客户端".into());
+    }
+    if is_cmd_or_bat(executable) {
+        if has_unsafe_cmd_metacharacters(executable) {
+            return Err("客户端可执行路径包含不支持的特殊字符，无法自动启动".into());
+        }
+        return Ok(SpawnPlan {
+            program: cmd_exe.to_path_buf(),
+            args: vec![
+                "/D".into(),
+                "/C".into(),
+                executable.as_os_str().to_os_string(),
+            ],
+            current_dir: None,
+            creation_flags: CREATE_NO_WINDOW,
+        });
+    }
+    Ok(SpawnPlan {
+        program: executable.to_path_buf(),
+        args: Vec::new(),
+        current_dir: None,
+        creation_flags: 0,
+    })
+}
+
+fn launch_cli_in_terminal(executable: &Path, home: &Path, title: &str) -> Result<(), String> {
+    let cmd_exe = paths::system_windows_dir()?.join(r"System32\cmd.exe");
+    if let Some(wt) = find_windows_terminal(home) {
+        let wt_plan = build_cli_terminal_launch_plan(executable, home, title, Some(&wt), &cmd_exe)?;
+        if wt_plan.spawn().is_ok() {
+            return Ok(());
+        }
+    }
+    let fallback_plan = build_cli_terminal_launch_plan(executable, home, title, None, &cmd_exe)?;
+    fallback_plan
+        .spawn()
+        .map(|_| ())
+        .map_err(|_| format!("无法在终端中启动 {title}"))
+}
+
+fn launch_gui_or_cmd(executable: &Path, error_message: &str) -> Result<(), String> {
+    let cmd_exe = paths::system_windows_dir()?.join(r"System32\cmd.exe");
+    let plan = build_gui_or_cmd_launch_plan(executable, &cmd_exe)?;
+    plan.spawn()
+        .map(|_| ())
+        .map_err(|_| error_message.to_string())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LaunchAction {
+    Msix(&'static str),
+    GuiOrCmd {
+        executable: PathBuf,
+        error_message: &'static str,
+    },
+    CliInTerminal {
+        executable: PathBuf,
+        title: &'static str,
+    },
+}
+
+fn resolve_launch_action(
+    client: Client,
+    msix_family: Option<&'static str>,
+    gui_exe: Option<PathBuf>,
+    cli_exe: Option<PathBuf>,
+) -> Result<LaunchAction, String> {
+    match client {
+        Client::Claude => msix_family
+            .map(LaunchAction::Msix)
+            .ok_or_else(|| MISSING_CLIENT_ERROR.to_string()),
+        Client::Codex => {
+            if let Some(family) = msix_family {
+                return Ok(LaunchAction::Msix(family));
+            }
+            cli_exe
+                .map(|executable| LaunchAction::CliInTerminal {
+                    executable,
+                    title: "Codex",
+                })
+                .ok_or_else(|| "未检测到 Codex 客户端或命令行工具".to_string())
+        }
+        Client::ClaudeCode => cli_exe
+            .map(|executable| LaunchAction::CliInTerminal {
+                executable,
+                title: "Claude Code",
+            })
+            .ok_or_else(|| "未检测到 Claude Code CLI".to_string()),
+        Client::Cursor => gui_exe
+            .map(|executable| LaunchAction::GuiOrCmd {
+                executable,
+                error_message: "无法启动 Cursor IDE",
+            })
+            .ok_or_else(|| "未检测到 Cursor IDE".to_string()),
+        Client::OpenCode => {
+            if let Some(executable) = gui_exe {
+                return Ok(LaunchAction::GuiOrCmd {
+                    executable,
+                    error_message: "无法启动 OpenCode 桌面端",
+                });
+            }
+            cli_exe
+                .map(|executable| LaunchAction::CliInTerminal {
+                    executable,
+                    title: "OpenCode",
+                })
+                .ok_or_else(|| "未检测到 OpenCode CLI 或桌面端".to_string())
+        }
+    }
 }
 
 fn run_restart(client: Client) -> Result<(), String> {
@@ -454,17 +761,9 @@ pub(super) fn detect(home: &Path, client: Client) -> Result<Detection, String> {
                     desktop_app_installed: true,
                 });
             }
-            let local =
-                env_dir("LOCALAPPDATA").unwrap_or_else(|| home.join("AppData").join("Local"));
-            let roaming = env_dir("APPDATA").unwrap_or_else(|| home.join("AppData").join("Roaming"));
-            let cli = find_on_path(&["codex.exe", "codex.cmd"])
-                .or_else(|| find_bundled_codex_cli(&local))
-                .or_else(|| {
-                    let npm = roaming.join("npm").join("codex.cmd");
-                    npm.is_file().then_some(npm)
-                });
-            if let Some(bin) = cli {
-                let version = run_cli_version(&bin, &["@openai/codex"]).unwrap_or_else(|| "CLI".into());
+            if let Some(bin) = find_codex_cli(home) {
+                let version =
+                    run_cli_version(&bin, &["@openai/codex"]).unwrap_or_else(|| "CLI".into());
                 return Ok(Detection {
                     version,
                     desktop_app_installed: false,
@@ -532,23 +831,43 @@ pub(super) fn reopen(_home: &Path, client: Client) -> Result<(), String> {
 }
 
 pub(super) fn launch_client(home: &Path, client: Client) -> Result<(), String> {
-    match client {
-        Client::Cursor => {
-            let exe = find_cursor_exe(home).ok_or_else(|| "未检测到 Cursor IDE".to_string())?;
-            Command::new(exe)
-                .spawn()
-                .map(|_| ())
-                .map_err(|_| "无法启动 Cursor IDE".to_string())
+    let action = match client {
+        Client::Claude => resolve_launch_action(
+            client,
+            find_installed_msix_family(Client::Claude),
+            None,
+            None,
+        )?,
+        Client::Codex => {
+            let family = find_installed_msix_family(Client::Codex);
+            let cli = if family.is_none() {
+                find_codex_cli(home)
+            } else {
+                None
+            };
+            resolve_launch_action(client, family, None, cli)?
         }
+        Client::ClaudeCode => resolve_launch_action(client, None, None, find_claude_code_cli(home))?,
+        Client::Cursor => resolve_launch_action(client, None, find_cursor_exe(home), None)?,
         Client::OpenCode => {
-            let exe =
-                find_opencode_desktop_exe(home).ok_or_else(|| "未检测到 OpenCode 桌面端".to_string())?;
-            Command::new(exe)
-                .spawn()
-                .map(|_| ())
-                .map_err(|_| "无法启动 OpenCode 桌面端".to_string())
+            let gui = find_opencode_desktop_exe(home);
+            let cli = if gui.is_none() {
+                find_opencode_cli(home)
+            } else {
+                None
+            };
+            resolve_launch_action(client, None, gui, cli)?
         }
-        _ => Err("该客户端请直接从终端或开始菜单启动".into()),
+    };
+    match action {
+        LaunchAction::Msix(_) => launch_msix_app(client),
+        LaunchAction::GuiOrCmd {
+            executable,
+            error_message,
+        } => launch_gui_or_cmd(&executable, error_message),
+        LaunchAction::CliInTerminal { executable, title } => {
+            launch_cli_in_terminal(&executable, home, title)
+        }
     }
 }
 
@@ -668,6 +987,242 @@ mod tests {
         assert_eq!(
             run_cli_version(&shim, &["@anthropic-ai/claude-code"]).as_deref(),
             Some("2.1.99")
+        );
+    }
+
+    #[test]
+    fn msix_launch_arg_maps_claude_and_codex_families() {
+        assert_eq!(
+            msix_launch_arg("Claude_pzs8sxrjxfjjc", Client::Claude).as_deref(),
+            Some(r"shell:AppsFolder\Claude_pzs8sxrjxfjjc!Claude")
+        );
+        assert_eq!(
+            msix_launch_arg("OpenAI.Codex_2p2nqsd0c76g0", Client::Codex).as_deref(),
+            Some(r"shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!App")
+        );
+        assert_eq!(msix_launch_arg("any", Client::ClaudeCode), None);
+        assert_eq!(msix_launch_arg("any", Client::Cursor), None);
+        assert_eq!(msix_launch_arg("any", Client::OpenCode), None);
+    }
+
+    #[test]
+    fn select_msix_family_respects_priority_and_claude_min_version() {
+        let codex_families = known_families(Client::Codex);
+        assert_eq!(
+            select_msix_family(
+                Client::Codex,
+                codex_families,
+                &[vec![(26, 1218, 14179, 0)], vec![(26, 1218, 50000, 0)]],
+            ),
+            Some("OpenAI.Codex_2p2nqsd0c76g0")
+        );
+        assert_eq!(
+            select_msix_family(
+                Client::Codex,
+                codex_families,
+                &[vec![], vec![(1, 2026, 300, 0)]],
+            ),
+            Some("OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0")
+        );
+
+        let claude_families = known_families(Client::Claude);
+        assert_eq!(
+            select_msix_family(Client::Claude, claude_families, &[vec![(4, 16335, 9, 9)]]),
+            None
+        );
+        assert_eq!(
+            select_msix_family(Client::Claude, claude_families, &[vec![(20, 3155, 2, 0)]]),
+            Some("Claude_pzs8sxrjxfjjc")
+        );
+    }
+
+    #[test]
+    fn cli_terminal_launch_prefers_windows_terminal_and_falls_back_to_cmd() {
+        let exe = Path::new(r"C:\Users\Alice\AppData\Roaming\npm\claude.cmd");
+        let home = Path::new(r"C:\Users\Alice");
+        let wt = Path::new(r"C:\Users\Alice\AppData\Local\Microsoft\WindowsApps\wt.exe");
+        let cmd = Path::new(r"C:\Windows\System32\cmd.exe");
+
+        let wt_plan = build_cli_terminal_launch_plan(exe, home, "Claude Code", Some(wt), cmd)
+            .expect("wt plan");
+        assert_eq!(wt_plan.program, wt);
+        assert_eq!(wt_plan.creation_flags, 0);
+        assert_eq!(
+            wt_plan.args,
+            vec![
+                std::ffi::OsString::from("-w"),
+                "0".into(),
+                "nt".into(),
+                "--title".into(),
+                "Claude Code".into(),
+                "-d".into(),
+                home.as_os_str().to_os_string(),
+                "--".into(),
+                cmd.as_os_str().to_os_string(),
+                "/D".into(),
+                "/K".into(),
+                exe.as_os_str().to_os_string(),
+            ]
+        );
+
+        let cmd_plan =
+            build_cli_terminal_launch_plan(exe, home, "Claude Code", None, cmd).expect("cmd plan");
+        assert_eq!(cmd_plan.program, cmd);
+        assert_eq!(cmd_plan.current_dir.as_deref(), Some(home));
+        assert_eq!(cmd_plan.creation_flags, CREATE_NEW_CONSOLE);
+        assert_eq!(
+            cmd_plan.args,
+            vec![
+                std::ffi::OsString::from("/D"),
+                "/K".into(),
+                exe.as_os_str().to_os_string(),
+            ]
+        );
+
+        assert!(
+            build_cli_terminal_launch_plan(
+                Path::new(r"C:\tmp\evil&calc\claude.cmd"),
+                home,
+                "Claude Code",
+                Some(wt),
+                cmd,
+            )
+            .is_err()
+        );
+        assert!(
+            build_cli_terminal_launch_plan(
+                Path::new(r"C:\tmp\claude.ps1"),
+                home,
+                "Claude Code",
+                None,
+                cmd,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn gui_or_cmd_launch_wraps_cmd_safely_and_spawns_exe_directly() {
+        let cmd = Path::new(r"C:\Windows\System32\cmd.exe");
+        let cursor_exe = Path::new(r"C:\Users\Alice\AppData\Local\Programs\cursor\Cursor.exe");
+        let direct = build_gui_or_cmd_launch_plan(cursor_exe, cmd).unwrap();
+        assert_eq!(direct.program, cursor_exe);
+        assert!(direct.args.is_empty());
+        assert_eq!(direct.creation_flags, 0);
+
+        let cursor_cmd = Path::new(r"C:\Users\Alice\AppData\Local\Programs\cursor\bin\cursor.cmd");
+        let wrapped = build_gui_or_cmd_launch_plan(cursor_cmd, cmd).unwrap();
+        assert_eq!(wrapped.program, cmd);
+        assert_eq!(wrapped.creation_flags, CREATE_NO_WINDOW);
+        assert_eq!(
+            wrapped.args,
+            vec![
+                std::ffi::OsString::from("/D"),
+                "/C".into(),
+                cursor_cmd.as_os_str().to_os_string(),
+            ]
+        );
+
+        assert!(
+            build_gui_or_cmd_launch_plan(Path::new(r"C:\tmp\a&b\cursor.cmd"), cmd).is_err()
+        );
+        assert!(build_gui_or_cmd_launch_plan(Path::new(r"C:\tmp\cursor.ps1"), cmd).is_err());
+    }
+
+    #[test]
+    fn find_claude_code_cli_detects_winget_links_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let local = dir.path().join("local");
+        let roaming = dir.path().join("roaming");
+        let winget_exe = local
+            .join("Microsoft")
+            .join("WinGet")
+            .join("Links")
+            .join("claude.exe");
+        fs::create_dir_all(winget_exe.parent().unwrap()).unwrap();
+        fs::write(&winget_exe, b"").unwrap();
+
+        assert_eq!(
+            find_claude_code_cli_in(&home, &local, &roaming, None),
+            Some(winget_exe)
+        );
+    }
+
+    #[test]
+    fn resolve_launch_action_dispatches_all_five_clients() {
+        assert_eq!(
+            resolve_launch_action(Client::Claude, Some("Claude_pzs8sxrjxfjjc"), None, None),
+            Ok(LaunchAction::Msix("Claude_pzs8sxrjxfjjc"))
+        );
+        assert_eq!(
+            resolve_launch_action(
+                Client::Codex,
+                Some("OpenAI.Codex_2p2nqsd0c76g0"),
+                None,
+                Some(PathBuf::from(r"C:\npm\codex.cmd")),
+            ),
+            Ok(LaunchAction::Msix("OpenAI.Codex_2p2nqsd0c76g0"))
+        );
+        assert_eq!(
+            resolve_launch_action(
+                Client::Codex,
+                None,
+                None,
+                Some(PathBuf::from(r"C:\npm\codex.cmd")),
+            ),
+            Ok(LaunchAction::CliInTerminal {
+                executable: PathBuf::from(r"C:\npm\codex.cmd"),
+                title: "Codex",
+            })
+        );
+        assert_eq!(
+            resolve_launch_action(
+                Client::ClaudeCode,
+                None,
+                None,
+                Some(PathBuf::from(r"C:\WinGet\Links\claude.exe")),
+            ),
+            Ok(LaunchAction::CliInTerminal {
+                executable: PathBuf::from(r"C:\WinGet\Links\claude.exe"),
+                title: "Claude Code",
+            })
+        );
+        assert_eq!(
+            resolve_launch_action(
+                Client::Cursor,
+                None,
+                Some(PathBuf::from(r"C:\Cursor\Cursor.exe")),
+                None,
+            ),
+            Ok(LaunchAction::GuiOrCmd {
+                executable: PathBuf::from(r"C:\Cursor\Cursor.exe"),
+                error_message: "无法启动 Cursor IDE",
+            })
+        );
+        assert_eq!(
+            resolve_launch_action(
+                Client::OpenCode,
+                None,
+                Some(PathBuf::from(r"C:\OpenCode\OpenCode.exe")),
+                Some(PathBuf::from(r"C:\npm\opencode.cmd")),
+            ),
+            Ok(LaunchAction::GuiOrCmd {
+                executable: PathBuf::from(r"C:\OpenCode\OpenCode.exe"),
+                error_message: "无法启动 OpenCode 桌面端",
+            })
+        );
+        assert_eq!(
+            resolve_launch_action(
+                Client::OpenCode,
+                None,
+                None,
+                Some(PathBuf::from(r"C:\npm\opencode.cmd")),
+            ),
+            Ok(LaunchAction::CliInTerminal {
+                executable: PathBuf::from(r"C:\npm\opencode.cmd"),
+                title: "OpenCode",
+            })
         );
     }
 }

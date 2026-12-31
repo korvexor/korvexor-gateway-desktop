@@ -572,10 +572,8 @@ impl StateStore {
             })
             .map_err(|_| "无法读取下载历史")?;
         let mut out = Vec::new();
-        for row in rows {
-            if let Ok(entry) = row {
-                out.push(entry);
-            }
+        for entry in rows.flatten() {
+            out.push(entry);
         }
         Ok(out)
     }
@@ -676,10 +674,8 @@ impl StateStore {
             })
             .map_err(|_| "无法读取诊断事件")?;
         let mut out = Vec::new();
-        for row in rows {
-            if let Ok(item) = row {
-                out.push(item);
-            }
+        for item in rows.flatten() {
+            out.push(item);
         }
         out.reverse();
         Ok(out)

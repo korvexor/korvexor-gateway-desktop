@@ -42,7 +42,7 @@ try {
         throw 'Unable to determine korvexor-gateway-desktop version from Cargo metadata.'
     }
     $version = $packageMeta.version
-    $application = Join-Path $targetDirectory 'release/korvexor-gateway-desktop.exe'
+    $application = Join-Path $targetDirectory 'release/korvexor-gateway.exe'
     $output = Join-Path $targetDirectory 'windows-msi'
     if ($LocalBuild) { $output = Join-Path $output 'local' }
     New-Item -ItemType Directory -Force -Path $output | Out-Null
@@ -76,9 +76,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'WiX compilation failed.' }
     & (Join-Path $wix 'candle.exe') -nologo -arch x64 -out $uiObject $ui
     if ($LASTEXITCODE -ne 0) { throw 'WiX wizard compilation failed.' }
-    # ICE57 treats the standard shell folders as per-user. The package requires ALLUSERS=1,
-    # which sends both those folders and the HKMU shortcut key path to their machine locations.
-    & (Join-Path $wix 'light.exe') -nologo -sice:ICE57 -ext (Join-Path $wix 'WixUIExtension.dll') -loc (Join-Path $windowsSources 'gateway-desktop-en-us.wxl') -cultures:en-us -out $package $object $uiObject
+    # ICE43 and ICE57 treat standard shell folders and non-advertised shortcut KeyPaths as
+    # per-user. This package enforces ALLUSERS=1 (per-machine), redirecting DesktopFolder and
+    # ProgramMenuFolder to their machine locations alongside HKLM shortcut KeyPaths.
+    & (Join-Path $wix 'light.exe') -nologo -sice:ICE43 -sice:ICE57 -ext (Join-Path $wix 'WixUIExtension.dll') -loc (Join-Path $windowsSources 'gateway-desktop-en-us.wxl') -cultures:en-us -out $package $object $uiObject
     if ($LASTEXITCODE -ne 0) { throw 'WiX packaging failed.' }
 
     $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $package).Hash.ToLowerInvariant()

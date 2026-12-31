@@ -11,11 +11,13 @@ use toml_edit::{DocumentMut, Item, Table, TableLike, Value, value};
 const PROVIDER: &str = "korvexor";
 const CONFIG: &str = "config.toml";
 const JOURNAL: &str = ".korvexor-desktop.json";
+const MODELS_CACHE: &str = "models_cache.json";
 const PROVIDER_NAME: &str = "Korvexor";
 const WIRE_API: &str = "responses";
 const CATALOG_URL: &str = "model_catalog_url";
 const CATALOG_JSON: &str = "model_catalog_json";
 const HELPER_ARGS: [&str; 2] = ["--credential", "codex"];
+const HELPER_TIMEOUT_MS: i64 = 10_000;
 
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 struct Provider {
@@ -101,6 +103,16 @@ pub(crate) fn apply_codex_with_catalog(
     catalog_available: bool,
 ) -> Result<(), String> {
     let _lock = lock(dir)?;
+    apply_codex_locked(dir, root, model, helper, catalog_available)
+}
+
+fn apply_codex_locked(
+    dir: &Path,
+    root: &str,
+    model: &str,
+    helper: &Path,
+    catalog_available: bool,
+) -> Result<(), String> {
     let config = checked_path(dir, CONFIG)?;
     let journal_path = checked_path(dir, JOURNAL)?;
     let source = read(&config)?;
@@ -201,7 +213,138 @@ pub(crate) fn apply_codex_with_catalog(
         journal.applied = requested;
         write_journal(&journal_path, &journal)?;
     }
+    clear_models_cache(dir);
     Ok(())
+}
+
+pub(crate) fn is_same_dir_legacy_helper_rename(
+    previous_helper: &str,
+    current_helper: &Path,
+) -> bool {
+    let prev = Path::new(previous_helper);
+    let (Some(prev_dir), Some(next_dir)) = (prev.parent(), current_helper.parent()) else {
+        return false;
+    };
+    let (Some(prev_name), Some(next_name)) = (
+        prev.file_name().and_then(|n| n.to_str()),
+        current_helper.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return false;
+    };
+    let same_dir = if prev_dir == next_dir {
+        true
+    } else if cfg!(windows) {
+        let norm = |p: &Path| {
+            p.to_string_lossy()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase()
+        };
+        let a = norm(prev_dir);
+        let b = norm(next_dir);
+        !a.is_empty() && a == b
+    } else {
+        false
+    };
+    if !same_dir {
+        return false;
+    }
+    (prev_name.eq_ignore_ascii_case("korvexor-gateway-desktop.exe")
+        && next_name.eq_ignore_ascii_case("korvexor-gateway.exe"))
+        || (prev_name == "korvexor-gateway-desktop" && next_name == "korvexor-gateway")
+}
+
+pub(crate) fn codex_needs_catalog_reconcile(dir: &Path) -> Result<bool, String> {
+    if !dir.try_exists().map_err(|_| "无法读取 Codex 配置目录")? {
+        return Ok(false);
+    }
+    let journal_path = checked_path(dir, JOURNAL)?;
+    let Some(journal) = read_journal(&journal_path)? else {
+        return Ok(false);
+    };
+    if journal.pending.is_some() || journal.pending_model.is_some() {
+        return Ok(false);
+    }
+    if journal.applied.model != AUTO_MODEL {
+        return Ok(false);
+    }
+    let config = checked_path(dir, CONFIG)?;
+    let source = read(&config)?;
+    let doc = parse(source.as_deref())?;
+    if !matches_applied(&doc, &journal.applied) {
+        return Ok(false);
+    }
+    let Some(provider) = configured_provider(&doc)? else {
+        return Ok(false);
+    };
+    Ok(provider.get(CATALOG_URL).is_none())
+}
+
+pub(crate) fn reconcile_codex_managed_config(
+    dir: &Path,
+    root: &str,
+    current_helper: &Path,
+    catalog_available: bool,
+) -> Result<bool, String> {
+    if !dir.try_exists().map_err(|_| "无法读取 Codex 配置目录")? {
+        return Ok(false);
+    }
+    let _lock = lock(dir)?;
+    let journal_path = checked_path(dir, JOURNAL)?;
+    let Some(journal) = read_journal(&journal_path)? else {
+        return Ok(false);
+    };
+    if journal.pending.is_some() || journal.pending_model.is_some() {
+        return Ok(false);
+    }
+    let config = checked_path(dir, CONFIG)?;
+    let source = read(&config)?;
+    let doc = parse(source.as_deref())?;
+    if !matches_applied(&doc, &journal.applied) {
+        return Ok(false);
+    }
+    let Some(provider) = configured_provider(&doc)? else {
+        return Ok(false);
+    };
+    let needs_helper_migration =
+        is_same_dir_legacy_helper_rename(&journal.applied.helper, current_helper);
+    let needs_requires_openai_auth = provider
+        .get("requires_openai_auth")
+        .and_then(Item::as_bool)
+        != Some(false);
+    let needs_catalog_url = catalog_available
+        && journal.applied.model == AUTO_MODEL
+        && provider.get(CATALOG_URL).is_none();
+    let needs_timeout = provider
+        .get("auth")
+        .and_then(Item::as_table_like)
+        .is_some_and(|auth| auth.get("timeout_ms").is_none());
+    if !needs_helper_migration
+        && !needs_requires_openai_auth
+        && !needs_catalog_url
+        && !needs_timeout
+    {
+        return Ok(false);
+    }
+    let target_helper = if needs_helper_migration {
+        current_helper
+    } else {
+        Path::new(&journal.applied.helper)
+    };
+    apply_codex_locked(
+        dir,
+        root,
+        &journal.applied.model,
+        target_helper,
+        catalog_available,
+    )?;
+    Ok(true)
+}
+
+fn clear_models_cache(dir: &Path) {
+    if let Ok(path) = checked_path(dir, MODELS_CACHE) {
+        let _ = durable_remove(&path);
+    }
 }
 
 fn merge_codex_configuration(doc: &mut DocumentMut, requested: &Provider) -> Result<(), String> {
@@ -240,12 +383,21 @@ fn merge_codex_configuration(doc: &mut DocumentMut, requested: &Provider) -> Res
     }) {
         return Err("Codex auth.args 必须是字符串数组".into());
     }
+    if auth
+        .get("timeout_ms")
+        .is_some_and(|item| item.as_integer().is_none())
+    {
+        return Err("Codex auth.timeout_ms 必须是整数".into());
+    }
     set_value(auth, "command", Value::from(&requested.helper));
     set_value(
         auth,
         "args",
         Value::Array(HELPER_ARGS.into_iter().collect()),
     );
+    if !auth.contains_key("timeout_ms") {
+        auth.insert("timeout_ms", value(HELPER_TIMEOUT_MS));
+    }
     set_value(doc.as_table_mut(), "model", Value::from(&requested.model));
     set_value(doc.as_table_mut(), "model_provider", Value::from(PROVIDER));
     if requested.clears_catalog_json {
@@ -294,6 +446,7 @@ pub fn restore_codex(dir: &Path) -> Result<(), String> {
     let restored = doc.to_string();
     let keep_file = source.is_some() && (journal.had_file || !restored.trim().is_empty());
     write_codex_config(&config, &source, keep_file.then_some(restored.as_str()))?;
+    clear_models_cache(dir);
     durable_remove(&journal_path)
 }
 
@@ -313,7 +466,7 @@ fn restore_managed_provider(
     if let Some(auth) = provider.get("auth") {
         if !auth
             .as_table_like()
-            .is_some_and(|auth| auth.len() == 2 && matches_helper(auth, applied))
+            .is_some_and(|auth| matches_managed_auth(auth, applied))
         {
             return Err("Codex 的凭据助手设置已被修改，当前内容已保留".into());
         }
@@ -498,6 +651,20 @@ fn matches_helper(auth: &dyn TableLike, expected: &Provider) -> bool {
                 args.len() == HELPER_ARGS.len()
                     && args.iter().map(Value::as_str).eq(HELPER_ARGS.map(Some))
             })
+}
+
+fn matches_managed_auth(auth: &dyn TableLike, expected: &Provider) -> bool {
+    if !matches_helper(auth, expected) {
+        return false;
+    }
+    match auth.len() {
+        2 => true,
+        3 => auth
+            .get("timeout_ms")
+            .and_then(Item::as_integer)
+            .is_some_and(|ms| ms == HELPER_TIMEOUT_MS),
+        _ => false,
+    }
 }
 
 fn binding_digest(doc: &DocumentMut) -> Result<[u8; 32], String> {
@@ -829,7 +996,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join(CONFIG);
         let journal_path = dir.path().join(JOURNAL);
-        let helper = dir.path().join("korvexor-gateway-desktop.exe");
+        let helper = dir.path().join("korvexor-gateway.exe");
         let original = concat!(
             "model_provider = \"custom\"\n",
             "model = \"MiniMax-M3\"\n",
@@ -1002,9 +1169,143 @@ mod tests {
             doc["model_providers"]["korvexor"]["requires_openai_auth"].as_bool(),
             Some(false)
         );
+        assert_eq!(
+            doc["model_providers"]["korvexor"]["auth"]["timeout_ms"].as_integer(),
+            Some(HELPER_TIMEOUT_MS)
+        );
         assert!(codex_is_configured(dir.path()).unwrap());
 
         restore_codex(dir.path()).unwrap();
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn apply_and_restore_clear_stale_models_cache_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join(MODELS_CACHE);
+        let helper = dir.path().join("korvexor-gateway.exe");
+
+        fs::write(&cache, r#"{"models":[{"slug":"gpt-6-luna"}]}"#).unwrap();
+        apply_codex_with_catalog(
+            dir.path(),
+            "https://api.korvexor.cn",
+            AUTO_MODEL,
+            &helper,
+            true,
+        )
+        .unwrap();
+        assert!(
+            !cache.exists(),
+            "apply_codex_with_catalog must delete stale models_cache.json"
+        );
+
+        fs::write(&cache, r#"{"models":[{"slug":"korvexor/auto"}]}"#).unwrap();
+        restore_codex(dir.path()).unwrap();
+        assert!(
+            !cache.exists(),
+            "restore_codex must delete stale models_cache.json"
+        );
+    }
+
+    #[test]
+    fn reconcile_migrates_legacy_exe_adds_missing_fields_and_clears_models_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let install_dir = dir.path().join("install");
+        fs::create_dir_all(&install_dir).unwrap();
+        let old_helper = install_dir.join("korvexor-gateway-desktop.exe");
+        let new_helper = install_dir.join("korvexor-gateway.exe");
+        let file = dir.path().join(CONFIG);
+        let journal_path = dir.path().join(JOURNAL);
+        let cache = dir.path().join(MODELS_CACHE);
+
+        // Simulate a v0.6.0-era config missing requires_openai_auth, model_catalog_url, and timeout_ms,
+        // still pointing to korvexor-gateway-desktop.exe, with a stale models_cache.json.
+        let legacy_config = format!(
+            "model_provider = \"korvexor\"\nmodel = \"korvexor/auto\"\n\n[model_providers.korvexor]\nname = \"Korvexor\"\nbase_url = \"https://api.korvexor.cn/v1\"\nwire_api = \"responses\"\n\n[model_providers.korvexor.auth]\ncommand = \"{}\"\nargs = [\"--credential\", \"codex\"]\n",
+            old_helper.to_str().unwrap().replace('\\', "\\\\")
+        );
+        fs::write(&file, &legacy_config).unwrap();
+        let legacy_journal = serde_json::json!({
+            "original_model": " \"gpt-5\"",
+            "original_provider": null,
+            "had_file": true,
+            "had_providers": false,
+            "applied": {
+                "base_url": "https://api.korvexor.cn/v1",
+                "model": "korvexor/auto",
+                "helper": old_helper.to_str().unwrap()
+            }
+        });
+        fs::write(&journal_path, legacy_journal.to_string()).unwrap();
+        fs::write(&cache, r#"{"models":[{"slug":"gpt-5.6-luna"}]}"#).unwrap();
+
+        assert!(codex_needs_catalog_reconcile(dir.path()).unwrap());
+        assert!(
+            reconcile_codex_managed_config(
+                dir.path(),
+                "https://api.korvexor.cn",
+                &new_helper,
+                true,
+            )
+            .unwrap()
+        );
+        assert!(!cache.exists());
+        assert!(!codex_needs_catalog_reconcile(dir.path()).unwrap());
+
+        let doc = parse(Some(&fs::read_to_string(&file).unwrap())).unwrap();
+        assert_eq!(
+            doc["model_providers"]["korvexor"]["requires_openai_auth"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            doc["model_providers"]["korvexor"][CATALOG_URL].as_str(),
+            Some("https://api.korvexor.cn/v1/codex-models")
+        );
+        assert_eq!(
+            doc["model_providers"]["korvexor"]["auth"]["command"].as_str(),
+            new_helper.to_str()
+        );
+        assert_eq!(
+            doc["model_providers"]["korvexor"]["auth"]["timeout_ms"].as_integer(),
+            Some(HELPER_TIMEOUT_MS)
+        );
+
+        // Second reconciliation is a no-op.
+        assert!(
+            !reconcile_codex_managed_config(
+                dir.path(),
+                "https://api.korvexor.cn",
+                &new_helper,
+                true,
+            )
+            .unwrap()
+        );
+
+        // Restoring recovers original model and removes managed provider cleanly.
+        restore_codex(dir.path()).unwrap();
+        let restored = parse(Some(&fs::read_to_string(&file).unwrap())).unwrap();
+        assert_eq!(restored["model"].as_str(), Some("gpt-5"));
+        assert!(restored.get("model_provider").is_none());
+        assert!(restored.get("model_providers").is_none());
+    }
+
+    #[test]
+    fn same_dir_legacy_helper_rename_rejects_different_directory_and_other_names() {
+        assert!(is_same_dir_legacy_helper_rename(
+            r"D:\Program Files\Korvexor Gateway\korvexor-gateway-desktop.exe",
+            Path::new(r"D:\Program Files\Korvexor Gateway\korvexor-gateway.exe")
+        ));
+        assert!(is_same_dir_legacy_helper_rename(
+            "/Applications/Korvexor Gateway.app/Contents/MacOS/korvexor-gateway-desktop",
+            Path::new("/Applications/Korvexor Gateway.app/Contents/MacOS/korvexor-gateway")
+        ));
+        assert!(!is_same_dir_legacy_helper_rename(
+            r"D:\Program Files\Korvexor Gateway\korvexor-gateway-desktop.exe",
+            Path::new(r"C:\Other\korvexor-gateway.exe")
+        ));
+        assert!(!is_same_dir_legacy_helper_rename(
+            r"D:\Program Files\Korvexor Gateway\custom.exe",
+            Path::new(r"D:\Program Files\Korvexor Gateway\korvexor-gateway.exe")
+        ));
     }
 }

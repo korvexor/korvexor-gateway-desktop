@@ -83,28 +83,41 @@
         </Directory>
       </Directory>
       <Directory Id="DesktopFolder" />
-      <Directory Id="ProgramMenuFolder" />
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ApplicationProgramsFolder" Name="Korvexor Gateway" />
+      </Directory>
       <Directory Id="System64Folder" />
     </Directory>
 
     <DirectoryRef Id="INSTALLDIR">
       <Component Id="ApplicationFiles" Guid="26A9ACB9-D957-4C79-8CCD-35F36D562B75" Win64="yes">
-        <File Id="GatewayDesktopExe" Name="korvexor-gateway-desktop.exe" Source="$(var.ApplicationExe)" KeyPath="yes" />
+        <File Id="GatewayDesktopExe" Name="korvexor-gateway.exe" Source="$(var.ApplicationExe)" KeyPath="yes" />
         <RemoveFolder Id="RemoveApplicationFolder" On="uninstall" />
       </Component>
       <Component Id="BuildInformation" Guid="A4B45BCA-9EE4-4533-86DB-ED4D94F9CE33" Win64="yes">
         <File Id="BuildInformationFile" Name="build-info.json" Source="$(var.BuildInformation)" KeyPath="yes" />
       </Component>
-      <Component Id="ApplicationShortcuts" Guid="810706F4-4ADA-4814-B42A-087E90AE814B" Win64="yes">
-        <RegistryValue Root="HKMU" Key="Software\Korvexor\GatewayDesktop\Shortcuts"
-                       Name="Installed" Value="1" Type="integer" KeyPath="yes" />
+      <Component Id="DesktopShortcut" Guid="C3F2D6B8-4E19-4F31-9B7A-18D4E6C5A210" Win64="yes">
+        <RegistryValue Root="HKLM" Key="Software\Korvexor\GatewayDesktop\Shortcuts"
+                       Name="DesktopInstalled" Value="1" Type="integer" KeyPath="yes" />
         <Shortcut Id="GatewayDesktopShortcut" Name="Korvexor Gateway"
                   Directory="DesktopFolder" Target="[#GatewayDesktopExe]" WorkingDirectory="INSTALLDIR" Icon="GatewayIcon" />
+      </Component>
+      <Component Id="StartMenuShortcut" Guid="9E7B42A1-6C08-4D53-A4F2-7B3E91D0C845" Win64="yes">
+        <RegistryValue Root="HKLM" Key="Software\Korvexor\GatewayDesktop\Shortcuts"
+                       Name="StartMenuInstalled" Value="1" Type="integer" KeyPath="yes" />
         <Shortcut Id="GatewayStartMenuShortcut" Name="Korvexor Gateway"
-                  Directory="ProgramMenuFolder" Target="[#GatewayDesktopExe]" WorkingDirectory="INSTALLDIR" Icon="GatewayIcon" />
+                  Directory="ApplicationProgramsFolder" Target="[#GatewayDesktopExe]" WorkingDirectory="INSTALLDIR" Icon="GatewayIcon">
+          <ShortcutProperty Key="System.AppUserModel.ID" Value="Korvexor.Gateway" />
+        </Shortcut>
         <Shortcut Id="GatewayUninstallShortcut" Name="Uninstall Korvexor Gateway"
-                  Directory="ProgramMenuFolder" Target="[System64Folder]msiexec.exe"
-                  Arguments="/x [ProductCode] /qf" Icon="GatewayIcon" />
+                  Directory="ApplicationProgramsFolder" Target="[System64Folder]msiexec.exe"
+                  Arguments="/x [ProductCode] /qf" Icon="GatewayIcon">
+          <ShortcutProperty Key="System.AppUserModel.NoStartPage" Value="1" />
+          <ShortcutProperty Key="System.AppUserModel.ExcludeFromShowInNewInstall" Value="1" />
+          <ShortcutProperty Key="System.AppUserModel.PreventPinning" Value="1" />
+        </Shortcut>
+        <RemoveFolder Id="RemoveStartMenuFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
       </Component>
       <Component Id="MachineInstallation" Guid="3A0BFD38-37D8-4E05-BA40-B41049654BC4" Win64="yes">
         <RegistryValue Root="HKLM" Key="Software\Korvexor\GatewayDesktop\Installer"
@@ -133,7 +146,8 @@
     </DirectoryRef>
     <Feature Id="GatewayDesktop" Title="Korvexor Gateway" Level="1">
       <ComponentRef Id="ApplicationFiles" />
-      <ComponentRef Id="ApplicationShortcuts" />
+      <ComponentRef Id="DesktopShortcut" />
+      <ComponentRef Id="StartMenuShortcut" />
       <ComponentRef Id="MachineInstallation" />
       <ComponentRef Id="BuildInformation" />
       <ComponentRef Id="ApplicationIcon" />

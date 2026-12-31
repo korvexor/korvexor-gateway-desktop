@@ -256,7 +256,10 @@ fn bundled_executable() -> Option<std::path::PathBuf> {
 fn bundled_executable() -> Option<std::path::PathBuf> {
     let executable = std::env::current_exe().ok()?;
     let resolved = executable.canonicalize().ok()?;
-    if resolved.file_name()? != "korvexor-gateway-desktop.exe" {
+    if !resolved
+        .file_name()?
+        .eq_ignore_ascii_case("korvexor-gateway.exe")
+    {
         return None;
     }
     let directory = resolved.parent()?;

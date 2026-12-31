@@ -67,14 +67,57 @@ struct PolicyRecord {
     previous: Option<Values>,
 }
 
-fn known_upgrade(previous: &Values, desired: &Values) -> bool {
-    let Some(helper) = desired.get(HELPER) else {
+fn same_directory_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let norm = |p: &Path| {
+        p.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
+    let na = norm(a);
+    let nb = norm(b);
+    !na.is_empty() && na == nb
+}
+
+fn is_same_dir_legacy_helper_rename(previous_helper: &str, desired_helper: &str) -> bool {
+    let prev = Path::new(previous_helper);
+    let next = Path::new(desired_helper);
+    let (Some(prev_dir), Some(next_dir)) = (prev.parent(), next.parent()) else {
         return false;
     };
-    if desired != &claude_policy_values(GATEWAY_ROOT, Path::new(helper)) {
+    let (Some(prev_name), Some(next_name)) = (
+        prev.file_name().and_then(|n| n.to_str()),
+        next.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return false;
+    };
+    same_directory_path(prev_dir, next_dir)
+        && prev_name.eq_ignore_ascii_case("korvexor-gateway-desktop.exe")
+        && next_name.eq_ignore_ascii_case("korvexor-gateway.exe")
+}
+
+fn known_upgrade(previous: &Values, desired: &Values) -> bool {
+    let Some(desired_helper) = desired.get(HELPER) else {
+        return false;
+    };
+    if desired != &claude_policy_values(GATEWAY_ROOT, Path::new(desired_helper)) {
         return false;
     }
-    let mut legacy = desired.clone();
+    let Some(previous_helper) = previous.get(HELPER) else {
+        return false;
+    };
+    let is_rename = is_same_dir_legacy_helper_rename(previous_helper, desired_helper);
+    if previous_helper != desired_helper && !is_rename {
+        return false;
+    }
+    let base = claude_policy_values(GATEWAY_ROOT, Path::new(previous_helper));
+    if is_rename && previous == &base {
+        return true;
+    }
+    let mut legacy = base;
     legacy.remove(MODELS);
     if previous == &legacy {
         return true;
@@ -217,6 +260,7 @@ pub(super) fn credential_referenced(helper: &Path) -> Result<bool, String> {
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or("凭据助手路径无法编码")?;
+    let is_renamed_exe = filename.eq_ignore_ascii_case("korvexor-gateway.exe");
     for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
         let Some(key) = registry_view(&RegKey::predef(hive))? else {
             continue;
@@ -226,13 +270,38 @@ pub(super) fn credential_referenced(helper: &Path) -> Result<bool, String> {
                 Path::new(&path)
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.eq_ignore_ascii_case(filename))
+                    .is_some_and(|name| {
+                        name.eq_ignore_ascii_case(filename)
+                            || (is_renamed_exe
+                                && name.eq_ignore_ascii_case("korvexor-gateway-desktop.exe"))
+                    })
             }) {
                 return Ok(true);
             }
         }
     }
     Ok(false)
+}
+
+pub(super) fn reconcile_helper_rename(data: &Path, helper: &Path) -> Result<bool, String> {
+    let path = record_path(data)?;
+    let Some(existing) = recorded_policy(&path)? else {
+        return Ok(false);
+    };
+    if existing.previous.is_some() {
+        return Ok(false);
+    }
+    let Some(desired_helper) = helper.to_str() else {
+        return Ok(false);
+    };
+    let Some(previous_helper) = existing.desired.get(HELPER) else {
+        return Ok(false);
+    };
+    if !is_same_dir_legacy_helper_rename(previous_helper, desired_helper) {
+        return Ok(false);
+    }
+    apply(data, helper)?;
+    Ok(true)
 }
 
 pub(super) fn apply(data: &Path, helper: &Path) -> Result<(), String> {
@@ -536,5 +605,47 @@ mod tests {
         )
         .unwrap();
         assert!(recorded_policy(&path).unwrap().is_some());
+    }
+
+    #[test]
+    fn known_upgrade_allows_same_dir_binary_rename_and_rejects_relocation() {
+        let old_same_dir = claude_policy_values(
+            GATEWAY_ROOT,
+            Path::new(r"C:\Program Files\Korvexor Gateway\korvexor-gateway-desktop.exe"),
+        );
+        let new_same_dir = claude_policy_values(
+            GATEWAY_ROOT,
+            Path::new(r"C:\Program Files\Korvexor Gateway\korvexor-gateway.exe"),
+        );
+        assert!(known_upgrade(&old_same_dir, &new_same_dir));
+
+        let mut old_without_models = old_same_dir.clone();
+        old_without_models.remove(MODELS);
+        assert!(known_upgrade(&old_without_models, &new_same_dir));
+
+        let mut old_legacy_auto = old_same_dir.clone();
+        old_legacy_auto.insert(
+            MODELS.into(),
+            serde_json::json!([
+                {"name": "korvexor/auto", "labelOverride": "Korvexor Auto"}
+            ])
+            .to_string(),
+        );
+        assert!(known_upgrade(&old_legacy_auto, &new_same_dir));
+
+        // Different directory must be rejected even with the old/new filenames.
+        let other_dir = claude_policy_values(
+            GATEWAY_ROOT,
+            Path::new(r"D:\Other\Korvexor Gateway\korvexor-gateway.exe"),
+        );
+        assert!(!known_upgrade(&old_same_dir, &other_dir));
+
+        // Reverse rename or arbitrary helper rename must be rejected.
+        assert!(!known_upgrade(&new_same_dir, &old_same_dir));
+        let arbitrary = claude_policy_values(
+            GATEWAY_ROOT,
+            Path::new(r"C:\Program Files\Korvexor Gateway\other.exe"),
+        );
+        assert!(!known_upgrade(&old_same_dir, &arbitrary));
     }
 }

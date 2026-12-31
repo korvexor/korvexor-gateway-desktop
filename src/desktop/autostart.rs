@@ -188,12 +188,11 @@ mod imp {
             }
             Ok(query(executable))
         } else {
-            if let Ok(run) = hkcu.open_subkey_with_flags(WINDOWS_RUN_KEY, KEY_WRITE) {
-                if let Err(err) = run.delete_value(WINDOWS_RUN_VALUE_NAME)
-                    && err.kind() != ErrorKind::NotFound
-                {
-                    return Err("无法移除 Windows 开机启动注册表项".into());
-                }
+            if let Ok(run) = hkcu.open_subkey_with_flags(WINDOWS_RUN_KEY, KEY_WRITE)
+                && let Err(err) = run.delete_value(WINDOWS_RUN_VALUE_NAME)
+                && err.kind() != ErrorKind::NotFound
+            {
+                return Err("无法移除 Windows 开机启动注册表项".into());
             }
             if let Ok(approved) =
                 hkcu.open_subkey_with_flags(WINDOWS_STARTUP_APPROVED_KEY, KEY_WRITE)
@@ -373,9 +372,9 @@ mod tests {
     #[test]
     fn windows_run_command_quotes_spaces_and_rejects_unsafe_paths() {
         #[cfg(windows)]
-        let valid = Path::new(r"C:\Program Files\Korvexor Gateway\korvexor-gateway-desktop.exe");
+        let valid = Path::new(r"C:\Program Files\Korvexor Gateway\korvexor-gateway.exe");
         #[cfg(not(windows))]
-        let valid = Path::new("/Applications/Korvexor Gateway.app/Contents/MacOS/korvexor-gateway-desktop");
+        let valid = Path::new("/Applications/Korvexor Gateway.app/Contents/MacOS/korvexor-gateway");
 
         let cmd = format_windows_run_command(valid).expect("valid absolute path");
         assert!(cmd.starts_with('"'));
@@ -415,12 +414,12 @@ mod tests {
     #[test]
     fn macos_launch_agent_plist_roundtrips() {
         let exe = Path::new(
-            "/Applications/Korvexor Gateway.app/Contents/MacOS/korvexor-gateway-desktop",
+            "/Applications/Korvexor Gateway.app/Contents/MacOS/korvexor-gateway",
         );
         let xml = build_macos_launch_agent_plist(exe).expect("plist xml");
         assert_eq!(
             parse_macos_launch_agent_executable(&xml).as_deref(),
-            Some("/Applications/Korvexor Gateway.app/Contents/MacOS/korvexor-gateway-desktop")
+            Some("/Applications/Korvexor Gateway.app/Contents/MacOS/korvexor-gateway")
         );
     }
 

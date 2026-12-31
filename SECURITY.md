@@ -6,8 +6,8 @@ Only the latest release of **Korvexor Gateway Desktop** receives security fixes.
 
 | Version | Supported |
 | ------- | --------- |
-| `0.5.x` | Yes       |
-| `< 0.5` | No        |
+| `0.6.x` | Yes       |
+| `< 0.6` | No        |
 
 ## Reporting a Vulnerability
 

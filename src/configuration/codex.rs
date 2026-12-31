@@ -1291,21 +1291,32 @@ mod tests {
 
     #[test]
     fn same_dir_legacy_helper_rename_rejects_different_directory_and_other_names() {
-        assert!(is_same_dir_legacy_helper_rename(
-            r"D:\Program Files\Korvexor Gateway\korvexor-gateway-desktop.exe",
-            Path::new(r"D:\Program Files\Korvexor Gateway\korvexor-gateway.exe")
-        ));
+        #[cfg(windows)]
+        {
+            assert!(is_same_dir_legacy_helper_rename(
+                r"D:\Program Files\Korvexor Gateway\korvexor-gateway-desktop.exe",
+                Path::new(r"D:\Program Files\Korvexor Gateway\korvexor-gateway.exe")
+            ));
+            assert!(!is_same_dir_legacy_helper_rename(
+                r"D:\Program Files\Korvexor Gateway\korvexor-gateway-desktop.exe",
+                Path::new(r"C:\Other\korvexor-gateway.exe")
+            ));
+            assert!(!is_same_dir_legacy_helper_rename(
+                r"D:\Program Files\Korvexor Gateway\custom.exe",
+                Path::new(r"D:\Program Files\Korvexor Gateway\korvexor-gateway.exe")
+            ));
+        }
         assert!(is_same_dir_legacy_helper_rename(
             "/Applications/Korvexor Gateway.app/Contents/MacOS/korvexor-gateway-desktop",
             Path::new("/Applications/Korvexor Gateway.app/Contents/MacOS/korvexor-gateway")
         ));
         assert!(!is_same_dir_legacy_helper_rename(
-            r"D:\Program Files\Korvexor Gateway\korvexor-gateway-desktop.exe",
-            Path::new(r"C:\Other\korvexor-gateway.exe")
+            "/Applications/Korvexor Gateway.app/Contents/MacOS/korvexor-gateway-desktop",
+            Path::new("/Other/korvexor-gateway")
         ));
         assert!(!is_same_dir_legacy_helper_rename(
-            r"D:\Program Files\Korvexor Gateway\custom.exe",
-            Path::new(r"D:\Program Files\Korvexor Gateway\korvexor-gateway.exe")
+            "/Applications/Korvexor Gateway.app/Contents/MacOS/custom",
+            Path::new("/Applications/Korvexor Gateway.app/Contents/MacOS/korvexor-gateway")
         ));
     }
 }

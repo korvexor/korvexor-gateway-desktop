@@ -13,7 +13,8 @@ pub(crate) use claude_desktop::claude_profile_settings;
 pub use codex::{apply_codex, codex_is_configured, restore_codex};
 pub(crate) use codex::{
     apply_codex_with_catalog, codex_configured_model, codex_credential_referenced,
-    codex_record_exists,
+    codex_needs_catalog_reconcile, codex_record_exists, is_same_dir_legacy_helper_rename,
+    reconcile_codex_managed_config,
 };
 pub use opencode::{
     apply_opencode, opencode_configured, opencode_credential_referenced, opencode_record_exists,
@@ -324,7 +325,7 @@ fn apply_windows_owner_only_dacl(file: &File) -> Result<(), String> {
 
     let dac_handle = unsafe {
         ReOpenFile(
-            file.as_raw_handle() as *mut c_void,
+            file.as_raw_handle(),
             READ_CONTROL | WRITE_DAC,
             FILE_SHARE_ALL,
             0,

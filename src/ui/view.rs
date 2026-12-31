@@ -9,23 +9,22 @@ use crate::desktop::worker::{
 };
 use crate::desktop::{Client, Desktop};
 use crate::ui::components::{
-    NavIcon, horizontal_divider, quiet_button, quiet_button_colored, sidebar_account_card,
-    sidebar_nav_item,
+    NavBadge, NavIcon, UiIcon, external_link, format_bytes, horizontal_divider, icon_button,
+    paint_progress_ring, paint_ui_icon, pill_chip, primary_button, progress_bar, quiet_button,
+    quiet_button_colored, secondary_button, sidebar_account_card, sidebar_nav_item,
 };
 use crate::ui::i18n::Locale;
 use crate::ui::model::{
     AccountPanel, AppModel, ClientNote, ClientOperation, InlineConfirm, WorkspaceRoute,
-    client_index, format_number, installer_note, resolve_account_plan_label,
+    clamped_percent, client_index, format_number, installer_note, resolve_account_plan_label,
     validate_login_inputs_localized, validate_register_inputs_localized, validate_verify_code,
 };
-use crate::ui::theme::{self, Metrics, Palette};
-use crate::ui::{
-    account_view, clients_view, diagnostics_view, installers_view, settings_view,
-};
+use crate::ui::theme::{self, Metrics, Palette, semibold_font_id, text_semibold};
+use crate::ui::{account_view, clients_view, diagnostics_view, installers_view, settings_view};
 use egui::{
-    Align, Button, CentralPanel, Color32, CornerRadius, CursorIcon, Frame, Id, Image, Label,
-    Layout, Margin, Order, PointerButton, Rect, ResizeDirection, RichText, Sense, SidePanel,
-    Stroke, TextureHandle, TopBottomPanel, ViewportCommand, vec2,
+    Align, Area, Button, CentralPanel, Color32, CornerRadius, CursorIcon, Frame, Id, Image, Key,
+    Label, Layout, Margin, Order, PointerButton, Rect, ResizeDirection, RichText, ScrollArea,
+    Sense, Shadow, SidePanel, Stroke, TextureHandle, TopBottomPanel, ViewportCommand, pos2, vec2,
 };
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
@@ -159,6 +158,8 @@ pub struct GatewayApp {
     account_epoch: u64,
     report_account_errors: bool,
     pending_auto_apply_clients: Vec<Client>,
+    update_popover_open: bool,
+    update_pill_rect: Option<Rect>,
 }
 
 impl GatewayApp {
@@ -238,6 +239,8 @@ impl GatewayApp {
             account_epoch: initial_account_epoch,
             report_account_errors: false,
             pending_auto_apply_clients: Vec::new(),
+            update_popover_open: false,
+            update_pill_rect: None,
         }
     }
 
@@ -272,7 +275,10 @@ impl GatewayApp {
             self.model.global_status = self
                 .model
                 .locale
-                .t("请等待当前操作完成", "Please wait for the current operation to finish")
+                .t(
+                    "请等待当前操作完成",
+                    "Please wait for the current operation to finish",
+                )
                 .into();
             self.model.global_status_error = true;
             return;
@@ -1014,10 +1020,11 @@ impl GatewayApp {
                 };
                 let locale = self.model.locale.code().to_owned();
                 self.model.begin_diagnostic_report_preview();
-                self.worker.dispatch(WorkerCommand::PreviewDiagnosticReport {
-                    consent_mode: consent_mode.to_owned(),
-                    locale,
-                });
+                self.worker
+                    .dispatch(WorkerCommand::PreviewDiagnosticReport {
+                        consent_mode: consent_mode.to_owned(),
+                        locale,
+                    });
             }
             UiAction::ConfirmDiagnosticReportUpload(payload_json) => {
                 if self.model.diagnostic_upload.uploading {
@@ -1081,7 +1088,9 @@ impl GatewayApp {
                         self.start_client_operation(client, ClientOperation::Restore, None);
                     }
                     InlineConfirm::Logout => self.start_logout(),
-                    InlineConfirm::InstallUpdate(version) => self.start_apply_staged_update(version),
+                    InlineConfirm::InstallUpdate(version) => {
+                        self.start_apply_staged_update(version)
+                    }
                 }
             }
 
@@ -1097,13 +1106,9 @@ impl GatewayApp {
                 self.clipboard_clear_deadline =
                     Some(Instant::now() + Duration::from_secs(CLIPBOARD_SECRET_TTL_SECS));
                 self.model.global_status = if self.model.locale.is_en() {
-                    format!(
-                        "API key copied; clipboard will clear in {CLIPBOARD_SECRET_TTL_SECS}s"
-                    )
+                    format!("API key copied; clipboard will clear in {CLIPBOARD_SECRET_TTL_SECS}s")
                 } else {
-                    format!(
-                        "已复制 API Key，{CLIPBOARD_SECRET_TTL_SECS} 秒后将自动清空剪贴板"
-                    )
+                    format!("已复制 API Key，{CLIPBOARD_SECRET_TTL_SECS} 秒后将自动清空剪贴板")
                 };
                 self.model.global_status_error = false;
                 ctx.request_repaint_after(Duration::from_secs(1));
@@ -1285,7 +1290,8 @@ impl GatewayApp {
         self.model.account_loading = true;
         self.report_account_errors = report_errors;
         self.model.account_form.error.clear();
-        self.worker.dispatch(WorkerCommand::RefreshAccount { epoch });
+        self.worker
+            .dispatch(WorkerCommand::RefreshAccount { epoch });
         self.worker.dispatch(WorkerCommand::RefreshStatus);
     }
 
@@ -1355,9 +1361,6 @@ impl GatewayApp {
     fn render_top_bar(&mut self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
         let loc = self.model.locale;
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-        let ready_version = self.model.ready_update_version().map(str::to_owned);
-        let is_installing_update =
-            matches!(self.model.update_state, UpdateUiState::Installing { .. });
         let can_close = !self.model.busy;
         let close_tip = if self.model.settings.close_to_tray && self.tray.is_some() {
             loc.t("最小化到托盘", "Minimize to tray")
@@ -1365,6 +1368,7 @@ impl GatewayApp {
             loc.t("关闭", "Close")
         };
         let mut control_rects: Vec<Rect> = Vec::with_capacity(14);
+        self.update_pill_rect = None;
 
         let top_panel_resp = TopBottomPanel::top("top_bar")
             .exact_height(Metrics::HEADER_HEIGHT)
@@ -1382,10 +1386,7 @@ impl GatewayApp {
             .show(ctx, |ui| {
                 let bar_y = ui.min_rect().top() + Metrics::HEADER_HEIGHT;
                 ui.painter().line_segment(
-                    [
-                        egui::pos2(0.0, bar_y),
-                        egui::pos2(ctx.screen_rect().right(), bar_y),
-                    ],
+                    [pos2(0.0, bar_y), pos2(ctx.screen_rect().right(), bar_y)],
                     Stroke::new(1.0_f32, Palette::BORDER),
                 );
 
@@ -1394,43 +1395,24 @@ impl GatewayApp {
                     if let Some(tex) = &self.logo {
                         ui.add(Image::new((tex.id(), vec2(24.0, 24.0))));
                     }
-                    ui.label(
-                        RichText::new("Korvexor Gateway")
-                            .size(14.5)
-                            .strong()
-                            .color(Palette::INK),
-                    );
+                    ui.label(text_semibold("Korvexor Gateway", 14.5, Palette::INK));
 
                     // Right Controls (right-to-left)
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.spacing_mut().item_spacing.x = 6.0;
 
-                        // Close
+                        // Close (crisp vector X)
                         let close_resp = ui
                             .add_enabled_ui(can_close, |ui| {
-                                ui.scope(|ui| {
-                                    let w = &mut ui.visuals_mut().widgets;
-                                    w.inactive.weak_bg_fill = Color32::TRANSPARENT;
-                                    w.inactive.bg_fill = Color32::TRANSPARENT;
-                                    w.inactive.bg_stroke = Stroke::NONE;
-                                    w.inactive.fg_stroke = Stroke::new(1.0_f32, Palette::SLATE_600);
-                                    w.hovered.weak_bg_fill = Palette::CLOSE_HOVER;
-                                    w.hovered.bg_fill = Palette::CLOSE_HOVER;
-                                    w.hovered.bg_stroke =
-                                        Stroke::new(1.0_f32, Palette::CLOSE_HOVER);
-                                    w.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-                                    w.active.weak_bg_fill = Palette::CLOSE_HOVER;
-                                    w.active.bg_fill = Palette::CLOSE_HOVER;
-                                    w.active.bg_stroke =
-                                        Stroke::new(1.0_f32, Palette::CLOSE_HOVER);
-                                    w.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-                                    ui.add_sized(
-                                        vec2(28.0, 26.0),
-                                        Button::new(RichText::new("×").size(15.5))
-                                            .corner_radius(CornerRadius::same(6)),
-                                    )
-                                })
-                                .inner
+                                icon_button(
+                                    ui,
+                                    UiIcon::WindowClose,
+                                    vec2(28.0, 26.0),
+                                    10.0,
+                                    Palette::SLATE_600,
+                                    Palette::CLOSE_HOVER,
+                                    Color32::WHITE,
+                                )
                             })
                             .inner
                             .on_hover_text(close_tip);
@@ -1439,56 +1421,43 @@ impl GatewayApp {
                             ctx.send_viewport_cmd(ViewportCommand::Close);
                         }
 
-                        // Maximize / Restore
+                        // Maximize / Restore (crisp vector rect / dual-rect)
                         let max_tip = if is_maximized {
                             loc.t("还原", "Restore")
                         } else {
                             loc.t("最大化", "Maximize")
                         };
-                        let max_resp = ui
-                            .scope(|ui| {
-                                let w = &mut ui.visuals_mut().widgets;
-                                w.inactive.weak_bg_fill = Color32::TRANSPARENT;
-                                w.inactive.bg_fill = Color32::TRANSPARENT;
-                                w.inactive.bg_stroke = Stroke::NONE;
-                                w.inactive.fg_stroke = Stroke::new(1.0_f32, Palette::SLATE_600);
-                                w.hovered.weak_bg_fill = Palette::SURFACE_2;
-                                w.hovered.bg_fill = Palette::SURFACE_2;
-                                w.hovered.bg_stroke = Stroke::NONE;
-                                w.hovered.fg_stroke = Stroke::new(1.0_f32, Palette::INK);
-                                ui.add_sized(
-                                    vec2(28.0, 26.0),
-                                    Button::new(RichText::new("□").size(12.5))
-                                        .corner_radius(CornerRadius::same(6)),
-                                )
-                            })
-                            .inner
-                            .on_hover_text(max_tip);
+                        let max_icon = if is_maximized {
+                            UiIcon::WindowRestore
+                        } else {
+                            UiIcon::WindowMaximize
+                        };
+                        let max_resp = icon_button(
+                            ui,
+                            max_icon,
+                            vec2(28.0, 26.0),
+                            10.0,
+                            Palette::SLATE_600,
+                            Palette::SURFACE_2,
+                            Palette::INK,
+                        )
+                        .on_hover_text(max_tip);
                         control_rects.push(max_resp.rect);
                         if max_resp.clicked() {
                             ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_maximized));
                         }
 
-                        // Minimize
-                        let min_resp = ui
-                            .scope(|ui| {
-                                let w = &mut ui.visuals_mut().widgets;
-                                w.inactive.weak_bg_fill = Color32::TRANSPARENT;
-                                w.inactive.bg_fill = Color32::TRANSPARENT;
-                                w.inactive.bg_stroke = Stroke::NONE;
-                                w.inactive.fg_stroke = Stroke::new(1.0_f32, Palette::SLATE_600);
-                                w.hovered.weak_bg_fill = Palette::SURFACE_2;
-                                w.hovered.bg_fill = Palette::SURFACE_2;
-                                w.hovered.bg_stroke = Stroke::NONE;
-                                w.hovered.fg_stroke = Stroke::new(1.0_f32, Palette::INK);
-                                ui.add_sized(
-                                    vec2(28.0, 26.0),
-                                    Button::new(RichText::new("—").size(12.5))
-                                        .corner_radius(CornerRadius::same(6)),
-                                )
-                            })
-                            .inner
-                            .on_hover_text(loc.t("最小化", "Minimize"));
+                        // Minimize (crisp vector bar)
+                        let min_resp = icon_button(
+                            ui,
+                            UiIcon::WindowMinimize,
+                            vec2(28.0, 26.0),
+                            10.0,
+                            Palette::SLATE_600,
+                            Palette::SURFACE_2,
+                            Palette::INK,
+                        )
+                        .on_hover_text(loc.t("最小化", "Minimize"));
                         control_rects.push(min_resp.rect);
                         if min_resp.clicked() {
                             ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
@@ -1501,84 +1470,12 @@ impl GatewayApp {
                             Stroke::new(1.0_f32, Palette::DIVIDER),
                         );
 
-                        // Quick-Update Action Button
-                        if is_installing_update {
-                            let pill_resp = ui
-                                .add_enabled_ui(false, |ui| {
-                                    ui.scope(|ui| {
-                                        let w = &mut ui.visuals_mut().widgets;
-                                        w.noninteractive.weak_bg_fill = Palette::OK_SOLID;
-                                        w.noninteractive.bg_fill = Palette::OK_SOLID;
-                                        w.noninteractive.bg_stroke =
-                                            Stroke::new(1.0_f32, Palette::OK_SOLID_HOVER);
-                                        w.noninteractive.fg_stroke =
-                                            Stroke::new(1.0_f32, Color32::WHITE);
-                                        ui.add(
-                                            Button::new(
-                                                RichText::new(loc.t("正在安装…", "Installing…"))
-                                                    .size(11.5)
-                                                    .strong()
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .corner_radius(CornerRadius::same(6))
-                                            .min_size(vec2(0.0, 25.0)),
-                                        )
-                                    })
-                                    .inner
-                                })
-                                .inner;
+                        // Sleek Top-Right Auto-Update Pill (Available / Downloading / ReadyToInstall / Installing)
+                        if let Some(pill_resp) = self.render_top_update_pill(ui) {
                             control_rects.push(pill_resp.rect);
-                        } else if let Some(ver) = &ready_version {
-                            let update_btn_text = if loc.is_en() {
-                                format!("↑ Update v{ver}")
-                            } else {
-                                format!("↑ 更新 v{ver}")
-                            };
-                            let update_tip = if loc.is_en() {
-                                format!("v{ver} downloaded and verified. Click to install & restart.")
-                            } else {
-                                format!("v{ver} 已下载并校验完成，点击立即安装并重启")
-                            };
-                            let btn_resp = ui
-                                .add_enabled_ui(!self.model.busy, |ui| {
-                                    ui.scope(|ui| {
-                                        let w = &mut ui.visuals_mut().widgets;
-                                        w.inactive.weak_bg_fill = Palette::OK_SOLID;
-                                        w.inactive.bg_fill = Palette::OK_SOLID;
-                                        w.inactive.bg_stroke =
-                                            Stroke::new(1.0_f32, Palette::OK_SOLID_HOVER);
-                                        w.inactive.fg_stroke =
-                                            Stroke::new(1.0_f32, Color32::WHITE);
-                                        w.hovered.weak_bg_fill = Palette::OK_SOLID_HOVER;
-                                        w.hovered.bg_fill = Palette::OK_SOLID_HOVER;
-                                        w.hovered.bg_stroke =
-                                            Stroke::new(1.0_f32, Palette::OK_SOLID_ACTIVE);
-                                        w.hovered.fg_stroke =
-                                            Stroke::new(1.0_f32, Color32::WHITE);
-                                        w.active.weak_bg_fill = Palette::OK_SOLID_ACTIVE;
-                                        w.active.bg_fill = Palette::OK_SOLID_ACTIVE;
-                                        w.active.bg_stroke =
-                                            Stroke::new(1.0_f32, Palette::OK_SOLID_ACTIVE);
-                                        w.active.fg_stroke =
-                                            Stroke::new(1.0_f32, Color32::WHITE);
-                                        ui.add(
-                                            Button::new(
-                                                RichText::new(update_btn_text)
-                                                    .size(11.5)
-                                                    .strong()
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .corner_radius(CornerRadius::same(6))
-                                            .min_size(vec2(0.0, 25.0)),
-                                        )
-                                    })
-                                    .inner
-                                })
-                                .inner
-                                .on_hover_text(update_tip);
-                            control_rects.push(btn_resp.rect);
-                            if btn_resp.clicked() {
-                                self.start_apply_staged_update(ver.clone());
+                            self.update_pill_rect = Some(pill_resp.rect);
+                            if pill_resp.clicked() {
+                                self.update_popover_open = !self.update_popover_open;
                             }
                         }
 
@@ -1595,12 +1492,11 @@ impl GatewayApp {
                                 w.hovered.bg_stroke = Stroke::new(1.0_f32, Palette::ACCENT_BORDER);
                                 w.hovered.fg_stroke = Stroke::new(1.0_f32, Palette::ACCENT_INK);
                                 ui.add(
-                                    Button::new(
-                                        RichText::new(loc.short_toggle_label())
-                                            .size(11.5)
-                                            .strong()
-                                            .color(Palette::INK_SUB),
-                                    )
+                                    Button::new(text_semibold(
+                                        loc.short_toggle_label(),
+                                        12.0,
+                                        Palette::INK_SUB,
+                                    ))
                                     .corner_radius(CornerRadius::same(6))
                                     .min_size(vec2(30.0, 24.0)),
                                 )
@@ -1612,7 +1508,9 @@ impl GatewayApp {
                             actions.push(UiAction::SetLocale(loc.toggle()));
                         }
 
-                        let console_resp = quiet_button(ui, loc.t("控制台 ↗", "Console ↗"), 12.0);
+                        // Clean Styled External Link for Console
+                        let console_resp =
+                            external_link(ui, loc.t("控制台", "Console"), 12.5, true);
                         control_rects.push(console_resp.rect);
                         if console_resp.clicked() {
                             let url = self.model.console_url();
@@ -1635,14 +1533,9 @@ impl GatewayApp {
                                     w.hovered.bg_fill = bg;
                                     w.hovered.bg_stroke = Stroke::new(1.0_f32, fg);
                                     ui.add(
-                                        Button::new(
-                                            RichText::new(quota_text)
-                                                .size(11.5)
-                                                .strong()
-                                                .color(fg),
-                                        )
-                                        .corner_radius(CornerRadius::same(12))
-                                        .min_size(vec2(0.0, 24.0)),
+                                        Button::new(text_semibold(quota_text, 12.0, fg))
+                                            .corner_radius(CornerRadius::same(13))
+                                            .min_size(vec2(0.0, 25.0)),
                                     )
                                 })
                                 .inner
@@ -1685,10 +1578,527 @@ impl GatewayApp {
         }
     }
 
+    fn render_top_update_pill(&self, ui: &mut egui::Ui) -> Option<egui::Response> {
+        let loc = self.model.locale;
+        enum PillKind {
+            Available(String),
+            Downloading(Option<u8>),
+            Ready(String),
+            Installing,
+        }
+
+        let kind = match &self.model.update_state {
+            UpdateUiState::Available { update }
+                if !self.model.settings.is_version_skipped(&update.version) =>
+            {
+                PillKind::Available(update.version.clone())
+            }
+            UpdateUiState::Downloading {
+                downloaded, total, ..
+            } => {
+                let pct = total
+                    .filter(|&t| t > 0)
+                    .map(|t| clamped_percent(*downloaded, t));
+                PillKind::Downloading(pct)
+            }
+            UpdateUiState::ReadyToInstall { staged }
+                if !self.model.settings.is_version_skipped(&staged.version) =>
+            {
+                PillKind::Ready(staged.version.clone())
+            }
+            UpdateUiState::Installing { .. } => PillKind::Installing,
+            _ => return None,
+        };
+
+        let (label, bg, border, hover_border, fg, tip) = match &kind {
+            PillKind::Available(ver) => (
+                if loc.is_en() {
+                    format!("New v{ver}")
+                } else {
+                    format!("新版本 v{ver}")
+                },
+                Palette::ACCENT_SOFT,
+                Palette::ACCENT_BORDER,
+                Palette::ACCENT,
+                Palette::ACCENT_INK,
+                loc.t("点击查看更新详情", "Click to view update details"),
+            ),
+            PillKind::Downloading(pct) => (
+                match pct {
+                    Some(p) => {
+                        if loc.is_en() {
+                            format!("Downloading {p}%")
+                        } else {
+                            format!("下载中 {p}%")
+                        }
+                    }
+                    None => loc.t("下载中…", "Downloading…").to_owned(),
+                },
+                Palette::ACCENT_SOFT,
+                Palette::ACCENT_BORDER,
+                Palette::ACCENT,
+                Palette::ACCENT_INK,
+                loc.t("点击查看下载进度", "Click to view download progress"),
+            ),
+            PillKind::Ready(ver) => (
+                if loc.is_en() {
+                    format!("Update v{ver}")
+                } else {
+                    format!("更新 v{ver}")
+                },
+                Palette::OK_BG,
+                Palette::OK_BORDER,
+                Palette::OK_SOLID,
+                Palette::OK_INK,
+                loc.t(
+                    "更新已就绪，点击查看并安装",
+                    "Update ready — click to review & install",
+                ),
+            ),
+            PillKind::Installing => (
+                loc.t("正在安装", "Installing").to_owned(),
+                Palette::OK_BG,
+                Palette::OK_BORDER,
+                Palette::OK_BORDER,
+                Palette::OK_INK,
+                loc.t("正在启动更新安装程序", "Launching update installer"),
+            ),
+        };
+
+        let font = semibold_font_id(12.0);
+        let galley = ui.fonts(|f| f.layout_no_wrap(label.clone(), font.clone(), fg));
+        let lead_w = match &kind {
+            PillKind::Ready(_) => 19.0_f32, // emerald dot + vector ArrowUp
+            _ => 12.0_f32,
+        };
+        let gap = 5.0_f32;
+        let pad_x = 10.0_f32;
+        let w = pad_x + lead_w + gap + galley.size().x + pad_x;
+        let h = 26.0_f32;
+
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+        let hovered = resp.hovered();
+        let stroke_col = if hovered || self.update_popover_open {
+            hover_border
+        } else {
+            border
+        };
+
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(13),
+            bg,
+            Stroke::new(1.0_f32, stroke_col),
+            egui::StrokeKind::Inside,
+        );
+
+        let cy = rect.center().y;
+        let lead_x = rect.left() + pad_x;
+        match &kind {
+            PillKind::Available(_) => {
+                paint_ui_icon(
+                    ui.painter(),
+                    UiIcon::Download,
+                    pos2(lead_x + 5.5, cy),
+                    11.0,
+                    Palette::ACCENT,
+                );
+            }
+            PillKind::Downloading(pct) => {
+                let ratio = pct.map(|p| f32::from(p) / 100.0).unwrap_or(0.35);
+                paint_progress_ring(
+                    ui.painter(),
+                    pos2(lead_x + 5.5, cy),
+                    5.2,
+                    ratio,
+                    Palette::ACCENT_BORDER,
+                    Palette::ACCENT,
+                    1.8,
+                );
+            }
+            PillKind::Ready(_) => {
+                ui.painter()
+                    .circle_filled(pos2(lead_x + 3.0, cy), 3.0, Palette::OK_DOT);
+                paint_ui_icon(
+                    ui.painter(),
+                    UiIcon::ArrowUp,
+                    pos2(lead_x + 13.5, cy),
+                    10.5,
+                    Palette::OK_INK,
+                );
+            }
+            PillKind::Installing => {
+                paint_progress_ring(
+                    ui.painter(),
+                    pos2(lead_x + 5.5, cy),
+                    5.2,
+                    0.65,
+                    Palette::OK_BORDER,
+                    Palette::OK_SOLID,
+                    1.8,
+                );
+            }
+        }
+
+        let paint_galley = ui.fonts(|f| f.layout_no_wrap(label, font, fg));
+        ui.painter().galley(
+            pos2(lead_x + lead_w + gap, cy - paint_galley.size().y * 0.5),
+            paint_galley,
+            fg,
+        );
+
+        if hovered {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+
+        Some(resp.on_hover_text(tip))
+    }
+
+    fn render_update_popover(&mut self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
+        if !self.update_popover_open {
+            return;
+        }
+        let Some(pill_rect) = self.update_pill_rect else {
+            self.update_popover_open = false;
+            return;
+        };
+        let state = self.model.update_state.clone();
+        let valid_state = matches!(
+            &state,
+            UpdateUiState::Available { .. }
+                | UpdateUiState::Downloading { .. }
+                | UpdateUiState::ReadyToInstall { .. }
+                | UpdateUiState::Installing { .. }
+        );
+        if !valid_state {
+            self.update_popover_open = false;
+            return;
+        }
+
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.update_popover_open = false;
+            return;
+        }
+
+        let loc = self.model.locale;
+        let screen = ctx.screen_rect();
+        let pop_w = 304.0_f32.min((screen.width() - 24.0).max(260.0));
+        let pop_x = (pill_rect.right() - pop_w).clamp(
+            screen.left() + 12.0,
+            (screen.right() - pop_w - 12.0).max(12.0),
+        );
+        let pop_y = pill_rect.bottom() + 6.0;
+
+        let mut close_now = false;
+        let mut trigger_install_version: Option<String> = None;
+
+        let area_resp = Area::new(Id::new("top_update_popover"))
+            .order(Order::Foreground)
+            .fixed_pos(pos2(pop_x, pop_y))
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(Palette::CARD)
+                    .stroke(Stroke::new(1.0_f32, Palette::CARD_BORDER))
+                    .corner_radius(CornerRadius::same(Metrics::CARD_RADIUS))
+                    .inner_margin(Margin::same(16))
+                    .shadow(Shadow {
+                        offset: [0, 8],
+                        blur: 24,
+                        spread: 0,
+                        color: Color32::from_black_alpha(38),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(pop_w - 32.0);
+
+                        let (next_ver, size_bytes, notes_opt) = match &state {
+                            UpdateUiState::Available { update } => (
+                                update.version.as_str(),
+                                update.size,
+                                update.notes.as_deref(),
+                            ),
+                            UpdateUiState::Downloading {
+                                version,
+                                total,
+                                notes,
+                                ..
+                            } => (version.as_str(), *total, notes.as_deref()),
+                            UpdateUiState::ReadyToInstall { staged } => (
+                                staged.version.as_str(),
+                                Some(staged.size_bytes),
+                                staged.notes.as_deref(),
+                            ),
+                            UpdateUiState::Installing { version } => (version.as_str(), None, None),
+                            _ => ("", None, None),
+                        };
+
+                        // Header: vCurrent -> vNext + Close button
+                        ui.horizontal(|ui| {
+                            ui.label(text_semibold(
+                                format!("v{} -> v{next_ver}", self.model.app_version),
+                                14.0,
+                                Palette::INK,
+                            ));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if icon_button(
+                                    ui,
+                                    UiIcon::Close,
+                                    vec2(24.0, 24.0),
+                                    10.0,
+                                    Palette::SLATE_600,
+                                    Palette::SURFACE_2,
+                                    Palette::INK,
+                                )
+                                .clicked()
+                                {
+                                    close_now = true;
+                                }
+                            });
+                        });
+
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                            pill_chip(
+                                ui,
+                                loc.t("官方数字签名校验", "Signed & Verified"),
+                                Palette::OK_BG,
+                                Palette::OK_BORDER,
+                                Palette::OK_INK,
+                            );
+                            if let Some(sz) = size_bytes
+                                && sz > 0
+                            {
+                                pill_chip(
+                                    ui,
+                                    &format_bytes(sz),
+                                    Palette::SURFACE_2,
+                                    Palette::BORDER,
+                                    Palette::SLATE_600,
+                                );
+                            }
+                        });
+
+                        ui.add_space(8.0);
+
+                        // Scrollable changelog
+                        let changelog = notes_opt
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| {
+                                loc.t(
+                                    "包含稳定性改进与桌面体验优化。",
+                                    "Includes stability improvements and desktop refinements.",
+                                )
+                            });
+                        Frame::new()
+                            .fill(Palette::SURFACE)
+                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ScrollArea::vertical()
+                                    .id_salt("update_popover_notes")
+                                    .max_height(100.0)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(changelog)
+                                                    .size(12.0)
+                                                    .color(Palette::INK_SUB),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                            });
+
+                        // Download progress bar (if downloading)
+                        if let UpdateUiState::Downloading {
+                            downloaded, total, ..
+                        } = &state
+                        {
+                            ui.add_space(8.0);
+                            if let Some(t) = *total
+                                && t > 0
+                            {
+                                let pct = clamped_percent(*downloaded, t);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(loc.t("后台下载中", "Downloading"))
+                                            .size(12.0)
+                                            .color(Palette::ACCENT_INK),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} / {} ({pct}%)",
+                                                format_bytes(*downloaded),
+                                                format_bytes(t)
+                                            ))
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(Palette::ACCENT_INK),
+                                        );
+                                    });
+                                });
+                                ui.add_space(4.0);
+                                progress_bar(ui, pct, false);
+                            } else {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new(
+                                            loc.t("正在下载更新…", "Downloading update…"),
+                                        )
+                                        .size(12.0)
+                                        .color(Palette::ACCENT_INK),
+                                    );
+                                });
+                            }
+                        }
+
+                        ui.add_space(10.0);
+                        horizontal_divider(ui);
+                        ui.add_space(8.0);
+
+                        // Explicit Action Buttons (no surprise restart!)
+                        match &state {
+                            UpdateUiState::ReadyToInstall { staged } => {
+                                let full_w = ui.available_width();
+                                if ui
+                                    .add_enabled_ui(!self.model.busy, |ui| {
+                                        primary_button(
+                                            ui,
+                                            loc.t("立即安装并重启", "Install & Restart Now"),
+                                            Some(vec2(full_w, 32.0)),
+                                            12.5,
+                                        )
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    trigger_install_version = Some(staged.version.clone());
+                                    close_now = true;
+                                }
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    if quiet_button(ui, loc.t("稍后", "Later"), 12.0).clicked() {
+                                        close_now = true;
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui
+                                            .add_enabled_ui(!self.model.busy, |ui| {
+                                                quiet_button_colored(
+                                                    ui,
+                                                    loc.t("跳过此版本", "Skip This Version"),
+                                                    12.0,
+                                                    Palette::MUTED,
+                                                )
+                                            })
+                                            .inner
+                                            .clicked()
+                                        {
+                                            actions.push(UiAction::SkipUpdateVersion(
+                                                staged.version.clone(),
+                                            ));
+                                            close_now = true;
+                                        }
+                                    });
+                                });
+                            }
+                            UpdateUiState::Available { update } => {
+                                let full_w = ui.available_width();
+                                if ui
+                                    .add_enabled_ui(!self.model.busy, |ui| {
+                                        primary_button(
+                                            ui,
+                                            loc.t("后台下载", "Download in Background"),
+                                            Some(vec2(full_w, 32.0)),
+                                            12.5,
+                                        )
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::DownloadUpdate(update.clone()));
+                                }
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    if quiet_button(ui, loc.t("稍后", "Later"), 12.0).clicked() {
+                                        close_now = true;
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui
+                                            .add_enabled_ui(!self.model.busy, |ui| {
+                                                quiet_button_colored(
+                                                    ui,
+                                                    loc.t("跳过此版本", "Skip This Version"),
+                                                    12.0,
+                                                    Palette::MUTED,
+                                                )
+                                            })
+                                            .inner
+                                            .clicked()
+                                        {
+                                            actions.push(UiAction::SkipUpdateVersion(
+                                                update.version.clone(),
+                                            ));
+                                            close_now = true;
+                                        }
+                                    });
+                                });
+                            }
+                            UpdateUiState::Downloading { .. } => {
+                                let full_w = ui.available_width();
+                                if secondary_button(
+                                    ui,
+                                    loc.t("取消下载", "Cancel Download"),
+                                    Some(vec2(full_w, 30.0)),
+                                    12.5,
+                                )
+                                .clicked()
+                                {
+                                    actions.push(UiAction::CancelUpdateDownload);
+                                    close_now = true;
+                                }
+                            }
+                            UpdateUiState::Installing { .. } => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new(loc.t(
+                                            "正在启动更新安装程序…",
+                                            "Launching update installer…",
+                                        ))
+                                        .size(12.5)
+                                        .color(Palette::OK_INK),
+                                    );
+                                });
+                            }
+                            _ => {}
+                        }
+                    });
+            });
+
+        // Click outside popover & pill dismisses
+        let clicked_outside = ctx.input(|i| {
+            i.pointer.primary_pressed()
+                && i.pointer
+                    .interact_pos()
+                    .is_some_and(|p| !area_resp.response.rect.contains(p) && !pill_rect.contains(p))
+        });
+        if close_now || clicked_outside {
+            self.update_popover_open = false;
+        }
+        if let Some(ver) = trigger_install_version {
+            self.start_apply_staged_update(ver);
+        }
+    }
+
     fn render_sidebar(&mut self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
         let loc = self.model.locale;
-        let configured_cnt = self.model.configured_primary_count();
-        let clients_badge = format!("{configured_cnt}/4");
+        let (configured_cnt, total_cnt) = self.model.configured_counts();
         let active_dl = self.model.active_installer_download_count();
         let quota_warn = self.model.quota_needs_attention();
         let update_notice = self.model.has_unskipped_update_notice();
@@ -1712,8 +2122,8 @@ impl GatewayApp {
                 let right_x = ui.max_rect().right() + 10.0;
                 ui.painter().line_segment(
                     [
-                        egui::pos2(right_x, ui.min_rect().top() - 12.0),
-                        egui::pos2(right_x, ui.max_rect().bottom() + 12.0),
+                        pos2(right_x, ui.min_rect().top() - 12.0),
+                        pos2(right_x, ui.max_rect().bottom() + 12.0),
                     ],
                     Stroke::new(1.0_f32, Palette::BORDER),
                 );
@@ -1727,7 +2137,10 @@ impl GatewayApp {
                         NavIcon::Clients,
                         loc.t("客户端", "Clients"),
                         active_route == WorkspaceRoute::Clients,
-                        Some((&clients_badge, false)),
+                        Some(NavBadge::Progress {
+                            configured: configured_cnt,
+                            total: total_cnt,
+                        }),
                     )
                     .clicked()
                     {
@@ -1735,7 +2148,7 @@ impl GatewayApp {
                     }
 
                     let dl_badge = if active_dl > 0 {
-                        Some((loc.t("下载中", "Active"), false))
+                        Some(NavBadge::Text(loc.t("下载中", "Active"), false))
                     } else {
                         None
                     };
@@ -1768,9 +2181,9 @@ impl GatewayApp {
                     ui.add_space(6.0);
 
                     let settings_badge = if self.model.ready_update_version().is_some() {
-                        Some((loc.t("新版本", "Ready"), false))
+                        Some(NavBadge::Text(loc.t("新版本", "Ready"), false))
                     } else if update_notice {
-                        Some((loc.t("可更新", "Update"), false))
+                        Some(NavBadge::Text(loc.t("可更新", "Update"), false))
                     } else {
                         None
                     };
@@ -1808,7 +2221,8 @@ impl GatewayApp {
                             let exhausted = s.trial_exhausted
                                 || (s.trial_provisioned && s.trial_remaining_tokens == 0);
                             if exhausted {
-                                loc.t("额度已用完 · 去续期", "Quota empty · Renew").to_owned()
+                                loc.t("额度已用完 · 去续期", "Quota empty · Renew")
+                                    .to_owned()
                             } else {
                                 loc.t("待激活 · 兑换卡密", "Inactive · Redeem").to_owned()
                             }
@@ -1819,8 +2233,10 @@ impl GatewayApp {
                         (label.to_owned(), sub, init, quota_warn, tip)
                     } else {
                         (
-                            loc.t("登录 Korvexor 账号", "Sign in to Korvexor").to_owned(),
-                            loc.t("一键配置 AI 编程工具", "One-click AI tool setup").to_owned(),
+                            loc.t("登录 Korvexor 账号", "Sign in to Korvexor")
+                                .to_owned(),
+                            loc.t("一键配置 AI 编程工具", "One-click AI tool setup")
+                                .to_owned(),
                             String::new(),
                             false,
                             loc.t(
@@ -1879,7 +2295,7 @@ impl GatewayApp {
                         let ver_resp = quiet_button_colored(
                             ui,
                             &format!("v{}", self.model.app_version),
-                            11.5,
+                            12.0,
                             Palette::MUTED,
                         )
                         .on_hover_text(loc.t("前往设置查看更新", "Open Settings to check updates"));
@@ -1898,7 +2314,7 @@ impl GatewayApp {
                                 } else {
                                     loc.t("刷新", "Refresh")
                                 },
-                                11.5,
+                                12.0,
                                 Palette::ACCENT_INK,
                             )
                         })
@@ -1911,7 +2327,7 @@ impl GatewayApp {
                         actions.push(UiAction::TriggerAutoRefresh);
                     }
                     if let Some(label) = &refresh_label {
-                        ui.label(RichText::new(label).size(11.5).color(Palette::MUTED));
+                        ui.label(RichText::new(label).size(12.0).color(Palette::MUTED));
                     }
 
                     if !self.model.update_status.is_empty() {
@@ -1929,7 +2345,7 @@ impl GatewayApp {
                                 ui.add(
                                     Label::new(
                                         RichText::new(&self.model.update_status)
-                                            .size(11.5)
+                                            .size(12.0)
                                             .color(color),
                                     )
                                     .truncate(),
@@ -1951,12 +2367,11 @@ impl GatewayApp {
                                     .corner_radius(CornerRadius::same(10))
                                     .inner_margin(Margin::symmetric(7, 1))
                                     .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(loc.t("沙盒模式", "Sandbox"))
-                                                .size(11.0)
-                                                .strong()
-                                                .color(Palette::WARN_INK),
-                                        );
+                                        ui.label(text_semibold(
+                                            loc.t("沙盒模式", "Sandbox"),
+                                            12.0,
+                                            Palette::WARN_INK,
+                                        ));
                                     });
                             }
 
@@ -1969,7 +2384,7 @@ impl GatewayApp {
                                 ui.add(
                                     Label::new(
                                         RichText::new(&self.model.global_status)
-                                            .size(11.5)
+                                            .size(12.0)
                                             .color(color),
                                     )
                                     .truncate(),
@@ -1998,14 +2413,30 @@ impl GatewayApp {
         let on_bottom = pos.y >= screen.bottom() - t;
 
         let dir = match (on_left, on_right, on_top, on_bottom) {
-            (true, false, true, false) => Some((ResizeDirection::NorthWest, CursorIcon::ResizeNwSe)),
-            (false, true, true, false) => Some((ResizeDirection::NorthEast, CursorIcon::ResizeNeSw)),
-            (true, false, false, true) => Some((ResizeDirection::SouthWest, CursorIcon::ResizeNeSw)),
-            (false, true, false, true) => Some((ResizeDirection::SouthEast, CursorIcon::ResizeNwSe)),
-            (true, false, false, false) => Some((ResizeDirection::West, CursorIcon::ResizeHorizontal)),
-            (false, true, false, false) => Some((ResizeDirection::East, CursorIcon::ResizeHorizontal)),
-            (false, false, true, false) => Some((ResizeDirection::North, CursorIcon::ResizeVertical)),
-            (false, false, false, true) => Some((ResizeDirection::South, CursorIcon::ResizeVertical)),
+            (true, false, true, false) => {
+                Some((ResizeDirection::NorthWest, CursorIcon::ResizeNwSe))
+            }
+            (false, true, true, false) => {
+                Some((ResizeDirection::NorthEast, CursorIcon::ResizeNeSw))
+            }
+            (true, false, false, true) => {
+                Some((ResizeDirection::SouthWest, CursorIcon::ResizeNeSw))
+            }
+            (false, true, false, true) => {
+                Some((ResizeDirection::SouthEast, CursorIcon::ResizeNwSe))
+            }
+            (true, false, false, false) => {
+                Some((ResizeDirection::West, CursorIcon::ResizeHorizontal))
+            }
+            (false, true, false, false) => {
+                Some((ResizeDirection::East, CursorIcon::ResizeHorizontal))
+            }
+            (false, false, true, false) => {
+                Some((ResizeDirection::North, CursorIcon::ResizeVertical))
+            }
+            (false, false, false, true) => {
+                Some((ResizeDirection::South, CursorIcon::ResizeVertical))
+            }
             _ => None,
         };
 
@@ -2142,6 +2573,8 @@ impl eframe::App for GatewayApp {
         if self.model.diagnostic_upload.open {
             diagnostics_view::render_diagnostic_upload_modal(ctx, &mut self.model, &mut actions);
         }
+
+        self.render_update_popover(ctx, &mut actions);
 
         self.execute_actions(ctx, actions);
         self.handle_frameless_resize(ctx);

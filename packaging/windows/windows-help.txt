@@ -1,7 +1,7 @@
 Korvexor Gateway Desktop
 
 Program files
-  korvexor-gateway-desktop.exe   Application and credential helper
+  korvexor-gateway.exe         Application and credential helper
   build-info.json              Version, source revision and executable checksum
   resources\gateway-logo.ico  Application icon
   docs\windows-help.txt       This guide

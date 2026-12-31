@@ -2,17 +2,26 @@ use crate::configuration::{
     apply_claude_code, apply_codex_with_catalog, apply_opencode, atomic_write, checked_path,
     claude_code_configured, claude_code_credential_referenced, claude_code_record_exists,
     claude_profile, claude_profile_settings, codex_configured_model, codex_credential_referenced,
-    cursor, durable_remove, opencode_configured, opencode_credential_referenced,
-    opencode_record_exists, operation_lock, read, restore_claude_code, restore_codex,
-    restore_opencode,
+    codex_needs_catalog_reconcile, cursor, durable_remove, is_same_dir_legacy_helper_rename,
+    opencode_configured, opencode_credential_referenced, opencode_record_exists, operation_lock,
+    read, reconcile_codex_managed_config, restore_claude_code, restore_codex, restore_opencode,
 };
 use crate::gateway::{
     AUTO_MODEL, CLAUDE_AUTO_MODEL, GATEWAY_ROOT, KeyCheck, Protocol, evaluate_model_catalog,
     validate_key,
 };
+#[cfg(any(
+    test,
+    all(
+        feature = "live",
+        any(windows, target_os = "macos"),
+        not(debug_assertions)
+    )
+))]
+use crate::storage::NewDiagnosticEvent;
 use crate::storage::StateStore;
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -271,6 +280,7 @@ impl SandboxVault {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Location {
     Sandbox {
         directory: tempfile::TempDir,
@@ -288,6 +298,7 @@ pub struct Desktop {
     location: Location,
     helper: PathBuf,
     state: Arc<StateStore>,
+    codex_catalog_reconcile_probed: Cell<bool>,
     #[cfg(test)]
     faults: RefCell<TestFaults>,
 }
@@ -307,6 +318,7 @@ impl Desktop {
             },
             helper,
             state,
+            codex_catalog_reconcile_probed: Cell::new(false),
             #[cfg(test)]
             faults: RefCell::default(),
         })
@@ -320,13 +332,59 @@ impl Desktop {
     pub fn installed(home: PathBuf, data: PathBuf, helper: PathBuf) -> Result<Self, String> {
         fs::create_dir_all(&data).map_err(|_| "无法创建应用数据目录")?;
         let state = Arc::new(StateStore::open(&data.join(crate::storage::STATE_DB_FILENAME))?);
-        Ok(Self {
+        let desktop = Self {
             location: Location::Live { home, data },
             helper,
             state,
+            codex_catalog_reconcile_probed: Cell::new(false),
             #[cfg(test)]
             faults: RefCell::default(),
-        })
+        };
+        desktop.reconcile_startup_local();
+        Ok(desktop)
+    }
+
+    #[cfg(all(
+        feature = "live",
+        any(windows, target_os = "macos"),
+        not(debug_assertions)
+    ))]
+    fn reconcile_startup_local(&self) {
+        let Ok(_lock) = operation_lock(self.data(), TRANSACTION_LOCK) else {
+            return;
+        };
+        self.reconcile_codex_locked(false);
+        #[cfg(windows)]
+        if self.read_record(Client::Claude).is_ok_and(|r| r.phase == Phase::Idle) {
+            let _ = windows_policy::reconcile_helper_rename(self.data(), &self.helper);
+        }
+    }
+
+    fn reconcile_codex_locked(&self, allow_network_catalog: bool) {
+        if !self
+            .read_record(Client::Codex)
+            .is_ok_and(|record| record.phase == Phase::Idle)
+        {
+            return;
+        }
+        let Ok(dir) = self.codex_directory(false) else {
+            return;
+        };
+        let catalog_available = if allow_network_catalog
+            && !self.codex_catalog_reconcile_probed.get()
+            && codex_needs_catalog_reconcile(&dir).unwrap_or(false)
+        {
+            match self.read_key(Client::Codex, KeySlot::Active) {
+                Ok(Some(key)) => {
+                    self.codex_catalog_reconcile_probed.set(true);
+                    self.supports_codex_catalog(&key)
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        let _ = reconcile_codex_managed_config(&dir, GATEWAY_ROOT, &self.helper, catalog_available);
     }
 
     pub fn state_store(&self) -> Arc<StateStore> {
@@ -364,9 +422,7 @@ impl Desktop {
             not(debug_assertions)
         ))]
         {
-            if read_account_session().ok().flatten().is_none() {
-                return None;
-            }
+            read_account_session().ok().flatten()?;
             if let Ok(Some(summary)) = self.state.read_account_summary()
                 && summary.signed_in
             {
@@ -538,8 +594,13 @@ impl Desktop {
                 if let Err(error) = &lock {
                     state.configuration_state = "configuration_pending";
                     state.error = Some(error.clone());
-                } else if let Err(error) = self.read_status(client, &mut state) {
-                    state.error = Some(error);
+                } else {
+                    if matches!(client, Client::Codex) {
+                        self.reconcile_codex_locked(true);
+                    }
+                    if let Err(error) = self.read_status(client, &mut state) {
+                        state.error = Some(error);
+                    }
                 }
                 state
             })
@@ -1636,6 +1697,25 @@ impl Desktop {
         if actual == expected {
             return Ok(Some(false));
         }
+        if let Some(actual_helper) = actual
+            .get("inferenceCredentialHelper")
+            .and_then(serde_json::Value::as_str)
+            && is_same_dir_legacy_helper_rename(actual_helper, &self.helper)
+        {
+            let mut legacy = claude_profile_settings(GATEWAY_ROOT, Path::new(actual_helper));
+            if actual == legacy {
+                return Ok(Some(false));
+            }
+            legacy["inferenceModels"] =
+                serde_json::json!([{ "name": AUTO_MODEL, "labelOverride": "Korvexor Auto" }]);
+            if actual == legacy {
+                return Ok(Some(false));
+            }
+            legacy.as_object_mut().unwrap().remove("inferenceModels");
+            if actual == legacy {
+                return Ok(Some(false));
+            }
+        }
         Err("Claude 导入文件存在外部改动，当前文件已保留".into())
     }
 
@@ -1664,6 +1744,11 @@ impl Desktop {
     }
 
     fn supports_codex_catalog(&self, _key: &str) -> bool {
+        #[cfg(test)]
+        if let Some((status, reason)) = self.faults.borrow().codex_catalog_failure.clone() {
+            self.record_codex_catalog_warning(status, &reason);
+            return false;
+        }
         match &self.location {
             Location::Sandbox { .. } => true,
             #[cfg(all(
@@ -1671,8 +1756,35 @@ impl Desktop {
                 any(windows, target_os = "macos"),
                 not(debug_assertions)
             ))]
-            Location::Live { .. } => crate::gateway::supports_codex_auto_catalog(_key),
+            Location::Live { .. } => match crate::gateway::check_codex_auto_catalog(_key) {
+                Ok(()) => true,
+                Err((http_status, reason)) => {
+                    self.record_codex_catalog_warning(http_status, &reason);
+                    false
+                }
+            },
         }
+    }
+
+    #[cfg(any(
+        test,
+        all(
+            feature = "live",
+            any(windows, target_os = "macos"),
+            not(debug_assertions)
+        )
+    ))]
+    fn record_codex_catalog_warning(&self, http_status: Option<u16>, reason: &str) {
+        eprintln!("[korvexor-gateway][warn] codex catalog check failed: {reason}");
+        let _ = self.state.record_diagnostic_event(&NewDiagnosticEvent {
+            level: "warn".into(),
+            component: "codex_catalog".into(),
+            error_code: "codex_catalog_unavailable".into(),
+            message: reason.to_owned(),
+            client: Some(Client::Codex.id().into()),
+            http_status,
+            latency_ms: None,
+        });
     }
 
     fn reopen(&self, _client: Client) -> Result<(), String> {
@@ -1956,6 +2068,7 @@ struct TestFaults {
     fail_config_readback: Option<()>,
     fail_key_readback: Option<()>,
     quit_timeout: bool,
+    codex_catalog_failure: Option<(Option<u16>, String)>,
 }
 
 #[cfg(test)]
@@ -2541,6 +2654,84 @@ mod tests {
                 .active_key_for_guided_setup(Client::Cursor)
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn status_auto_reconciles_legacy_codex_config_exe_rename_and_clears_models_cache() {
+        let mut desktop = Desktop::sandbox().unwrap();
+        let install_dir = desktop.data().join("install");
+        fs::create_dir_all(&install_dir).unwrap();
+        let old_helper = install_dir.join("korvexor-gateway-desktop.exe");
+        let new_helper = install_dir.join("korvexor-gateway.exe");
+        desktop.helper = new_helper.clone();
+
+        let dir = desktop.codex_directory(true).unwrap();
+        let config = dir.join("config.toml");
+        let journal = dir.join(".korvexor-desktop.json");
+        let cache = dir.join("models_cache.json");
+
+        let legacy_config = format!(
+            "model_provider = \"korvexor\"\nmodel = \"korvexor/auto\"\n\n[model_providers.korvexor]\nname = \"Korvexor\"\nbase_url = \"https://api.korvexor.cn/v1\"\nwire_api = \"responses\"\n\n[model_providers.korvexor.auth]\ncommand = \"{}\"\nargs = [\"--credential\", \"codex\"]\n",
+            old_helper.to_str().unwrap().replace('\\', "\\\\")
+        );
+        fs::write(&config, legacy_config).unwrap();
+        fs::write(
+            &journal,
+            serde_json::json!({
+                "original_model": null,
+                "original_provider": null,
+                "had_file": false,
+                "had_providers": false,
+                "applied": {
+                    "base_url": "https://api.korvexor.cn/v1",
+                    "model": "korvexor/auto",
+                    "helper": old_helper.to_str().unwrap()
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(&cache, r#"{"models":[{"slug":"gpt-6-luna"}]}"#).unwrap();
+        desktop
+            .write_key(Client::Codex, KeySlot::Active, Some("kvx_live_codex_1234"))
+            .unwrap();
+
+        let status = desktop.status();
+        assert!(status.clients[Client::Codex.index()].configured);
+        assert_eq!(
+            status.clients[Client::Codex.index()].model.as_deref(),
+            Some(AUTO_MODEL)
+        );
+        assert!(!cache.exists(), "models_cache.json should be cleared");
+
+        let healed = fs::read_to_string(&config).unwrap();
+        assert!(healed.contains("requires_openai_auth = false"));
+        assert!(healed.contains("model_catalog_url = \"https://api.korvexor.cn/v1/codex-models\""));
+        assert!(healed.contains("timeout_ms = 10000"));
+        assert!(healed.contains("korvexor-gateway.exe"));
+        assert!(!healed.contains("korvexor-gateway-desktop.exe"));
+    }
+
+    #[test]
+    fn codex_catalog_unavailable_records_diagnostic_warning() {
+        let mut desktop = Desktop::sandbox().unwrap();
+        desktop.faults.borrow_mut().codex_catalog_failure = Some((
+            Some(200),
+            "Codex 模型目录接口 /v1/codex-models 响应格式不兼容".into(),
+        ));
+
+        desktop.apply(Client::Codex, "kvx_live_codex_5678").unwrap();
+        let events = desktop.state_store().recent_diagnostic_events(10).unwrap();
+        assert!(
+            events.iter().any(|e| {
+                e.level == "warn"
+                    && e.component == "codex_catalog"
+                    && e.error_code == "codex_catalog_unavailable"
+                    && e.http_status == Some(200)
+                    && e.client.as_deref() == Some("codex")
+            }),
+            "expected diagnostic warning event when codex catalog check fails, got: {events:?}"
         );
     }
 }

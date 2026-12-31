@@ -19,7 +19,7 @@ pub struct InferenceReport {
         not(debug_assertions)
     )
 ))]
-fn has_codex_auto_catalog(status: u16, body: &[u8]) -> bool {
+fn diagnose_codex_auto_catalog(status: u16, body: &[u8]) -> Result<(), String> {
     #[derive(Deserialize)]
     struct Model {
         slug: String,
@@ -33,15 +33,34 @@ fn has_codex_auto_catalog(status: u16, body: &[u8]) -> bool {
         models: Vec<Model>,
     }
 
-    status == 200
-        && serde_json::from_slice::<Catalog>(body).is_ok_and(|catalog| {
-            catalog.models.iter().any(|model| {
-                model.slug == AUTO_MODEL
-                    && model.display_name == "Auto"
-                    && model.supported_in_api
-                    && model.visibility == "list"
-            })
-        })
+    if status != 200 {
+        return Err(format!(
+            "Codex 模型目录接口 {CODEX_CATALOG_PATH} 返回 HTTP {status}，未写入 model_catalog_url"
+        ));
+    }
+    let catalog = serde_json::from_slice::<Catalog>(body).map_err(|_| {
+        format!(
+            "Codex 模型目录接口 {CODEX_CATALOG_PATH} 响应格式不兼容（缺少 models/visibility 等必需字段），未写入 model_catalog_url"
+        )
+    })?;
+    let has_auto = catalog.models.iter().any(|model| {
+        model.slug == AUTO_MODEL
+            && model.display_name == "Auto"
+            && model.supported_in_api
+            && model.visibility == "list"
+    });
+    if has_auto {
+        Ok(())
+    } else {
+        Err(format!(
+            "Codex 模型目录接口 {CODEX_CATALOG_PATH} 缺少可见的 {AUTO_MODEL} 条目，未写入 model_catalog_url"
+        ))
+    }
+}
+
+#[cfg(test)]
+fn has_codex_auto_catalog(status: u16, body: &[u8]) -> bool {
+    diagnose_codex_auto_catalog(status, body).is_ok()
 }
 
 #[cfg(all(
@@ -49,28 +68,40 @@ fn has_codex_auto_catalog(status: u16, body: &[u8]) -> bool {
     any(windows, target_os = "macos"),
     not(debug_assertions)
 ))]
-pub(crate) fn supports_codex_auto_catalog(key: &str) -> bool {
+pub(crate) fn check_codex_auto_catalog(key: &str) -> Result<(), (Option<u16>, String)> {
     use std::io::Read;
     use std::time::Duration;
 
     const LIMIT: u64 = 262_144;
-    let Ok(http) = gateway_http() else {
-        return false;
-    };
-    let Ok(response) = http
+    let http = gateway_http().map_err(|err| (None, err))?;
+    let response = http
         .get(format!("{GATEWAY_ROOT}{CODEX_CATALOG_PATH}"))
         .bearer_auth(key)
         .timeout(Duration::from_secs(5))
         .send()
-    else {
-        return false;
-    };
+        .map_err(|_| {
+            (
+                None,
+                format!("请求 {CODEX_CATALOG_PATH} 失败（网络错误或超时），未写入 model_catalog_url"),
+            )
+        })?;
     let status = response.status().as_u16();
+    if status != 200 {
+        return Err((
+            Some(status),
+            format!(
+                "Codex 模型目录接口 {CODEX_CATALOG_PATH} 返回 HTTP {status}，未写入 model_catalog_url"
+            ),
+        ));
+    }
     let mut body = Vec::new();
-    status == 200
-        && response.take(LIMIT + 1).read_to_end(&mut body).is_ok()
-        && body.len() as u64 <= LIMIT
-        && has_codex_auto_catalog(status, &body)
+    if response.take(LIMIT + 1).read_to_end(&mut body).is_err() || body.len() as u64 > LIMIT {
+        return Err((
+            Some(status),
+            format!("读取 {CODEX_CATALOG_PATH} 响应失败或超出体积上限，未写入 model_catalog_url"),
+        ));
+    }
+    diagnose_codex_auto_catalog(status, &body).map_err(|msg| (Some(status), msg))
 }
 
 #[cfg(all(
@@ -284,11 +315,21 @@ mod catalog_tests {
         let native = br#"{"models":[{"slug":"korvexor/auto","display_name":"Auto","supported_in_api":true,"visibility":"list"}]}"#;
         assert!(has_codex_auto_catalog(200, native));
         assert!(!has_codex_auto_catalog(404, native));
+        assert!(diagnose_codex_auto_catalog(404, native).unwrap_err().contains("HTTP 404"));
         assert!(!has_codex_auto_catalog(
             200,
             br#"{"data":[{"id":"korvexor/auto"}]}"#
         ));
+        assert!(diagnose_codex_auto_catalog(200, br#"{"data":[{"id":"korvexor/auto"}]}"#)
+            .unwrap_err()
+            .contains("格式不兼容"));
         assert!(!has_codex_auto_catalog(200, br#"{"models":[{"slug":"korvexor/auto","display_name":"Auto","supported_in_api":true,"visibility":"hide"}]}"#));
+        assert!(diagnose_codex_auto_catalog(
+            200,
+            br#"{"models":[{"slug":"korvexor/auto","display_name":"Auto","supported_in_api":true,"visibility":"hide"}]}"#
+        )
+        .unwrap_err()
+        .contains("korvexor/auto"));
     }
 
     #[test]

@@ -970,7 +970,7 @@ fn detect_system_https_proxy() -> Option<String> {
             return None;
         }
         let server: String = internet.get_value("ProxyServer").ok()?;
-        return parse_windows_proxy_server(&server);
+        parse_windows_proxy_server(&server)
     }
 
     #[cfg(target_os = "macos")]
@@ -1981,8 +1981,20 @@ try {
 if ($stageDir -and (Test-Path -LiteralPath $stageDir)) {
     Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
 }
-if (($exitCode -in @(0, 3010, 1602, 1223)) -and $exePath -and (Test-Path -LiteralPath $exePath -PathType Leaf)) {
-    Start-Process -FilePath $exePath -WorkingDirectory (Split-Path -Parent $exePath)
+if (($exitCode -in @(0, 3010, 1602, 1223)) -and $exePath) {
+    $launchExe = $exePath
+    if (!(Test-Path -LiteralPath $launchExe -PathType Leaf)) {
+        $parentDir = Split-Path -Parent $exePath
+        if ($parentDir) {
+            $renamedExe = Join-Path $parentDir 'korvexor-gateway.exe'
+            if (Test-Path -LiteralPath $renamedExe -PathType Leaf) {
+                $launchExe = $renamedExe
+            }
+        }
+    }
+    if (Test-Path -LiteralPath $launchExe -PathType Leaf) {
+        Start-Process -FilePath $launchExe -WorkingDirectory (Split-Path -Parent $launchExe)
+    }
 }
 "#;
 
@@ -1997,7 +2009,7 @@ const WINDOWS_HANDOFF_CREATION_FLAGS: u32 =
 /// Spawns a background, non-elevated Windows helper that waits for this process to exit,
 /// locks the staged MSI with `FileShare.Read`, verifies its SHA-256 on the locked stream,
 /// runs `msiexec /i <staged_msi> /passive REBOOT=ReallySuppress` while keeping the handle locked,
-/// cleans up the temp staging dir, and relaunches `korvexor-gateway-desktop.exe` on success
+/// cleans up the temp staging dir, and relaunches `korvexor-gateway.exe` on success
 /// (`0`/`3010`) or UAC cancel (`1602`/`1223`).
 #[cfg(windows)]
 pub fn launch_windows_installer_handoff(handoff: &WindowsHandoff) -> Result<(), String> {
@@ -4056,5 +4068,12 @@ mod tests {
         let path_copy = staging_dir.path().to_path_buf();
         drop(staging_dir);
         assert!(!path_copy.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_handoff_script_falls_back_to_renamed_exe() {
+        assert!(WINDOWS_HANDOFF_SCRIPT.contains("Join-Path $parentDir 'korvexor-gateway.exe'"));
+        assert!(WINDOWS_HANDOFF_SCRIPT.contains("Start-Process -FilePath $launchExe"));
     }
 }

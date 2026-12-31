@@ -130,6 +130,92 @@ fn extract_semver(raw: &str) -> Option<String> {
     None
 }
 
+const LAUNCH_TERMINAL_APPLESCRIPT: &str = r#"
+on run argv
+  set cmd to item 1 of argv
+  tell application "Terminal"
+    activate
+    do script cmd
+  end tell
+end run
+"#;
+
+fn find_codex_cli(home: &Path) -> Option<PathBuf> {
+    let extra = [
+        PathBuf::from("/opt/homebrew/bin/codex"),
+        PathBuf::from("/usr/local/bin/codex"),
+        home.join(".local/bin/codex"),
+    ];
+    find_cli_in_paths("codex", &extra)
+}
+
+fn find_claude_code_cli(home: &Path) -> Option<PathBuf> {
+    let extra = [
+        PathBuf::from("/opt/homebrew/bin/claude"),
+        PathBuf::from("/usr/local/bin/claude"),
+        home.join(".local/bin/claude"),
+    ];
+    find_cli_in_paths("claude", &extra)
+}
+
+fn find_opencode_cli(home: &Path) -> Option<PathBuf> {
+    let extra = [
+        PathBuf::from("/opt/homebrew/bin/opencode"),
+        PathBuf::from("/usr/local/bin/opencode"),
+        home.join(".opencode/bin/opencode"),
+        home.join(".bun/bin/opencode"),
+        home.join(".local/bin/opencode"),
+    ];
+    find_cli_in_paths("opencode", &extra)
+}
+
+fn posix_shell_quote(path: &Path) -> Result<String, String> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| "客户端路径包含无效字符，无法自动启动".to_string())?;
+    if text.is_empty() || text.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
+        return Err("客户端路径包含不支持的控制字符，无法自动启动".into());
+    }
+    Ok(format!("'{}'", text.replace('\'', "'\\''")))
+}
+
+fn build_terminal_shell_command(executable: &Path, home: &Path) -> Result<String, String> {
+    Ok(format!(
+        "cd {} && {}",
+        posix_shell_quote(home)?,
+        posix_shell_quote(executable)?
+    ))
+}
+
+fn launch_cli_in_terminal(executable: &Path, home: &Path) -> Result<(), String> {
+    let shell_cmd = build_terminal_shell_command(executable, home)?;
+    let output = bounded_output(
+        Command::new("/usr/bin/osascript")
+            .args(["-e", LAUNCH_TERMINAL_APPLESCRIPT, "--"])
+            .arg(shell_cmd),
+        Duration::from_secs(8),
+    )
+    .map_err(|_| "无法在终端中启动客户端".to_string())?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err("系统未能打开终端启动客户端".into())
+    }
+}
+
+fn open_app(path: &Path) -> Result<(), String> {
+    let status = bounded_output(
+        Command::new("/usr/bin/open").arg("-a").arg(path),
+        Duration::from_secs(8),
+    )
+    .map_err(|_| "无法启动客户端".to_string())?;
+    if status.status.success() {
+        Ok(())
+    } else {
+        Err("系统未能打开客户端应用".into())
+    }
+}
+
 pub(super) fn detect(home: &Path, client: Client) -> Result<Detection, String> {
     match client {
         Client::Codex => {
@@ -141,12 +227,7 @@ pub(super) fn detect(home: &Path, client: Client) -> Result<Detection, String> {
                     desktop_app_installed: true,
                 });
             }
-            let extra = [
-                PathBuf::from("/opt/homebrew/bin/codex"),
-                PathBuf::from("/usr/local/bin/codex"),
-                home.join(".local/bin/codex"),
-            ];
-            if let Some(bin) = find_cli_in_paths("codex", &extra) {
+            if let Some(bin) = find_codex_cli(home) {
                 let version = cli_version(&bin).unwrap_or_else(|| "CLI".into());
                 return Ok(Detection {
                     version,
@@ -165,12 +246,7 @@ pub(super) fn detect(home: &Path, client: Client) -> Result<Detection, String> {
             })
         }
         Client::ClaudeCode => {
-            let extra = [
-                PathBuf::from("/opt/homebrew/bin/claude"),
-                PathBuf::from("/usr/local/bin/claude"),
-                home.join(".local/bin/claude"),
-            ];
-            let bin = find_cli_in_paths("claude", &extra)
+            let bin = find_claude_code_cli(home)
                 .ok_or_else(|| "未检测到 Claude Code CLI".to_string())?;
             let version = cli_version(&bin).unwrap_or_else(|| "CLI".into());
             Ok(Detection {
@@ -187,14 +263,7 @@ pub(super) fn detect(home: &Path, client: Client) -> Result<Detection, String> {
             })
         }
         Client::OpenCode => {
-            let extra = [
-                PathBuf::from("/opt/homebrew/bin/opencode"),
-                PathBuf::from("/usr/local/bin/opencode"),
-                home.join(".opencode/bin/opencode"),
-                home.join(".bun/bin/opencode"),
-                home.join(".local/bin/opencode"),
-            ];
-            if let Some(bin) = find_cli_in_paths("opencode", &extra) {
+            if let Some(bin) = find_opencode_cli(home) {
                 let version = cli_version(&bin).unwrap_or_else(|| "CLI".into());
                 return Ok(Detection {
                     version,
@@ -251,15 +320,50 @@ pub(super) fn reopen(home: &Path, client: Client) -> Result<(), String> {
 }
 
 pub(super) fn launch_client(home: &Path, client: Client) -> Result<(), String> {
-    let (_, path) = app(home, client)?;
-    let status = bounded_output(
-        Command::new("/usr/bin/open").arg("-a").arg(&path),
-        Duration::from_secs(8),
-    )
-    .map_err(|_| "无法启动客户端".to_string())?;
-    if status.status.success() {
-        Ok(())
-    } else {
-        Err("系统未能打开客户端应用".into())
+    match client {
+        Client::Claude | Client::Cursor => {
+            let (_, path) = app(home, client)?;
+            open_app(&path)
+        }
+        Client::Codex => {
+            if let Ok((_, path)) = app(home, Client::Codex) {
+                return open_app(&path);
+            }
+            let cli = find_codex_cli(home)
+                .ok_or_else(|| "未找到 Codex 桌面版或命令行客户端".to_string())?;
+            launch_cli_in_terminal(&cli, home)
+        }
+        Client::ClaudeCode => {
+            let cli = find_claude_code_cli(home)
+                .ok_or_else(|| "未检测到 Claude Code CLI".to_string())?;
+            launch_cli_in_terminal(&cli, home)
+        }
+        Client::OpenCode => {
+            if let Ok((_, path)) = app(home, Client::OpenCode) {
+                return open_app(&path);
+            }
+            let cli = find_opencode_cli(home)
+                .ok_or_else(|| "未检测到 OpenCode CLI 或桌面端".to_string())?;
+            launch_cli_in_terminal(&cli, home)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_shell_command_quotes_paths_and_rejects_newlines() {
+        let cmd = build_terminal_shell_command(
+            Path::new("/opt/homebrew/bin/claude"),
+            Path::new("/Users/O'Brien"),
+        )
+        .unwrap();
+        assert_eq!(cmd, "cd '/Users/O'\\''Brien' && '/opt/homebrew/bin/claude'");
+        assert!(
+            build_terminal_shell_command(Path::new("/tmp/bad\npath"), Path::new("/Users/alice"))
+                .is_err()
+        );
     }
 }

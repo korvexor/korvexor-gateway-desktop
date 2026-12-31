@@ -86,8 +86,7 @@ fn strip_control_chars(input: &str) -> String {
 }
 
 fn truncate_chars(input: &str, max_chars: usize) -> String {
-    let mut count = 0usize;
-    for (idx, _) in input.char_indices() {
+    for (count, (idx, _)) in input.char_indices().enumerate() {
         if count == max_chars {
             let cutoff = input[..idx]
                 .char_indices()
@@ -99,7 +98,6 @@ fn truncate_chars(input: &str, max_chars: usize) -> String {
             truncated.push_str("...");
             return truncated;
         }
-        count += 1;
     }
     input.to_owned()
 }

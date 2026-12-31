@@ -99,7 +99,7 @@ CARGO_TARGET_DIR_RESOLVED="$(printf '%s' "$METADATA_JSON" | python3 -c 'import j
 
 cargo build --locked --release --features live --target "$TARGET"
 
-BINARY_SRC="$CARGO_TARGET_DIR_RESOLVED/$TARGET/release/korvexor-gateway-desktop"
+BINARY_SRC="$CARGO_TARGET_DIR_RESOLVED/$TARGET/release/korvexor-gateway"
 ICON_SRC="$REPO_ROOT/icons/gateway-logo.icns"
 
 if [[ ! -f "$BINARY_SRC" ]]; then
@@ -124,8 +124,8 @@ APP_BUNDLE="$MACOS_DIR/Korvexor Gateway.app"
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources" "$DMG_DIR"
 
-cp "$BINARY_SRC" "$APP_BUNDLE/Contents/MacOS/korvexor-gateway-desktop"
-chmod 0755 "$APP_BUNDLE/Contents/MacOS/korvexor-gateway-desktop"
+cp "$BINARY_SRC" "$APP_BUNDLE/Contents/MacOS/korvexor-gateway"
+chmod 0755 "$APP_BUNDLE/Contents/MacOS/korvexor-gateway"
 cp "$ICON_SRC" "$APP_BUNDLE/Contents/Resources/gateway-logo.icns"
 
 cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
@@ -140,7 +140,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
     <key>CFBundleIdentifier</key>
     <string>com.korvexor.gateway-desktop</string>
     <key>CFBundleExecutable</key>
-    <string>korvexor-gateway-desktop</string>
+    <string>korvexor-gateway</string>
     <key>CFBundleShortVersionString</key>
     <string>${VERSION}</string>
     <key>CFBundleVersion</key>

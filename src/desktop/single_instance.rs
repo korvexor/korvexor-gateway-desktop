@@ -52,7 +52,7 @@ pub fn wake_existing_window() {
     {
         use std::ffi::{OsString, c_void};
         use std::os::windows::ffi::OsStringExt;
-        use std::path::PathBuf;
+        use std::path::{Path, PathBuf};
 
         const SW_SHOW: i32 = 5;
         const SW_RESTORE: i32 = 9;
@@ -93,7 +93,7 @@ pub fn wake_existing_window() {
             matched_hwnd: isize,
         }
 
-        fn process_matches_exe(pid: u32, expected_exe: &PathBuf) -> bool {
+        fn process_matches_exe(pid: u32, expected_exe: &Path) -> bool {
             let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
             if handle.is_null() {
                 return false;

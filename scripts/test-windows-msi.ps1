@@ -19,12 +19,18 @@ $markerKey = 'HKLM:\Software\Korvexor\GatewayDesktop\Installer'
 $legacyKey = 'HKCU:\Software\Korvexor\GatewayDesktop\Installer'
 $appsKey = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\KorvexorGatewayDesktop'
 $shortcutName = 'Korvexor Gateway.lnk'
+$commonPrograms = [Environment]::GetFolderPath('CommonPrograms')
+$startMenuFolder = Join-Path $commonPrograms 'Korvexor Gateway'
 $links = @(
     (Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) $shortcutName)
-    (Join-Path ([Environment]::GetFolderPath('CommonPrograms')) $shortcutName)
+    (Join-Path $startMenuFolder $shortcutName)
 )
-$uninstallLink = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Uninstall Korvexor Gateway.lnk'
-$allLinks = @($links) + $uninstallLink
+$uninstallLink = Join-Path $startMenuFolder 'Uninstall Korvexor Gateway.lnk'
+$legacyTopLevelLinks = @(
+    (Join-Path $commonPrograms $shortcutName)
+    (Join-Path $commonPrograms 'Uninstall Korvexor Gateway.lnk')
+)
+$allLinks = @($links) + $uninstallLink + $legacyTopLevelLinks
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Run this machine-wide MSI verification from an elevated PowerShell.'
@@ -59,7 +65,7 @@ function Invoke-TestInstaller {
 }
 
 function Test-InstalledLinksAndRegistration([string] $directory) {
-    $exe = (Resolve-Path -LiteralPath (Join-Path $directory 'korvexor-gateway-desktop.exe')).Path
+    $exe = (Resolve-Path -LiteralPath (Join-Path $directory 'korvexor-gateway.exe')).Path
     foreach ($file in @('build-info.json', 'resources/gateway-logo.ico', 'docs/windows-help.txt', 'support/open-logs.cmd')) {
         if (!(Test-Path -LiteralPath (Join-Path $directory $file) -PathType Leaf)) {
             throw "Installed product file is missing: $file"
@@ -88,6 +94,9 @@ function Test-InstalledLinksAndRegistration([string] $directory) {
     if (!(Test-Path -LiteralPath $uninstallLink -PathType Leaf) -or $uninstall.TargetPath -ne $msiexec -or
         $uninstall.Arguments -ne "/x $($marker.ProductCode) /qf") {
         throw 'The Start menu does not provide the full removal wizard.'
+    }
+    if (@($legacyTopLevelLinks | Where-Object { Test-Path -LiteralPath $_ }).Count) {
+        throw 'Top-level ProgramMenuFolder should not contain legacy Korvexor Gateway shortcuts.'
     }
     return $exe
 }
@@ -437,7 +446,8 @@ try {
     }
 }
 
-if ((Test-Path -LiteralPath (Join-Path $installed 'korvexor-gateway-desktop.exe')) -or
+if ((Test-Path -LiteralPath (Join-Path $installed 'korvexor-gateway.exe')) -or
+    (Test-Path -LiteralPath $startMenuFolder) -or
     @($allLinks | Where-Object { Test-Path -LiteralPath $_ }).Count -or
     (Test-Path -LiteralPath $appsKey) -or
     (Get-ItemProperty -LiteralPath $markerKey -ErrorAction SilentlyContinue).InstallPath) {

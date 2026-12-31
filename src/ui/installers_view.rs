@@ -1,13 +1,14 @@
 use crate::desktop::Client;
 use crate::desktop::worker::SupportDir;
 use crate::ui::components::{
-    accent_soft_button, card_frame, copyable_value_box, format_bytes, pill_chip, primary_button,
-    progress_bar, quiet_button, quiet_button_colored, secondary_button, status_badge,
+    UiIcon, accent_soft_button, card_frame, copyable_value_box, external_link, format_bytes,
+    horizontal_divider, icon_label, pill_chip, primary_button, progress_bar, quiet_button,
+    quiet_link_with_arrow, secondary_button, status_badge,
 };
 use crate::ui::model::{
     AccountPanel, AppModel, DownloadEligibility, WorkspaceRoute, clamped_percent, client_index,
 };
-use crate::ui::theme::Palette;
+use crate::ui::theme::{Metrics, Palette, text_semibold};
 use crate::ui::view::UiAction;
 use egui::{
     Align, CornerRadius, Frame, Label, Layout, Margin, RichText, ScrollArea, Stroke, Ui, vec2,
@@ -18,64 +19,68 @@ pub(super) fn render_installers_view(
     model: &mut AppModel,
     actions: &mut Vec<UiAction>,
 ) {
-    let loc = model.locale;
     ScrollArea::vertical()
         .id_salt("installers_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             render_installers_header(ui, model, actions);
-            ui.add_space(10.0);
 
-            ui.label(
-                RichText::new(loc.t("官方客户端安全下载", "Verified Official Client Downloads"))
-                    .size(12.0)
-                    .strong()
-                    .color(Palette::MUTED),
-            );
-            ui.add_space(5.0);
-
-            // 2-column side-by-side grid for relay installers (Codex & Claude Desktop)
-            let gap = 10.0;
-            let col_w = ((ui.available_width() - gap) / 2.0).floor().max(260.0);
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for client in [Client::Codex, Client::Claude] {
-                    ui.allocate_ui_with_layout(
-                        vec2(col_w, 0.0),
-                        Layout::top_down(Align::LEFT),
-                        |ui| {
-                            ui.set_width(col_w);
-                            render_relay_installer_card(ui, model, client, actions);
-                        },
-                    );
-                }
-            });
-
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new(loc.t("命令行与官方渠道安装", "CLI & Direct Tools"))
-                    .size(12.0)
-                    .strong()
-                    .color(Palette::MUTED),
-            );
-            ui.add_space(5.0);
-
-            // 3 compact horizontal single-row strips for Claude Code, Cursor, OpenCode
-            for client in [Client::ClaudeCode, Client::Cursor, Client::OpenCode] {
-                render_direct_tool_strip(ui, model, client, actions);
-                ui.add_space(6.0);
+            let eligibility = model.download_eligibility();
+            if eligibility != DownloadEligibility::Eligible {
+                ui.add_space(10.0);
+                render_eligibility_banner(ui, model, eligibility, actions);
             }
+
+            ui.add_space(12.0);
+
+            // Unified 2-column symmetrical grid for ALL 5 tools
+            let gap = 12.0;
+            let col_w = ((ui.available_width() - gap) / 2.0).floor().max(260.0);
+            let rows: &[&[Client]] = &[
+                &[Client::Codex, Client::ClaudeCode],
+                &[Client::Cursor, Client::OpenCode],
+                &[Client::Claude],
+            ];
+
+            for (row_idx, row) in rows.iter().enumerate() {
+                if row_idx > 0 {
+                    ui.add_space(12.0);
+                }
+                let row_min_h = 186.0;
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for &client in *row {
+                        ui.allocate_ui_with_layout(
+                            vec2(col_w, row_min_h),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                ui.set_width(col_w);
+                                render_tool_download_card(
+                                    ui,
+                                    model,
+                                    client,
+                                    eligibility,
+                                    row_min_h,
+                                    actions,
+                                );
+                            },
+                        );
+                    }
+                });
+            }
+
+            ui.add_space(10.0);
         });
 }
 
 fn render_installers_header(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiAction>) {
     let loc = model.locale;
     card_frame()
-        .inner_margin(Margin::symmetric(14, 9))
+        .inner_margin(Margin::symmetric(18, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.allocate_ui_with_layout(
-                vec2(ui.available_width(), 34.0),
+                vec2(ui.available_width(), 40.0),
                 Layout::right_to_left(Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -84,8 +89,8 @@ fn render_installers_header(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
                             accent_soft_button(
                                 ui,
                                 loc.t("打开目录", "Open Folder"),
-                                Some(vec2(0.0, 28.0)),
-                                12.0,
+                                Some(vec2(0.0, 30.0)),
+                                12.5,
                             )
                         })
                         .inner
@@ -94,26 +99,25 @@ fn render_installers_header(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
                         actions.push(UiAction::OpenSupportDir(SupportDir::Downloads));
                     }
 
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                     let left_w = ui.available_width().max(120.0);
                     ui.allocate_ui_with_layout(
-                        vec2(left_w, 34.0),
+                        vec2(left_w, 40.0),
                         Layout::top_down(Align::LEFT),
                         |ui| {
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            ui.label(
-                                RichText::new(loc.t("下载中心", "Downloads"))
-                                    .size(15.0)
-                                    .strong()
-                                    .color(Palette::INK),
-                            );
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(text_semibold(
+                                loc.t("下载中心", "Downloads"),
+                                16.5,
+                                Palette::INK,
+                            ));
                             ui.add(
                                 Label::new(
                                     RichText::new(loc.t(
-                                        "安全下载经核验的官方客户端安装包，或复制命令行一键安装。",
+                                        "获取官方签名安装包或一键复制命令行安装指令。",
                                         "Download verified official installers or copy CLI install commands.",
                                     ))
-                                    .size(11.5)
+                                    .size(12.5)
                                     .color(Palette::INK_SUB),
                                 )
                                 .truncate(),
@@ -125,129 +129,225 @@ fn render_installers_header(ui: &mut Ui, model: &AppModel, actions: &mut Vec<UiA
         });
 }
 
-fn render_relay_installer_card(
+fn render_eligibility_banner(
+    ui: &mut Ui,
+    model: &AppModel,
+    eligibility: DownloadEligibility,
+    actions: &mut Vec<UiAction>,
+) {
+    let loc = model.locale;
+    let (bg, border, fg, msg, cta, target_panel, post_route) = match eligibility {
+        DownloadEligibility::NotSignedIn => (
+            Palette::ACCENT_SOFT,
+            Palette::ACCENT_BORDER,
+            Palette::ACCENT_INK,
+            loc.t(
+                "登录账号后可高速下载官方安装包",
+                "Sign in to download verified official installers at full speed",
+            ),
+            loc.t("去登录", "Sign In"),
+            AccountPanel::Login,
+            Some(WorkspaceRoute::Installers),
+        ),
+        DownloadEligibility::NoQuota => (
+            Palette::WARN_BG,
+            Palette::WARN_BORDER,
+            Palette::WARN_INK,
+            loc.t(
+                "激活套餐或绑定自有 Key 后即可高速下载官方安装包",
+                "Activate a plan or bind your own key to enable direct downloads",
+            ),
+            loc.t("去激活", "Activate"),
+            AccountPanel::Profile,
+            None,
+        ),
+        DownloadEligibility::Eligible => return,
+    };
+
+    Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(Metrics::CARD_RADIUS))
+        .inner_margin(Margin::symmetric(16, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), 30.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    if ui
+                        .add_enabled_ui(!model.busy, |ui| {
+                            primary_button(ui, cta, Some(vec2(0.0, 28.0)), 12.5)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        actions.push(UiAction::OpenAccountView {
+                            panel: target_panel,
+                            from_welcome: false,
+                            post_login_route: post_route,
+                        });
+                    }
+                    ui.add_space(10.0);
+                    let left_w = ui.available_width().max(120.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(left_w, 28.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add(Label::new(text_semibold(msg, 12.5, fg)).truncate());
+                        },
+                    );
+                },
+            );
+        });
+}
+
+fn render_tool_download_card(
     ui: &mut Ui,
     model: &mut AppModel,
     client: Client,
+    eligibility: DownloadEligibility,
+    min_height: f32,
     actions: &mut Vec<UiAction>,
 ) {
     let loc = model.locale;
     let idx = client_index(client);
     let card = model.client_card_view(client);
     let install = model.installs[idx].clone();
-    let eligibility = model.download_eligibility();
-    let busy = model.busy;
     let sandbox = model.sandbox;
+    let is_relay = card.supports_relay_installer;
 
-    let is_active = install.as_ref().is_some_and(|p| {
-        matches!(p.phase.as_str(), "authorizing" | "downloading" | "verifying")
-    });
-    let is_ready = install.as_ref().is_some_and(|p| p.phase == "ready");
-    let is_failed = install.as_ref().is_some_and(|p| p.phase == "failed");
+    let is_active = is_relay
+        && install.as_ref().is_some_and(|p| {
+            matches!(
+                p.phase.as_str(),
+                "authorizing" | "downloading" | "verifying"
+            )
+        });
+    let is_ready = is_relay && install.as_ref().is_some_and(|p| p.phase == "ready");
+    let is_failed = is_relay && install.as_ref().is_some_and(|p| p.phase == "failed");
+
+    let (desc, hover_caveat) = match client {
+        Client::Codex => (
+            loc.t(
+                "OpenAI 官方编码工具，支持签名安装包与终端 CLI。",
+                "Official OpenAI coding agent via signed installer or CLI.",
+            ),
+            Some(loc.t(
+                "若桌面端要求登录 ChatGPT，可直接使用 CLI，无需 OpenAI 账号。",
+                "If Desktop prompts ChatGPT sign-in, use the CLI with no OpenAI account required.",
+            )),
+        ),
+        Client::ClaudeCode => (
+            loc.t(
+                "Anthropic 官方命令行编程助手，通过 npm 快速安装。",
+                "Official Anthropic terminal coding agent installed via npm.",
+            ),
+            None,
+        ),
+        Client::Cursor => (
+            loc.t(
+                "AI 代码编辑器，安装后可在客户端页按 4 步引导接入。",
+                "AI code editor; connect via the 4-step guide in Clients after install.",
+            ),
+            None,
+        ),
+        Client::OpenCode => (
+            loc.t(
+                "轻量开源终端编程助手，支持多协议自由切换。",
+                "Lightweight open-source terminal coding agent with multi-protocol support.",
+            ),
+            None,
+        ),
+        Client::Claude => (
+            loc.t(
+                "Anthropic 官方桌面应用，经官方数字签名自动校验。",
+                "Official Anthropic desktop app with automatic signature verification.",
+            ),
+            Some(loc.t(
+                "macOS 版需在设置中开启「开发者模式」以导入第三方模型配置。",
+                "macOS requires enabling Developer Mode in settings to import third-party configs.",
+            )),
+        ),
+    };
 
     card_frame()
-        .inner_margin(Margin::symmetric(13, 10))
+        .inner_margin(Margin::symmetric(16, 13))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            let inner_w = ui.available_width();
+            let inner_h = (min_height - 26.0).max(150.0);
+            ui.set_width(inner_w);
+            ui.set_min_height(inner_h);
 
-            // Header Row
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
-                ui.label(
-                    RichText::new(card.display_name)
-                        .size(14.5)
-                        .strong()
-                        .color(Palette::INK),
-                );
-                let ver_label = if let Some(ver) = &card.version {
-                    if ver.starts_with('v') {
-                        ver.clone()
-                    } else {
-                        format!("v{ver}")
-                    }
-                } else if card.installed {
-                    loc.t("已安装", "Installed").to_owned()
-                } else {
-                    loc.t("未安装", "Not Installed").to_owned()
-                };
-                ui.label(RichText::new(ver_label).size(11.5).color(Palette::MUTED));
-                status_badge(ui, card.badge_text, card.badge_tone);
+            // 1. Header Slot (26px): Name + Version on left, Status Badge on right
+            ui.allocate_ui_with_layout(
+                vec2(inner_w, 26.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    status_badge(ui, card.badge_text, card.badge_tone);
+                    let left_w = ui.available_width().max(80.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(left_w, 26.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(text_semibold(card.display_name, 15.0, Palette::INK));
+                            let ver_label = if let Some(ver) = &card.version {
+                                if ver.starts_with('v') {
+                                    ver.clone()
+                                } else {
+                                    format!("v{ver}")
+                                }
+                            } else if card.installed {
+                                loc.t("已安装", "Installed").to_owned()
+                            } else {
+                                loc.t("未安装", "Not Installed").to_owned()
+                            };
+                            ui.add(
+                                Label::new(
+                                    RichText::new(ver_label).size(12.0).color(Palette::MUTED),
+                                )
+                                .truncate(),
+                            );
+                        },
+                    );
+                },
+            );
+
+            ui.add_space(6.0);
+
+            // 2. Description Slot (fixed 36px, 2-line budget)
+            ui.allocate_ui_with_layout(vec2(inner_w, 36.0), Layout::top_down(Align::LEFT), |ui| {
+                ui.set_width(inner_w);
+                let resp = ui
+                    .add(Label::new(RichText::new(desc).size(12.5).color(Palette::INK_SUB)).wrap());
+                if let Some(tip) = hover_caveat {
+                    resp.on_hover_text(tip);
+                }
             });
 
-            ui.add_space(4.0);
-            let desc = match client {
-                Client::Codex => loc.t(
-                    "官方安装包（自动校验），也支持命令行安装。",
-                    "Official installer (auto-verified), or install via CLI.",
-                ),
-                Client::Claude => loc.t(
-                    "官方 Claude Desktop 安装包（自动校验）。",
-                    "Official Claude Desktop installer (auto-verified).",
-                ),
-                _ => "",
-            };
-            ui.add(Label::new(RichText::new(desc).size(11.5).color(Palette::INK_SUB)).wrap());
+            ui.add_space(8.0);
 
-            let fresh_pc_note = match client {
-                Client::Codex => Some(loc.t(
-                    "提示：若桌面版提示登录 ChatGPT，用下方 CLI 命令即可免 OpenAI 账号直接使用。",
-                    "Tip: If Desktop prompts ChatGPT sign-in, use the CLI below — no OpenAI account needed.",
-                )),
-                Client::Claude => Some(loc.t(
-                    "提示：macOS 版需开启「开发者模式」导入配置；终端用户可用下方 Claude Code。",
-                    "Tip: macOS requires Developer Mode import; terminal users can use Claude Code below.",
-                )),
-                _ => None,
-            };
-            if let Some(note) = fresh_pc_note {
-                ui.add_space(3.0);
-                ui.add(
-                    Label::new(RichText::new(note).size(11.0).color(Palette::MUTED)).truncate(),
-                )
-                .on_hover_text(note);
-            }
-
-            // Optional CLI hint for Codex
-            if let Some(hint) = card.install_hint {
-                ui.add_space(6.0);
-                if copyable_value_box(ui, hint, loc.t("复制", "Copy"), false, true, loc) {
-                    let toast = if loc.is_en() {
-                        format!("Copied install command: {hint}")
-                    } else {
-                        format!("已复制安装命令：{hint}")
-                    };
-                    actions.push(UiAction::CopyText {
-                        text: hint.to_owned(),
-                        toast: Some(toast),
-                    });
-                }
-            }
-
-            // Live Progress Bar / Ready / Error Callout (compact inline)
-            if let Some(progress) = &install {
-                ui.add_space(6.0);
-                if is_active {
+            // 3. Standardized 38px Install Channel / Progress Slot (ALWAYS present for symmetry)
+            ui.allocate_ui_with_layout(vec2(inner_w, 38.0), Layout::top_down(Align::LEFT), |ui| {
+                ui.set_width(inner_w);
+                if is_active && let Some(progress) = &install {
                     Frame::new()
                         .fill(Palette::ACCENT_SOFT)
                         .stroke(Stroke::new(1.0_f32, Palette::ACCENT_BORDER))
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(Margin::symmetric(10, 7))
+                        .corner_radius(CornerRadius::same(Metrics::BUTTON_RADIUS))
+                        .inner_margin(Margin::symmetric(10, 5))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             let phase_label = match progress.phase.as_str() {
-                                "authorizing" => loc.t("正在准备下载…", "Preparing download…"),
-                                "downloading" => loc.t("正在下载…", "Downloading…"),
-                                "verifying" => loc.t("正在验证安装包…", "Verifying package…"),
-                                _ => loc.t("正在处理…", "Working…"),
+                                "authorizing" => loc.t("准备下载…", "Preparing…"),
+                                "downloading" => loc.t("下载中…", "Downloading…"),
+                                "verifying" => loc.t("校验中…", "Verifying…"),
+                                _ => loc.t("处理中…", "Working…"),
                             };
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                ui.label(
-                                    RichText::new(phase_label)
-                                        .size(12.0)
-                                        .strong()
-                                        .color(Palette::ACCENT_INK),
-                                );
+                                ui.label(text_semibold(phase_label, 12.0, Palette::ACCENT_INK));
                                 if let Some(total) = progress.total
                                     && total > 0
                                 {
@@ -260,7 +360,7 @@ fn render_relay_installer_card(
                                                 format_bytes(total)
                                             ))
                                             .monospace()
-                                            .size(11.0)
+                                            .size(11.5)
                                             .color(Palette::ACCENT_INK),
                                         );
                                     });
@@ -269,304 +369,54 @@ fn render_relay_installer_card(
                             if let Some(total) = progress.total
                                 && total > 0
                             {
-                                ui.add_space(4.0);
+                                ui.add_space(3.0);
                                 progress_bar(ui, clamped_percent(progress.received, total), false);
                             }
                         });
-                } else if is_ready {
-                    Frame::new()
-                        .fill(Palette::OK_BG)
-                        .stroke(Stroke::new(1.0_f32, Palette::OK_BORDER))
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(Margin::symmetric(10, 6))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.add(
-                                Label::new(
-                                    RichText::new(loc.t(
-                                        "✓ 安装包已下载并通过安全校验",
-                                        "✓ Installer downloaded & verified",
-                                    ))
-                                    .size(11.5)
-                                    .strong()
-                                    .color(Palette::OK_INK),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(&progress.message);
-                        });
-                } else if is_failed {
+                } else if is_failed && let Some(progress) = &install {
                     Frame::new()
                         .fill(Palette::ERR_BG)
                         .stroke(Stroke::new(1.0_f32, Palette::ERR_BORDER))
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(Margin::symmetric(10, 6))
+                        .corner_radius(CornerRadius::same(Metrics::BUTTON_RADIUS))
+                        .inner_margin(Margin::symmetric(10, 8))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.add(
                                 Label::new(
                                     RichText::new(&progress.message)
-                                        .size(11.5)
+                                        .size(12.0)
                                         .color(Palette::ERR_INK),
                                 )
                                 .truncate(),
                             )
                             .on_hover_text(&progress.message);
                         });
-                } else if !progress.message.trim().is_empty() {
+                } else if is_ready && let Some(progress) = &install {
                     Frame::new()
-                        .fill(Palette::SURFACE)
-                        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(Margin::symmetric(10, 6))
+                        .fill(Palette::OK_BG)
+                        .stroke(Stroke::new(1.0_f32, Palette::OK_BORDER))
+                        .corner_radius(CornerRadius::same(Metrics::BUTTON_RADIUS))
+                        .inner_margin(Margin::symmetric(10, 7))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.add(
-                                Label::new(
-                                    RichText::new(&progress.message)
-                                        .size(11.5)
-                                        .color(Palette::SLATE_600),
-                                )
-                                .truncate(),
-                            );
-                        });
-                }
-            }
-
-            ui.add_space(8.0);
-
-            // Action Buttons Row
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
-
-                if is_active {
-                    if ui
-                        .add_enabled_ui(card.can_cancel_installer, |ui| {
-                            secondary_button(
-                                ui,
-                                loc.t("取消", "Cancel"),
-                                Some(vec2(0.0, 28.0)),
-                                12.0,
-                            )
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        actions.push(UiAction::CancelInstaller(client));
-                    }
-                } else {
-                    match eligibility {
-                        DownloadEligibility::NotSignedIn => {
-                            if ui
-                                .add_enabled_ui(!busy, |ui| {
-                                    primary_button(
-                                        ui,
-                                        loc.t("登录后下载", "Sign in to Download"),
-                                        Some(vec2(0.0, 28.0)),
-                                        12.0,
-                                    )
-                                })
-                                .inner
-                                .clicked()
-                            {
-                                actions.push(UiAction::OpenAccountView {
-                                    panel: AccountPanel::Login,
-                                    from_welcome: false,
-                                    post_login_route: Some(WorkspaceRoute::Installers),
-                                });
-                            }
-                        }
-                        DownloadEligibility::NoQuota => {
-                            let dl_label = if is_ready {
-                                loc.t("重新下载", "Re-download")
-                            } else {
-                                loc.t("下载", "Download")
-                            };
-                            ui.add_enabled_ui(false, |ui| {
-                                primary_button(ui, dl_label, Some(vec2(0.0, 28.0)), 12.0)
+                            ui.horizontal(|ui| {
+                                icon_label(
+                                    ui,
+                                    UiIcon::Check,
+                                    loc.t(
+                                        "安装包已下载并通过校验",
+                                        "Installer downloaded & verified",
+                                    ),
+                                    12.0,
+                                    true,
+                                    Palette::OK_INK,
+                                );
                             })
-                            .inner
-                            .on_disabled_hover_text(loc.t(
-                                "当前账号暂无可用额度",
-                                "No active quota on this account",
-                            ));
-
-                            if ui
-                                .add_enabled_ui(!busy, |ui| {
-                                    accent_soft_button(
-                                        ui,
-                                        loc.t("前往账号激活 →", "Activate Quota →"),
-                                        Some(vec2(0.0, 28.0)),
-                                        12.0,
-                                    )
-                                })
-                                .inner
-                                .clicked()
-                            {
-                                actions.push(UiAction::OpenAccountView {
-                                    panel: AccountPanel::Profile,
-                                    from_welcome: false,
-                                    post_login_route: None,
-                                });
-                            }
-                        }
-                        DownloadEligibility::Eligible => {
-                            let dl_label = if is_ready {
-                                loc.t("重新下载", "Re-download")
-                            } else {
-                                loc.t("下载", "Download")
-                            };
-                            let dl_btn = ui
-                                .add_enabled_ui(card.can_prepare_installer, |ui| {
-                                    primary_button(ui, dl_label, Some(vec2(0.0, 28.0)), 12.0)
-                                })
-                                .inner;
-                            let dl_btn = if sandbox {
-                                dl_btn.on_disabled_hover_text(loc.t(
-                                    "沙盒模式不执行实际下载",
-                                    "Downloads are disabled in sandbox mode",
-                                ))
-                            } else {
-                                dl_btn
-                            };
-                            if dl_btn.clicked() {
-                                actions.push(UiAction::PrepareInstaller { client, key: None });
-                            }
-                        }
-                    }
-                }
-
-                if is_ready
-                    && ui
-                        .add_enabled_ui(card.can_open_installer, |ui| {
-                            accent_soft_button(
-                                ui,
-                                loc.t("打开目录", "Open Folder"),
-                                Some(vec2(0.0, 28.0)),
-                                12.0,
-                            )
-                        })
-                        .inner
-                        .clicked()
-                {
-                    actions.push(UiAction::OpenInstaller(client));
-                }
-
-                if ui
-                    .add_enabled_ui(card.can_official_download, |ui| {
-                        secondary_button(
-                            ui,
-                            loc.t("官方下载", "Official"),
-                            Some(vec2(0.0, 28.0)),
-                            12.0,
-                        )
-                    })
-                    .inner
-                    .clicked()
-                {
-                    actions.push(UiAction::OpenOfficialDownload(client));
-                }
-
-                if quiet_button_colored(
-                    ui,
-                    loc.t("去配置 →", "Configure →"),
-                    11.5,
-                    Palette::ACCENT_INK,
-                )
-                .clicked()
-                {
-                    actions.push(UiAction::SelectClient(client));
-                    actions.push(UiAction::Navigate(WorkspaceRoute::Clients));
-                }
-            });
-
-            if !is_active {
-                match eligibility {
-                    DownloadEligibility::NotSignedIn => {
-                        ui.add_space(4.0);
-                        ui.add(
-                            Label::new(
-                                RichText::new(loc.t(
-                                    "登录账号且有可用额度即可直接下载",
-                                    "Sign in with active quota to download directly",
-                                ))
-                                .size(11.0)
-                                .color(Palette::MUTED),
-                            )
-                            .truncate(),
-                        );
-                    }
-                    DownloadEligibility::NoQuota => {
-                        ui.add_space(4.0);
-                        ui.add(
-                            Label::new(
-                                RichText::new(loc.t(
-                                    "暂无可用额度，兑换体验卡 / 月卡激活码或绑定自有模型 Key 后可下载",
-                                    "No quota yet; redeem a plan code or bind your own model key to download",
-                                ))
-                                .size(11.0)
-                                .color(Palette::WARN_INK),
-                            )
-                            .truncate(),
-                        );
-                    }
-                    DownloadEligibility::Eligible => {}
-                }
-            }
-        });
-}
-
-fn render_direct_tool_strip(
-    ui: &mut Ui,
-    model: &AppModel,
-    client: Client,
-    actions: &mut Vec<UiAction>,
-) {
-    let loc = model.locale;
-    let card = model.client_card_view(client);
-
-    card_frame()
-        .inner_margin(Margin::symmetric(13, 8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.allocate_ui_with_layout(
-                vec2(ui.available_width(), 30.0),
-                Layout::right_to_left(Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-
-                    if quiet_button_colored(
-                        ui,
-                        loc.t("去配置 →", "Configure →"),
-                        11.5,
-                        Palette::ACCENT_INK,
-                    )
-                    .clicked()
-                    {
-                        actions.push(UiAction::SelectClient(client));
-                        actions.push(UiAction::Navigate(WorkspaceRoute::Clients));
-                    }
-
-                    if ui
-                        .add_enabled_ui(card.can_official_download, |ui| {
-                            secondary_button(
-                                ui,
-                                loc.t("官方下载", "Official"),
-                                Some(vec2(0.0, 26.0)),
-                                11.5,
-                            )
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        actions.push(UiAction::OpenOfficialDownload(client));
-                    }
-
-                    if let Some(hint) = card.install_hint
-                        && quiet_button(ui, loc.t("复制命令", "Copy Cmd"), 11.5)
-                            .on_hover_text(hint)
-                            .clicked()
-                    {
+                            .response
+                            .on_hover_text(&progress.message);
+                        });
+                } else if let Some(hint) = card.install_hint {
+                    if copyable_value_box(ui, hint, loc.t("复制", "Copy"), false, true, loc) {
                         let toast = if loc.is_en() {
                             format!("Copied install command: {hint}")
                         } else {
@@ -577,50 +427,186 @@ fn render_direct_tool_strip(
                             toast: Some(toast),
                         });
                     }
+                } else {
+                    let channel_text = if is_relay {
+                        loc.t(
+                            "官方签名安装包 · 自动校验",
+                            "Signed installer · Auto-verified",
+                        )
+                    } else {
+                        loc.t(
+                            "官方桌面端 · 官网直链下载",
+                            "Official desktop app · Direct download",
+                        )
+                    };
+                    Frame::new()
+                        .fill(Palette::SURFACE_2)
+                        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                        .corner_radius(CornerRadius::same(Metrics::BUTTON_RADIUS))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.allocate_ui_with_layout(
+                                vec2(ui.available_width(), 24.0),
+                                Layout::right_to_left(Align::Center),
+                                |ui| {
+                                    pill_chip(
+                                        ui,
+                                        card.protocol_label,
+                                        Palette::CARD,
+                                        Palette::BORDER,
+                                        Palette::SLATE_600,
+                                    );
+                                    let left_w = ui.available_width().max(60.0);
+                                    ui.allocate_ui_with_layout(
+                                        vec2(left_w, 22.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new(channel_text)
+                                                        .size(12.0)
+                                                        .color(Palette::SLATE_600),
+                                                )
+                                                .truncate(),
+                                            );
+                                        },
+                                    );
+                                },
+                            );
+                        });
+                }
+            });
 
-                    let left_w = ui.available_width().max(120.0);
+            ui.add_space(10.0);
+            horizontal_divider(ui);
+            ui.add_space(8.0);
+
+            // 4. Pinned 32px Footer Action Bar
+            ui.allocate_ui_with_layout(
+                vec2(inner_w, 32.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    if quiet_link_with_arrow(
+                        ui,
+                        loc.t("去配置", "Configure"),
+                        12.5,
+                        Palette::ACCENT_INK,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::SelectClient(client));
+                        actions.push(UiAction::Navigate(WorkspaceRoute::Clients));
+                    }
+
+                    let left_w = ui.available_width().max(100.0);
                     ui.allocate_ui_with_layout(
-                        vec2(left_w, 28.0),
+                        vec2(left_w, 32.0),
                         Layout::left_to_right(Align::Center),
                         |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(
-                                RichText::new(card.display_name)
-                                    .size(13.5)
-                                    .strong()
-                                    .color(Palette::INK),
-                            );
-                            let ver_label = if let Some(ver) = &card.version {
-                                if ver.starts_with('v') {
-                                    ver.clone()
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            if is_relay {
+                                if is_active {
+                                    if ui
+                                        .add_enabled_ui(card.can_cancel_installer, |ui| {
+                                            secondary_button(
+                                                ui,
+                                                loc.t("取消", "Cancel"),
+                                                Some(vec2(0.0, 30.0)),
+                                                12.5,
+                                            )
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        actions.push(UiAction::CancelInstaller(client));
+                                    }
+                                } else if is_ready {
+                                    if ui
+                                        .add_enabled_ui(card.can_open_installer, |ui| {
+                                            accent_soft_button(
+                                                ui,
+                                                loc.t("打开目录", "Open Folder"),
+                                                Some(vec2(0.0, 30.0)),
+                                                12.5,
+                                            )
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        actions.push(UiAction::OpenInstaller(client));
+                                    }
+                                    if eligibility == DownloadEligibility::Eligible
+                                        && ui
+                                            .add_enabled_ui(card.can_prepare_installer, |ui| {
+                                                quiet_button(
+                                                    ui,
+                                                    loc.t("重新下载", "Re-download"),
+                                                    12.0,
+                                                )
+                                            })
+                                            .inner
+                                            .clicked()
+                                    {
+                                        actions
+                                            .push(UiAction::PrepareInstaller { client, key: None });
+                                    }
                                 } else {
-                                    format!("v{ver}")
+                                    let can_dl = eligibility == DownloadEligibility::Eligible
+                                        && card.can_prepare_installer;
+                                    let btn = ui
+                                        .add_enabled_ui(can_dl, |ui| {
+                                            primary_button(
+                                                ui,
+                                                loc.t("下载安装包", "Download"),
+                                                Some(vec2(0.0, 30.0)),
+                                                12.5,
+                                            )
+                                        })
+                                        .inner;
+                                    let btn = if sandbox {
+                                        btn.on_disabled_hover_text(loc.t(
+                                            "沙盒模式不执行实际下载",
+                                            "Downloads are disabled in sandbox mode",
+                                        ))
+                                    } else if eligibility == DownloadEligibility::NotSignedIn {
+                                        btn.on_disabled_hover_text(
+                                            loc.t("请先登录账号", "Sign in to enable download"),
+                                        )
+                                    } else if eligibility == DownloadEligibility::NoQuota {
+                                        btn.on_disabled_hover_text(loc.t(
+                                            "请先激活套餐或绑定自有 Key",
+                                            "Activate a plan or bind your own key first",
+                                        ))
+                                    } else {
+                                        btn
+                                    };
+                                    if btn.clicked() {
+                                        actions
+                                            .push(UiAction::PrepareInstaller { client, key: None });
+                                    }
                                 }
-                            } else if card.installed {
-                                loc.t("已安装", "Installed").to_owned()
-                            } else {
-                                loc.t("未安装", "Not Installed").to_owned()
-                            };
-                            ui.label(RichText::new(ver_label).size(11.5).color(Palette::MUTED));
-                            status_badge(ui, card.badge_text, card.badge_tone);
-                            pill_chip(
-                                ui,
-                                card.protocol_label,
-                                Palette::SURFACE_2,
-                                Palette::BORDER,
-                                Palette::SLATE_600,
-                            );
-                            if let Some(hint) = card.install_hint {
-                                ui.add(
-                                    Label::new(
-                                        RichText::new(hint)
-                                            .monospace()
-                                            .size(11.0)
-                                            .color(Palette::MUTED),
+
+                                if !is_active
+                                    && card.can_official_download
+                                    && external_link(ui, loc.t("官网", "Official"), 12.5, true)
+                                        .clicked()
+                                {
+                                    actions.push(UiAction::OpenOfficialDownload(client));
+                                }
+                            } else if ui
+                                .add_enabled_ui(card.can_official_download, |ui| {
+                                    accent_soft_button(
+                                        ui,
+                                        loc.t("官方下载", "Official Download"),
+                                        Some(vec2(0.0, 30.0)),
+                                        12.5,
                                     )
-                                    .truncate(),
-                                )
-                                .on_hover_text(hint);
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                actions.push(UiAction::OpenOfficialDownload(client));
                             }
                         },
                     );

@@ -24,7 +24,7 @@ impl Palette {
     pub const INK: Color32 = Color32::from_rgb(0x0f, 0x17, 0x2a);
     pub const INK_SUB: Color32 = Color32::from_rgb(0x33, 0x41, 0x55);
     pub const SLATE_600: Color32 = Color32::from_rgb(0x47, 0x55, 0x69);
-    pub const MUTED: Color32 = Color32::from_rgb(0x52, 0x60, 0x71);
+    pub const MUTED: Color32 = Color32::from_rgb(0x47, 0x55, 0x69);
     pub const PLACEHOLDER: Color32 = Color32::from_rgb(0x64, 0x74, 0x8b);
 
     // Refined borders, dividers & inputs
@@ -84,12 +84,26 @@ impl Palette {
 pub struct Metrics;
 
 impl Metrics {
-    pub const CARD_RADIUS: u8 = 11;
-    pub const BUTTON_RADIUS: u8 = 7;
+    pub const CARD_RADIUS: u8 = 12;
+    pub const BUTTON_RADIUS: u8 = 8;
     pub const PILL_RADIUS: u8 = 12;
     pub const HEADER_HEIGHT: f32 = 46.0;
     pub const SIDEBAR_WIDTH: f32 = 188.0;
     pub const STATUS_BAR_HEIGHT: f32 = 28.0;
+}
+
+pub fn semibold_family() -> FontFamily {
+    FontFamily::Name("SemiBold".into())
+}
+
+pub fn semibold_font_id(size: f32) -> FontId {
+    FontId::new(size, semibold_family())
+}
+
+pub fn text_semibold(text: impl Into<String>, size: f32, color: Color32) -> egui::RichText {
+    egui::RichText::new(text)
+        .font(semibold_font_id(size))
+        .color(color)
 }
 
 pub fn configure_visuals(ctx: &egui::Context) {
@@ -103,10 +117,10 @@ pub fn configure_visuals(ctx: &egui::Context) {
         .insert(TextStyle::Button, FontId::proportional(13.0));
     style
         .text_styles
-        .insert(TextStyle::Heading, FontId::proportional(16.5));
+        .insert(TextStyle::Heading, semibold_font_id(16.5));
     style
         .text_styles
-        .insert(TextStyle::Small, FontId::proportional(11.5));
+        .insert(TextStyle::Small, FontId::proportional(12.0));
     style
         .text_styles
         .insert(TextStyle::Monospace, FontId::monospace(12.5));
@@ -302,7 +316,7 @@ fn extract_name_strings(name_table: &[u8]) -> Vec<String> {
     out
 }
 
-fn score_cjk_face_names(names: &[String]) -> i32 {
+fn score_cjk_face_names(names: &[String], want_bold: bool) -> i32 {
     if names.is_empty() {
         return 0;
     }
@@ -311,10 +325,12 @@ fn score_cjk_face_names(names: &[String]) -> i32 {
 
     if joined.contains("pingfang sc") || joined.contains("pingfangsc") {
         score += 100;
-    } else if joined.contains("microsoft yahei") && !joined.contains("microsoft yahei ui") {
-        score += 95;
-    } else if joined.contains("microsoft yahei")
-        || joined.contains("hiragino sans gb")
+    } else if joined.contains("microsoft yahei ui") {
+        // Microsoft YaHei UI matches Segoe UI vertical metrics on Windows.
+        score += 100;
+    } else if joined.contains("microsoft yahei") {
+        score += 90;
+    } else if joined.contains("hiragino sans gb")
         || joined.contains("noto sans cjk sc")
         || joined.contains("source han sans sc")
         || joined.contains("songti sc")
@@ -328,23 +344,43 @@ fn score_cjk_face_names(names: &[String]) -> i32 {
         score += 40;
     }
 
-    if joined.contains("regular") {
-        score += 20;
+    if want_bold {
+        if joined.contains("semibold") {
+            score += 28;
+        } else if joined.contains("bold") {
+            score += 24;
+        } else if joined.contains("medium") {
+            score += 12;
+        }
+        if joined.contains("regular") {
+            score -= 10;
+        }
+        if joined.contains("light") || joined.contains("ultralight") || joined.contains("thin") {
+            score -= 24;
+        }
+        if joined.contains("heavy") {
+            score -= 6;
+        }
+    } else {
+        if joined.contains("regular") {
+            score += 20;
+        }
+        if joined.contains("bold")
+            || joined.contains("semibold")
+            || joined.contains("ultralight")
+            || joined.contains("thin")
+            || joined.contains("heavy")
+        {
+            score -= 18;
+        }
+        if joined.contains("light") {
+            score -= 8;
+        }
+        if joined.contains("medium") {
+            score -= 4;
+        }
     }
-    if joined.contains("bold")
-        || joined.contains("semibold")
-        || joined.contains("ultralight")
-        || joined.contains("thin")
-        || joined.contains("heavy")
-    {
-        score -= 15;
-    }
-    if joined.contains("light") {
-        score -= 8;
-    }
-    if joined.contains("medium") {
-        score -= 4;
-    }
+
     if joined.contains(" hk")
         || joined.contains("pingfanghk")
         || joined.contains(" tc")
@@ -359,8 +395,8 @@ fn score_cjk_face_names(names: &[String]) -> i32 {
 }
 
 /// Validates SFNT/TTC font bytes so `epaint` never panics on corrupt/truncated system font files,
-/// and selects the preferred Simplified Chinese Regular face index for `.ttc` collections.
-pub fn validate_and_select_font_face(bytes: &[u8]) -> Option<u32> {
+/// and selects the preferred Simplified Chinese Regular or SemiBold/Bold face index for `.ttc` collections.
+pub fn validate_and_select_font_face_weighted(bytes: &[u8], want_bold: bool) -> Option<u32> {
     if bytes.len() < 12 {
         return None;
     }
@@ -383,7 +419,7 @@ pub fn validate_and_select_font_face(bytes: &[u8]) -> Option<u32> {
             let offset = read_u32_be(bytes, 12 + idx * 4)? as usize;
             let name_table = validate_sfnt_face(bytes, offset)?;
             let names = name_table.map(extract_name_strings).unwrap_or_default();
-            let score = score_cjk_face_names(&names);
+            let score = score_cjk_face_names(&names, want_bold);
             let idx_u32 = u32::try_from(idx).ok()?;
             if best.is_none_or(|(_, best_score)| score > best_score) {
                 best = Some((idx_u32, score));
@@ -396,35 +432,55 @@ pub fn validate_and_select_font_face(bytes: &[u8]) -> Option<u32> {
     Some(0)
 }
 
-fn cjk_font_candidates() -> Vec<PathBuf> {
+/// Validates SFNT/TTC font bytes and selects the preferred Simplified Chinese Regular face index.
+pub fn validate_and_select_font_face(bytes: &[u8]) -> Option<u32> {
+    validate_and_select_font_face_weighted(bytes, false)
+}
+
+#[cfg(windows)]
+fn windows_font_paths(names: &[&str]) -> Vec<PathBuf> {
     let mut paths = Vec::new();
+    if let Some(windir) = std::env::var_os("WINDIR") {
+        let fonts_dir = PathBuf::from(windir).join("Fonts");
+        for name in names {
+            paths.push(fonts_dir.join(name));
+        }
+    }
+    for name in names {
+        let fallback = PathBuf::from(r"C:\Windows\Fonts").join(name);
+        if !paths.contains(&fallback) {
+            paths.push(fallback);
+        }
+    }
+    paths
+}
+
+fn load_first_valid_font(candidates: &[PathBuf], want_bold: bool) -> Option<FontData> {
+    for candidate in candidates {
+        let Ok(bytes) = std::fs::read(candidate) else {
+            continue;
+        };
+        let Some(face_index) = validate_and_select_font_face_weighted(&bytes, want_bold) else {
+            continue;
+        };
+        let mut data = FontData::from_owned(bytes);
+        data.index = face_index;
+        return Some(data);
+    }
+    None
+}
+
+fn cjk_font_candidates() -> Vec<PathBuf> {
     #[cfg(windows)]
     {
-        if let Some(windir) = std::env::var_os("WINDIR") {
-            let fonts_dir = PathBuf::from(windir).join("Fonts");
-            for name in ["msyh.ttc", "simhei.ttf", "simsun.ttc"] {
-                paths.push(fonts_dir.join(name));
-            }
-        }
-        for fallback in [
-            r"C:\Windows\Fonts\msyh.ttc",
-            r"C:\Windows\Fonts\simhei.ttf",
-            r"C:\Windows\Fonts\simsun.ttc",
-        ] {
-            let candidate = PathBuf::from(fallback);
-            if !paths.contains(&candidate) {
-                paths.push(candidate);
-            }
-        }
+        windows_font_paths(&["msyh.ttc", "simhei.ttf", "simsun.ttc"])
     }
     #[cfg(target_os = "macos")]
     {
-        for fallback in [
-            "/System/Library/Fonts/PingFang.ttc",
-            "/System/Library/Fonts/Hiragino Sans GB.ttc",
-        ] {
-            paths.push(PathBuf::from(fallback));
-        }
+        let mut paths = vec![
+            PathBuf::from("/System/Library/Fonts/PingFang.ttc"),
+            PathBuf::from("/System/Library/Fonts/Hiragino Sans GB.ttc"),
+        ];
         // macOS 15+ may place PingFang.ttc inside MobileAsset_Font7 asset bundles.
         if let Ok(entries) =
             std::fs::read_dir("/System/Library/AssetsV2/com_apple_MobileAsset_Font7")
@@ -444,46 +500,149 @@ fn cjk_font_candidates() -> Vec<PathBuf> {
         ] {
             paths.push(PathBuf::from(fallback));
         }
+        paths
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        for fallback in [
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-        ] {
-            paths.push(PathBuf::from(fallback));
+        vec![
+            PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+            PathBuf::from("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"),
+            PathBuf::from("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"),
+        ]
+    }
+}
+
+fn cjk_bold_font_candidates() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        windows_font_paths(&["msyhbd.ttc", "msyh.ttc"])
+    }
+    #[cfg(target_os = "macos")]
+    {
+        cjk_font_candidates()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        vec![
+            PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"),
+            PathBuf::from("/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc"),
+        ]
+    }
+}
+
+fn latin_regular_font_candidates() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        windows_font_paths(&["segoeui.ttf"])
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+fn latin_semibold_font_candidates() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        windows_font_paths(&["seguisb.ttf", "segoeuib.ttf"])
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+fn mono_font_candidates() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        windows_font_paths(&["CascadiaMono.ttf", "CascadiaCode.ttf", "consola.ttf"])
+    }
+    #[cfg(target_os = "macos")]
+    {
+        vec![
+            PathBuf::from("/System/Library/Fonts/SFNSMono.ttf"),
+            PathBuf::from("/System/Library/Fonts/Menlo.ttc"),
+        ]
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        vec![PathBuf::from(
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        )]
+    }
+}
+
+pub fn build_font_definitions() -> FontDefinitions {
+    let mut fonts = FontDefinitions::default();
+
+    let mut prop_front: Vec<String> = Vec::new();
+    let mut sb_front: Vec<String> = Vec::new();
+    let mut mono_front: Vec<String> = Vec::new();
+
+    if let Some(latin_reg) = load_first_valid_font(&latin_regular_font_candidates(), false) {
+        let name = "system_latin_regular".to_owned();
+        fonts.font_data.insert(name.clone(), Arc::new(latin_reg));
+        prop_front.push(name);
+    }
+
+    if let Some(latin_sb) = load_first_valid_font(&latin_semibold_font_candidates(), true) {
+        let name = "system_latin_semibold".to_owned();
+        fonts.font_data.insert(name.clone(), Arc::new(latin_sb));
+        sb_front.push(name);
+    }
+
+    let mut cjk_reg_name: Option<String> = None;
+    if let Some(cjk_reg) = load_first_valid_font(&cjk_font_candidates(), false) {
+        let name = "system_cjk_regular".to_owned();
+        fonts.font_data.insert(name.clone(), Arc::new(cjk_reg));
+        prop_front.push(name.clone());
+        cjk_reg_name = Some(name);
+    }
+
+    if let Some(cjk_sb) = load_first_valid_font(&cjk_bold_font_candidates(), true) {
+        let name = "system_cjk_semibold".to_owned();
+        fonts.font_data.insert(name.clone(), Arc::new(cjk_sb));
+        sb_front.push(name);
+    } else if let Some(ref reg_name) = cjk_reg_name {
+        sb_front.push(reg_name.clone());
+    }
+
+    if let Some(mono) = load_first_valid_font(&mono_font_candidates(), false) {
+        let name = "system_mono".to_owned();
+        fonts.font_data.insert(name.clone(), Arc::new(mono));
+        mono_front.push(name);
+    }
+
+    // Prepend native crisp fonts ahead of egui's Ubuntu-Light default in Proportional.
+    let prop_family = fonts.families.entry(FontFamily::Proportional).or_default();
+    for name in prop_front.iter().rev() {
+        prop_family.insert(0, name.clone());
+    }
+    let prop_snapshot = prop_family.clone();
+
+    // Register true SemiBold family with full Proportional fallback chain.
+    let mut sb_chain = sb_front;
+    for fallback in &prop_snapshot {
+        if !sb_chain.contains(fallback) {
+            sb_chain.push(fallback.clone());
         }
     }
-    paths
+    fonts.families.insert(semibold_family(), sb_chain);
+
+    // Prepend native crisp monospace fonts ahead of Hack, with CJK fallback at tail.
+    let mono_family = fonts.families.entry(FontFamily::Monospace).or_default();
+    for name in mono_front.iter().rev() {
+        mono_family.insert(0, name.clone());
+    }
+    if let Some(reg_name) = cjk_reg_name {
+        mono_family.push(reg_name);
+    }
+
+    fonts
 }
 
 pub fn configure_fonts(ctx: &egui::Context) {
-    let mut fonts = FontDefinitions::default();
-    for candidate in cjk_font_candidates() {
-        let Ok(bytes) = std::fs::read(&candidate) else {
-            continue;
-        };
-        let Some(face_index) = validate_and_select_font_face(&bytes) else {
-            continue;
-        };
-        let font_name = "system_cjk".to_owned();
-        let mut data = FontData::from_owned(bytes);
-        data.index = face_index;
-        fonts.font_data.insert(font_name.clone(), Arc::new(data));
-        fonts
-            .families
-            .entry(FontFamily::Proportional)
-            .or_default()
-            .push(font_name.clone());
-        fonts
-            .families
-            .entry(FontFamily::Monospace)
-            .or_default()
-            .push(font_name);
-        break;
-    }
-    ctx.set_fonts(fonts);
+    ctx.set_fonts(build_font_definitions());
 }
 
 pub fn load_window_icon() -> Option<IconData> {
@@ -517,10 +676,7 @@ mod tests {
         let mut records = Vec::new();
         for (name_id, text) in entries {
             let offset = storage.len() as u16;
-            let utf16: Vec<u8> = text
-                .encode_utf16()
-                .flat_map(u16::to_be_bytes)
-                .collect();
+            let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
             let len = utf16.len() as u16;
             storage.extend_from_slice(&utf16);
             records.extend_from_slice(&3u16.to_be_bytes()); // platform_id = Windows
@@ -608,7 +764,10 @@ mod tests {
         assert_eq!(Palette::ACCENT, Color32::from_rgb(0x0e, 0x74, 0x90));
         assert_eq!(Palette::OK_SOLID, Color32::from_rgb(0x05, 0x96, 0x69));
         assert_eq!(Palette::OK_SOLID_HOVER, Color32::from_rgb(0x04, 0x78, 0x57));
-        assert_eq!(Palette::OK_SOLID_ACTIVE, Color32::from_rgb(0x06, 0x5f, 0x46));
+        assert_eq!(
+            Palette::OK_SOLID_ACTIVE,
+            Color32::from_rgb(0x06, 0x5f, 0x46)
+        );
         assert_eq!(Palette::CLOSE_HOVER, Color32::from_rgb(0xdc, 0x26, 0x26));
 
         // Verify WCAG AA (>= 4.5:1) contrast on both white cards and canvas surface
@@ -664,10 +823,57 @@ mod tests {
         ttc.extend_from_slice(&face2);
 
         assert_eq!(validate_and_select_font_face(&ttc), Some(2));
+        assert_eq!(validate_and_select_font_face_weighted(&ttc, true), Some(1));
 
         // Truncating the TTC must reject the whole file safely.
         ttc.truncate(face2_offset + 8);
         assert_eq!(validate_and_select_font_face(&ttc), None);
+    }
+
+    #[test]
+    fn ttc_validator_prefers_microsoft_yahei_ui_over_plain_yahei() {
+        let header_len = 12 + 2 * 4;
+        let face0 = build_minimal_sfnt(header_len, "Microsoft YaHei", "Regular");
+        let face1_offset = header_len + face0.len();
+        let face1 = build_minimal_sfnt(face1_offset, "Microsoft YaHei UI", "Regular");
+
+        let mut ttc = Vec::new();
+        ttc.extend_from_slice(b"ttcf");
+        ttc.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        ttc.extend_from_slice(&2u32.to_be_bytes());
+        ttc.extend_from_slice(&(header_len as u32).to_be_bytes());
+        ttc.extend_from_slice(&(face1_offset as u32).to_be_bytes());
+        ttc.extend_from_slice(&face0);
+        ttc.extend_from_slice(&face1);
+
+        assert_eq!(validate_and_select_font_face_weighted(&ttc, false), Some(1));
+    }
+
+    #[test]
+    fn font_definitions_register_semibold_and_prioritize_native_fonts() {
+        let defs = build_font_definitions();
+        let sb = defs
+            .families
+            .get(&semibold_family())
+            .expect("SemiBold family must be registered");
+        assert!(!sb.is_empty());
+
+        let prop = defs
+            .families
+            .get(&FontFamily::Proportional)
+            .expect("Proportional family must exist");
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                prop.first().map(String::as_str),
+                Some("system_latin_regular")
+            );
+            assert_eq!(
+                sb.first().map(String::as_str),
+                Some("system_latin_semibold")
+            );
+        }
+        let _ = prop;
     }
 
     #[test]

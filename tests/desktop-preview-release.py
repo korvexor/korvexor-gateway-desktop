@@ -4,6 +4,7 @@ import io
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -256,7 +257,12 @@ class PreviewReleaseTests(unittest.TestCase):
                     patch.object(preview, 'publish_github_release') as publish:
                 preview.publish_r2(self.version, self.sha, staged)
                 self.assertEqual(len(uploaded), 6)
-                publish.assert_called_once_with(self.version, self.sha, download_host='dl.korvexor.com')
+                publish.assert_called_once_with(
+                    self.version,
+                    self.sha,
+                    download_host='dl.korvexor.com',
+                    published_platforms=('windows-x64', 'macos-arm64', 'macos-x86_64'),
+                )
 
             # Tampering with staged artifact fails closed before touching R2
             first_name = next(iter(expected_bytes))
@@ -336,6 +342,8 @@ class PreviewReleaseTests(unittest.TestCase):
                     return io.BytesIO(b'')
                 if method == 'GET' and host == 'dl.korvexor.com':
                     if path == '/v1/desktop-updates/latest.json':
+                        if 'bytes' not in uploaded_manifest:
+                            raise preview.PreviewHTTPError('GET', host, 404, 200)
                         return io.BytesIO(uploaded_manifest['bytes'])
                     tail = path.rsplit('/', 1)[-1]
                     if tail.endswith('.sha256'):
@@ -370,7 +378,12 @@ class PreviewReleaseTests(unittest.TestCase):
                     self.assertTrue(entry['url'].startswith('https://dl.korvexor.com/v1/desktop-updates/artifacts/0.4.0/'))
                     self.assertEqual(len(entry['sha256']), 64)
                     self.assertGreater(entry['size'], 0)
-                publish.assert_called_once_with(version, self.sha, download_host='dl.korvexor.com')
+                publish.assert_called_once_with(
+                    version,
+                    self.sha,
+                    download_host='dl.korvexor.com',
+                    published_platforms=('windows-x64', 'macos-arm64', 'macos-x86_64'),
+                )
 
             # Missing .sig fails closed before touching R2.
             (staged / f'korvexor-gateway-desktop-{version}-windows-x64.msi.sig').unlink()
@@ -436,6 +449,378 @@ class PreviewReleaseTests(unittest.TestCase):
                     sleep=fake_sleep,
                 )
         self.assertEqual(sleeps, [5, 5, 5])
+
+    def _stage_selected(self, root, version, stage_kinds, *, with_sigs=True):
+        src = root / 'src'
+        staged = root / 'staged'
+        src.mkdir(parents=True, exist_ok=True)
+        expected_bytes = {}
+        expected_digests = {}
+        expected_sigs = {}
+        for stage_kind in stage_kinds:
+            _, suffix = preview.STAGE_TYPES[stage_kind]
+            raw = f'payload-{version}-{stage_kind}'.encode('utf-8')
+            source_file = src / f'raw-{version}-{stage_kind}.{suffix}'
+            source_file.write_bytes(raw)
+            digest = preview.stage_artifact(version, stage_kind, source_file, staged)
+            fname, _ = preview.stage_filename(version, stage_kind)
+            expected_bytes[fname] = raw
+            expected_digests[fname] = digest
+            if with_sigs and (stage_kind == 'windows-x64' or stage_kind.endswith('-updater')):
+                sig_bytes = (
+                    'untrusted comment: signature from minisign secret key\n'
+                    'RUQBAgMEBQYHCKgrpMz6hHHE51DsyCl969L1xyIegz68BP11UqaTR3hOdR+05OUHDID308+TNb7DQwxUsTTsvHYx5kziJLxsXw0=\n'
+                    f'trusted comment: timestamp:1700000000\tfile:{fname}\tversion:{version}\n'
+                    'JIpe8cuMr7isyTwtXHY8Twrk4XQALImve6E0lMa+s2eCOE8xgsiB4Y5NOUrxBNl+4O6o1PHvKM3rhzxO8SyLAg==\n'
+                ).encode('utf-8')
+                (staged / f'{fname}.sig').write_bytes(sig_bytes)
+                expected_sigs[fname] = sig_bytes
+        return staged, expected_bytes, expected_digests, expected_sigs
+
+    def test_windows_first_then_macos_backfill_merges_latest_json_and_new_version_replaces_cleanly(self):
+        valid_env = {
+            'R2_ACCOUNT_ID': '0123456789abcdef0123456789abcdef',
+            'R2_ACCESS_KEY_ID': 'ak-test',
+            'R2_SECRET_ACCESS_KEY': 'sk-test',
+        }
+        r2_store = {}
+
+        def make_fake_request(uploaded_paths):
+            def fake_request(method, path, *, host=preview.HOST, expected=200, headers=None, body=None, timeout=60):
+                if method == 'PUT' and host.endswith('.r2.cloudflarestorage.com'):
+                    raw = body if isinstance(body, bytes) else body.read()
+                    self.assertEqual(hashlib.sha256(raw).hexdigest(), headers['x-amz-content-sha256'])
+                    key = path.removeprefix('/korvexor-downloads/')
+                    r2_store[key] = raw
+                    uploaded_paths.append(key)
+                    return io.BytesIO(b'')
+                if method == 'GET' and host == 'dl.korvexor.com':
+                    key = path.lstrip('/')
+                    if key not in r2_store:
+                        raise preview.PreviewHTTPError('GET', host, 404, 200)
+                    return io.BytesIO(r2_store[key])
+                raise AssertionError(f'unexpected request {method} {host}{path}')
+            return fake_request
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+
+            # 1) First publish: 0.6.0 windows-only (latest.json returns 404 initially)
+            win_stage, _, _, _ = self._stage_selected(root / 'v060-win', '0.6.0', ['windows-x64'])
+            win_uploads = []
+            with patch.dict('os.environ', valid_env, clear=True), \
+                    patch.object(preview, 'tag_source', return_value=None), \
+                    patch.object(preview, 'request', side_effect=make_fake_request(win_uploads)), \
+                    patch.object(preview, 'publish_github_release') as publish:
+                preview.publish_r2('0.6.0', self.sha, win_stage, with_updater=True, platforms='windows-only')
+                # msi + sha256 + sig + latest.json = 4 uploads
+                self.assertEqual(len(win_uploads), 4)
+                publish.assert_called_once_with(
+                    '0.6.0',
+                    self.sha,
+                    download_host='dl.korvexor.com',
+                    published_platforms=('windows-x64',),
+                )
+
+            manifest_v060_win = json.loads(r2_store['v1/desktop-updates/latest.json'].decode('utf-8'))
+            self.assertEqual(manifest_v060_win['version'], '0.6.0')
+            self.assertEqual(set(manifest_v060_win['platforms']), {'windows-x86_64'})
+            win_entry_original = dict(manifest_v060_win['platforms']['windows-x86_64'])
+
+            # 2) Async backfill: 0.6.0 macos-arm64-only merges darwin-aarch64 while preserving windows-x86_64
+            arm_stage, _, _, _ = self._stage_selected(
+                root / 'v060-arm64', '0.6.0', ['macos-arm64', 'macos-arm64-updater']
+            )
+            arm_uploads = []
+            with patch.dict('os.environ', valid_env, clear=True), \
+                    patch.object(preview, 'tag_source', return_value=self.sha), \
+                    patch.object(preview, 'request', side_effect=make_fake_request(arm_uploads)), \
+                    patch.object(preview, 'publish_github_release') as publish:
+                preview.publish_r2('0.6.0', self.sha, arm_stage, with_updater=True, platforms='macos-arm64-only')
+                # dmg + dmg.sha256 + app.tar.gz + app.tar.gz.sha256 + app.tar.gz.sig + latest.json = 6 uploads
+                self.assertEqual(len(arm_uploads), 6)
+                publish.assert_called_once_with(
+                    '0.6.0',
+                    self.sha,
+                    download_host='dl.korvexor.com',
+                    published_platforms=('windows-x64', 'macos-arm64'),
+                )
+
+            manifest_v060_arm = json.loads(r2_store['v1/desktop-updates/latest.json'].decode('utf-8'))
+            self.assertEqual(manifest_v060_arm['version'], '0.6.0')
+            self.assertEqual(set(manifest_v060_arm['platforms']), {'windows-x86_64', 'darwin-aarch64'})
+            self.assertEqual(manifest_v060_arm['platforms']['windows-x86_64'], win_entry_original)
+            self.assertTrue(
+                manifest_v060_arm['platforms']['darwin-aarch64']['url'].endswith(
+                    '/0.6.0/korvexor-gateway-desktop-0.6.0-macos-arm64.app.tar.gz'
+                )
+            )
+
+            # 3) Async backfill: 0.6.0 macos-only merges both darwin-aarch64 and darwin-x86_64, still preserving windows-x86_64
+            mac_stage, _, _, _ = self._stage_selected(
+                root / 'v060-mac',
+                '0.6.0',
+                ['macos-arm64', 'macos-arm64-updater', 'macos-x86_64', 'macos-x86_64-updater'],
+            )
+            mac_uploads = []
+            with patch.dict('os.environ', valid_env, clear=True), \
+                    patch.object(preview, 'tag_source', return_value=self.sha), \
+                    patch.object(preview, 'request', side_effect=make_fake_request(mac_uploads)), \
+                    patch.object(preview, 'publish_github_release') as publish:
+                preview.publish_r2('0.6.0', self.sha, mac_stage, with_updater=True, platforms='macos-only')
+                # 2*(dmg + sha256 + tar.gz + sha256 + sig) + latest.json = 11 uploads
+                self.assertEqual(len(mac_uploads), 11)
+                publish.assert_called_once_with(
+                    '0.6.0',
+                    self.sha,
+                    download_host='dl.korvexor.com',
+                    published_platforms=('windows-x64', 'macos-arm64', 'macos-x86_64'),
+                )
+
+            manifest_v060_full = json.loads(r2_store['v1/desktop-updates/latest.json'].decode('utf-8'))
+            self.assertEqual(manifest_v060_full['version'], '0.6.0')
+            self.assertEqual(
+                set(manifest_v060_full['platforms']),
+                {'windows-x86_64', 'darwin-aarch64', 'darwin-x86_64'},
+            )
+            self.assertEqual(manifest_v060_full['platforms']['windows-x86_64'], win_entry_original)
+
+            # 4) New version 0.6.1 windows-only replaces old 0.6.0 latest.json cleanly (no cross-version mix!)
+            win061_stage, _, _, _ = self._stage_selected(root / 'v061-win', '0.6.1', ['windows-x64'])
+            win061_uploads = []
+            with patch.dict('os.environ', valid_env, clear=True), \
+                    patch.object(preview, 'tag_source', return_value=None), \
+                    patch.object(preview, 'request', side_effect=make_fake_request(win061_uploads)), \
+                    patch.object(preview, 'publish_github_release') as publish:
+                preview.publish_r2('0.6.1', self.sha, win061_stage, with_updater=True, platforms='windows-only')
+                publish.assert_called_once_with(
+                    '0.6.1',
+                    self.sha,
+                    download_host='dl.korvexor.com',
+                    published_platforms=('windows-x64',),
+                )
+
+            manifest_v061 = json.loads(r2_store['v1/desktop-updates/latest.json'].decode('utf-8'))
+            self.assertEqual(manifest_v061['version'], '0.6.1')
+            self.assertEqual(set(manifest_v061['platforms']), {'windows-x86_64'})
+            self.assertIn('/0.6.1/', manifest_v061['platforms']['windows-x86_64']['url'])
+
+    def test_publish_r2_fails_closed_when_selected_platform_artifact_is_missing(self):
+        valid_env = {
+            'R2_ACCOUNT_ID': '0123456789abcdef0123456789abcdef',
+            'R2_ACCESS_KEY_ID': 'ak-test',
+            'R2_SECRET_ACCESS_KEY': 'sk-test',
+        }
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            # Only windows-x64 is staged, so macos-arm64-only and all must fail closed before any R2 call.
+            staged, _, _, _ = self._stage_selected(root / 'only-win', '0.6.0', ['windows-x64'])
+            with patch.dict('os.environ', valid_env, clear=True), \
+                    patch.object(preview, 'tag_source', return_value=None), \
+                    patch.object(preview, 'request') as req:
+                with self.assertRaisesRegex(ValueError, 'missing staged installer'):
+                    preview.publish_r2('0.6.0', self.sha, staged, with_updater=True, platforms='macos-arm64-only')
+                with self.assertRaisesRegex(ValueError, 'missing staged installer'):
+                    preview.publish_r2('0.6.0', self.sha, staged, with_updater=True, platforms='all')
+                req.assert_not_called()
+
+            # macOS dmg staged without updater .app.tar.gz must fail closed when --with-updater is set.
+            mac_dmg_only, _, _, _ = self._stage_selected(
+                root / 'mac-no-updater', '0.6.0', ['macos-arm64'], with_sigs=False
+            )
+            with patch.dict('os.environ', valid_env, clear=True), \
+                    patch.object(preview, 'tag_source', return_value=None), \
+                    patch.object(preview, 'request') as req:
+                with self.assertRaisesRegex(ValueError, 'missing staged installer'):
+                    preview.publish_r2(
+                        '0.6.0', self.sha, mac_dmg_only, with_updater=True, platforms='macos-arm64-only'
+                    )
+                req.assert_not_called()
+
+    def test_publish_github_release_creates_windows_only_and_handles_immutable_or_editable_backfill(self):
+        version = '0.6.0'
+        win_notes = preview.release_notes(
+            version, download_host='dl.korvexor.com', published_platforms=('windows-x64',)
+        )
+        self.assertIn('Windows x64 MSI', win_notes)
+        self.assertIn('待补齐', win_notes)
+        self.assertNotIn('macos-arm64.dmg', win_notes)
+
+        merged_notes = preview.release_notes(
+            version,
+            download_host='dl.korvexor.com',
+            published_platforms=('windows-x64', 'macos-arm64'),
+        )
+        self.assertIn('Windows x64 MSI', merged_notes)
+        self.assertIn('macOS Apple Silicon DMG', merged_notes)
+        self.assertIn('macOS Intel DMG', merged_notes)  # mentioned in pending backfill notice
+        self.assertNotIn('macos-x86_64.dmg', merged_notes)
+
+        existing_win_release = {
+            'tagName': f'v{version}',
+            'isPrerelease': True,
+            'isDraft': False,
+            'assets': [],
+            'body': win_notes,
+            'url': f'https://github.com/{preview.REPOSITORY}/releases/tag/v{version}',
+        }
+        updated_release = {**existing_win_release, 'body': merged_notes}
+
+        # Case 1: Backfill when GitHub Release is immutable (HTTP 422) succeeds cleanly without failing!
+        def fake_run_immutable(cmd, **kwargs):
+            if cmd[:3] == ['gh', 'release', 'view']:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(existing_win_release), stderr='')
+            if cmd[:3] == ['gh', 'release', 'edit']:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    1,
+                    stdout='',
+                    stderr='HTTP 422: Cannot edit an immutable release (https://api.github.com/repos/...)',
+                )
+            raise AssertionError(f'unexpected subprocess call: {cmd}')
+
+        with patch.object(preview, 'tag_source', return_value=self.sha), \
+                patch.object(preview.subprocess, 'run', side_effect=fake_run_immutable):
+            preview.publish_github_release(
+                version,
+                self.sha,
+                download_host='dl.korvexor.com',
+                published_platforms=('windows-x64', 'macos-arm64'),
+            )
+
+        # Case 2: Backfill when GitHub Release IS editable updates notes and verifies merged links.
+        calls = []
+
+        def fake_run_editable(cmd, **kwargs):
+            calls.append(cmd[:3])
+            if cmd[:3] == ['gh', 'release', 'view']:
+                payload = updated_release if ['gh', 'release', 'edit'] in calls else existing_win_release
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr='')
+            if cmd[:3] == ['gh', 'release', 'edit']:
+                notes_idx = cmd.index('--notes-file') + 1
+                edited_body = Path(cmd[notes_idx]).read_text(encoding='utf-8')
+                self.assertIn('macos-arm64.dmg.sha256', edited_body)
+                self.assertIn('windows-x64.msi.sha256', edited_body)
+                return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+            raise AssertionError(f'unexpected subprocess call: {cmd}')
+
+        with patch.object(preview, 'tag_source', return_value=self.sha), \
+                patch.object(preview.subprocess, 'run', side_effect=fake_run_editable):
+            preview.publish_github_release(
+                version,
+                self.sha,
+                download_host='dl.korvexor.com',
+                published_platforms=('windows-x64', 'macos-arm64'),
+            )
+        self.assertEqual(calls, [['gh', 'release', 'view'], ['gh', 'release', 'edit'], ['gh', 'release', 'view']])
+
+        # Case 3: Non-immutable gh release edit error still fails closed!
+        def fake_run_server_error(cmd, **kwargs):
+            if cmd[:3] == ['gh', 'release', 'view']:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(existing_win_release), stderr='')
+            if cmd[:3] == ['gh', 'release', 'edit']:
+                return subprocess.CompletedProcess(cmd, 1, stdout='', stderr='HTTP 500: Internal Server Error')
+            raise AssertionError(f'unexpected subprocess call: {cmd}')
+
+        with patch.object(preview, 'tag_source', return_value=self.sha), \
+                patch.object(preview.subprocess, 'run', side_effect=fake_run_server_error):
+            with self.assertRaisesRegex(ValueError, 'update failed'):
+                preview.publish_github_release(
+                    version,
+                    self.sha,
+                    download_host='dl.korvexor.com',
+                    published_platforms=('windows-x64', 'macos-arm64'),
+                )
+
+    def test_macos_matrix_for_platforms_matches_every_selection(self):
+        self.assertEqual(preview.macos_matrix_for_platforms('windows-only'), [])
+        self.assertEqual(
+            [item['arch'] for item in preview.macos_matrix_for_platforms('all')],
+            ['arm64', 'x86_64'],
+        )
+        self.assertEqual(
+            [item['arch'] for item in preview.macos_matrix_for_platforms('macos-only')],
+            ['arm64', 'x86_64'],
+        )
+        self.assertEqual(
+            preview.macos_matrix_for_platforms('macos-arm64-only'),
+            [{'runner': 'macos-15', 'target': 'aarch64-apple-darwin', 'arch': 'arm64'}],
+        )
+        self.assertEqual(
+            preview.macos_matrix_for_platforms('macos-x86_64-only'),
+            [{'runner': 'macos-15-intel', 'target': 'x86_64-apple-darwin', 'arch': 'x86_64'}],
+        )
+
+    def test_cli_plan_and_publish_r2_accept_platforms_flag(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            gh_out = root / 'github_output.txt'
+            with patch.dict('os.environ', {'GITHUB_OUTPUT': str(gh_out)}, clear=False), \
+                    patch.object(preview, 'release_source', return_value=self.sha), \
+                    patch.object(preview.sys, 'argv', ['prog', '0.6.0', 'plan', '--platforms', 'windows-only']):
+                preview.main()
+            output_text = gh_out.read_text(encoding='utf-8')
+            self.assertIn('version=0.6.0\n', output_text)
+            self.assertIn('macos_matrix=[]\n', output_text)
+
+            staging_dir = root / 'staged'
+            with patch.object(preview, 'release_source', return_value=self.sha), \
+                    patch.object(preview, 'publish_r2') as pub, \
+                    patch.object(
+                        preview.sys,
+                        'argv',
+                        ['prog', '0.6.0', 'publish-r2', '--platforms', 'macos-arm64-only', '--with-updater', str(staging_dir)],
+                    ):
+                preview.main()
+            pub.assert_called_once_with(
+                '0.6.0',
+                self.sha,
+                staging_dir,
+                with_updater=True,
+                platforms='macos-arm64-only',
+            )
+
+    def test_release_preview_workflow_yaml_is_valid_pure_lf_and_supports_incremental_platforms(self):
+        import yaml
+
+        workflow_path = Path(__file__).resolve().parents[1] / '.github/workflows/release-preview.yml'
+        raw = workflow_path.read_bytes()
+        self.assertNotIn(b'\r', raw, 'release-preview.yml must use pure LF line endings')
+
+        doc = yaml.safe_load(raw.decode('utf-8'))
+        # PyYAML parses unquoted `on:` as boolean True in YAML 1.1.
+        triggers = doc.get('on', doc.get(True))
+        self.assertIsInstance(triggers, dict)
+        inputs = triggers['workflow_dispatch']['inputs']
+        platforms_input = inputs['platforms']
+        self.assertEqual(platforms_input['type'], 'choice')
+        self.assertEqual(platforms_input['default'], 'windows-only')
+        self.assertEqual(
+            platforms_input['options'],
+            ['windows-only', 'all', 'macos-only', 'macos-arm64-only', 'macos-x86_64-only'],
+        )
+
+        jobs = doc['jobs']
+        self.assertIn('macos_matrix', jobs['plan']['outputs'])
+        self.assertIn("inputs.platforms == 'windows-only'", jobs['windows']['if'])
+        self.assertIn("inputs.platforms == 'all'", jobs['windows']['if'])
+        self.assertIn("macos-arm64-only", jobs['macos']['if'])
+        self.assertIn("macos-x86_64-only", jobs['macos']['if'])
+        self.assertIn('fromJson(needs.plan.outputs.macos_matrix)', str(jobs['macos']['strategy']['matrix']))
+
+        publish = jobs['publish']
+        self.assertEqual(publish['needs'], ['plan', 'windows', 'macos'])
+        self.assertIn('always()', publish['if'])
+        self.assertIn("needs.plan.result == 'success'", publish['if'])
+        self.assertIn("needs.windows.result == 'skipped'", publish['if'])
+        self.assertIn("needs.macos.result == 'skipped'", publish['if'])
+        self.assertNotIn(' in (', publish['if'])
+
+        publish_runs = '\n'.join(step.get('run', '') for step in publish['steps'])
+        self.assertIn('--platforms "$PLATFORMS"', publish_runs)
+        self.assertIn('windows-only)', publish_runs)
+        self.assertIn('macos-arm64-only)', publish_runs)
+        self.assertIn('macos-x86_64-only)', publish_runs)
 
 
 if __name__ == '__main__':

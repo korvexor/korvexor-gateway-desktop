@@ -3068,6 +3068,130 @@ mod tests {
     }
 
     #[test]
+    fn parse_manifest_windows_only_release_is_safe_for_macos_clients_until_backfilled() {
+        let manifest_url =
+            Url::parse("https://dl.korvexor.com/v1/desktop-updates/latest.json").unwrap();
+        let windows_only_manifest = br#"{
+            "version": "0.6.0",
+            "pub_date": "2026-12-31T03:45:00Z",
+            "notes": "Korvexor Gateway v0.6.0",
+            "platforms": {
+                "windows-x86_64": {
+                    "url": "https://dl.korvexor.com/v1/desktop-updates/artifacts/0.6.0/korvexor-gateway-desktop-0.6.0-windows-x64.msi",
+                    "signature": "d2luLXNpZw==",
+                    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "size": 1024
+                }
+            }
+        }"#;
+
+        // macOS clients on v0.5.6 safely treat missing darwin-* entries as no update available yet.
+        assert_eq!(
+            parse_manifest_for_platform(
+                windows_only_manifest,
+                &manifest_url,
+                "0.5.6",
+                "macos",
+                "aarch64"
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            parse_manifest_for_platform(
+                windows_only_manifest,
+                &manifest_url,
+                "0.5.6",
+                "macos",
+                "x86_64"
+            ),
+            Ok(None)
+        );
+
+        // Windows clients on v0.5.6 immediately see the v0.6.0 update.
+        let win_update = parse_manifest_for_platform(
+            windows_only_manifest,
+            &manifest_url,
+            "0.5.6",
+            "windows",
+            "x86_64",
+        )
+        .expect("windows-only manifest should parse cleanly")
+        .expect("windows update should be offered");
+        assert_eq!(win_update.version, "0.6.0");
+        assert_eq!(
+            win_update.download_url.as_str(),
+            "https://dl.korvexor.com/v1/desktop-updates/artifacts/0.6.0/korvexor-gateway-desktop-0.6.0-windows-x64.msi"
+        );
+
+        // Once macOS arm64 is merged into latest.json, arm64 receives the update while Windows stays intact and Intel still safely sees None.
+        let backfilled_manifest = br#"{
+            "version": "0.6.0",
+            "pub_date": "2026-12-31T04:10:00Z",
+            "notes": "Korvexor Gateway v0.6.0",
+            "platforms": {
+                "darwin-aarch64": {
+                    "url": "https://dl.korvexor.com/v1/desktop-updates/artifacts/0.6.0/korvexor-gateway-desktop-0.6.0-macos-arm64.app.tar.gz",
+                    "signature": "bWFjLWFybTY0LXNpZw==",
+                    "sha256": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+                    "size": 2048
+                },
+                "windows-x86_64": {
+                    "url": "https://dl.korvexor.com/v1/desktop-updates/artifacts/0.6.0/korvexor-gateway-desktop-0.6.0-windows-x64.msi",
+                    "signature": "d2luLXNpZw==",
+                    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "size": 1024
+                }
+            }
+        }"#;
+
+        let mac_arm64_update = parse_manifest_for_platform(
+            backfilled_manifest,
+            &manifest_url,
+            "0.5.6",
+            "macos",
+            "aarch64",
+        )
+        .expect("backfilled manifest should parse for macOS arm64")
+        .expect("macOS arm64 update should be offered after backfill");
+        assert_eq!(mac_arm64_update.version, "0.6.0");
+        assert_eq!(
+            mac_arm64_update.download_url.as_str(),
+            "https://dl.korvexor.com/v1/desktop-updates/artifacts/0.6.0/korvexor-gateway-desktop-0.6.0-macos-arm64.app.tar.gz"
+        );
+        assert_eq!(
+            parse_manifest_for_platform(
+                backfilled_manifest,
+                &manifest_url,
+                "0.5.6",
+                "macos",
+                "x86_64"
+            ),
+            Ok(None)
+        );
+        assert!(
+            parse_manifest_for_platform(
+                backfilled_manifest,
+                &manifest_url,
+                "0.5.6",
+                "windows",
+                "x86_64"
+            )
+            .expect("windows entry should remain valid after macOS backfill")
+            .is_some()
+        );
+        assert_eq!(
+            parse_manifest_for_platform(
+                backfilled_manifest,
+                &manifest_url,
+                "0.6.0",
+                "windows",
+                "x86_64"
+            ),
+            Ok(None)
+        );
+    }
+
+    #[test]
     fn parse_manifest_rejects_same_or_older_semver_versions() {
         let manifest_url = sample_manifest_url();
         let manifest = br#"{

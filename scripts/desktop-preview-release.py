@@ -37,10 +37,37 @@ PACKAGE_TYPES = {
     'macos-arm64': 'dmg',
     'macos-x86_64': 'dmg',
 }
+PLATFORM_LABELS = {
+    'windows-x64': 'Windows x64 MSI',
+    'macos-arm64': 'macOS Apple Silicon DMG',
+    'macos-x86_64': 'macOS Intel DMG',
+}
+PLATFORM_SELECTIONS = {
+    'all': ('windows-x64', 'macos-arm64', 'macos-x86_64'),
+    'windows-only': ('windows-x64',),
+    'macos-only': ('macos-arm64', 'macos-x86_64'),
+    'macos-arm64-only': ('macos-arm64',),
+    'macos-x86_64-only': ('macos-x86_64',),
+}
+MACOS_MATRIX_ENTRIES = {
+    'macos-arm64': {
+        'runner': 'macos-15',
+        'target': 'aarch64-apple-darwin',
+        'arch': 'arm64',
+    },
+    'macos-x86_64': {
+        'runner': 'macos-15-intel',
+        'target': 'x86_64-apple-darwin',
+        'arch': 'x86_64',
+    },
+}
 UPDATER_PACKAGES = {
     'windows-x64': ('windows-x86_64', 'msi'),
     'macos-arm64': ('darwin-aarch64', 'app.tar.gz'),
     'macos-x86_64': ('darwin-x86_64', 'app.tar.gz'),
+}
+MANIFEST_KEY_TO_PLATFORM = {
+    manifest_key: platform for platform, (manifest_key, _) in UPDATER_PACKAGES.items()
 }
 STAGE_TYPES = {
     'windows-x64': ('windows-x64', 'msi'),
@@ -54,6 +81,14 @@ PRODUCT = 'korvexor-gateway-desktop'
 
 class PreviewError(ValueError):
     """A release validation message suitable for public workflow logs."""
+
+
+class PreviewHTTPError(PreviewError):
+    """An unexpected HTTP status returned by a release endpoint."""
+
+    def __init__(self, method, host, status, expected):
+        self.status = status
+        super().__init__(f'{method} {host} returned HTTP {status}, expected {expected}')
 
 
 def app_version():
@@ -85,14 +120,30 @@ def release_source(version):
     return sha
 
 
-def artifact_names(version):
-    return {platform: f'{PRODUCT}-{version}-{platform}.{suffix}' for platform, suffix in PACKAGE_TYPES.items()}
+def selected_platforms(platforms='all'):
+    if platforms not in PLATFORM_SELECTIONS:
+        raise PreviewError(f'unsupported platforms selection: {platforms}')
+    return PLATFORM_SELECTIONS[platforms]
 
 
-def updater_artifact_names(version):
+def macos_matrix_for_platforms(platforms='all'):
+    return [MACOS_MATRIX_ENTRIES[p] for p in selected_platforms(platforms) if p in MACOS_MATRIX_ENTRIES]
+
+
+def artifact_names(version, platforms='all'):
     return {
-        platform: (manifest_key, f'{PRODUCT}-{version}-{platform}.{suffix}')
-        for platform, (manifest_key, suffix) in UPDATER_PACKAGES.items()
+        platform: f'{PRODUCT}-{version}-{platform}.{PACKAGE_TYPES[platform]}'
+        for platform in selected_platforms(platforms)
+    }
+
+
+def updater_artifact_names(version, platforms='all'):
+    return {
+        platform: (
+            UPDATER_PACKAGES[platform][0],
+            f'{PRODUCT}-{version}-{platform}.{UPDATER_PACKAGES[platform][1]}',
+        )
+        for platform in selected_platforms(platforms)
     }
 
 
@@ -108,7 +159,7 @@ def request(method, path, *, host=HOST, expected=200, headers=None, body=None, t
         connection.request(method, path, body=body, headers=headers or {})
         with connection.getresponse() as response:
             if response.status != expected:
-                raise PreviewError(f'{method} {host} returned HTTP {response.status}, expected {expected}')
+                raise PreviewHTTPError(method, host, response.status, expected)
             yield response
     finally:
         connection.close()
@@ -290,9 +341,58 @@ def validate_minisign_signature(sig_text, version, filename):
     return stripped + '\n'
 
 
-def build_update_manifest(version, public_host, updater_entries, *, pub_date=None, notes=None):
+def fetch_existing_manifest(*, host=HOST):
+    path = f'/{R2_MANIFEST_KEY}'
+    try:
+        with request(
+            'GET',
+            path,
+            host=host,
+            headers={'Accept-Encoding': 'identity', 'Cache-Control': 'no-cache'},
+        ) as response:
+            status = getattr(response, 'status', 200)
+            if status == 404:
+                return None
+            data = response.read(MAX_METADATA + 1)
+    except PreviewHTTPError as err:
+        if err.status == 404:
+            return None
+        raise
+    if len(data) > MAX_METADATA:
+        raise PreviewError('existing latest.json exceeded the metadata limit')
+    if not data.strip():
+        return None
+    parsed = json.loads(data.decode('utf-8'))
+    if not isinstance(parsed, dict):
+        raise PreviewError('existing latest.json is not a JSON object')
+    return parsed
+
+
+def build_update_manifest(
+    version,
+    public_host,
+    updater_entries,
+    *,
+    existing_manifest=None,
+    pub_date=None,
+    notes=None,
+):
     timestamp = pub_date or datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     platforms = {}
+    resolved_notes = notes
+    if existing_manifest is not None:
+        if not isinstance(existing_manifest, dict):
+            raise PreviewError('existing latest.json is not a JSON object')
+        if existing_manifest.get('version') == version:
+            existing_platforms = existing_manifest.get('platforms')
+            if not isinstance(existing_platforms, dict):
+                raise PreviewError('existing latest.json platforms field is invalid')
+            for key, value in existing_platforms.items():
+                if key not in MANIFEST_KEY_TO_PLATFORM or not isinstance(value, dict):
+                    raise PreviewError(f'existing latest.json contains invalid platform entry {key!r}')
+                platforms[key] = dict(value)
+            if resolved_notes is None and isinstance(existing_manifest.get('notes'), str):
+                resolved_notes = existing_manifest['notes']
     for manifest_key, entry in sorted(updater_entries.items()):
         filename = entry['filename']
         platforms[manifest_key] = {
@@ -304,8 +404,8 @@ def build_update_manifest(version, public_host, updater_entries, *, pub_date=Non
     return {
         'version': version,
         'pub_date': timestamp,
-        'notes': notes or f'Korvexor Gateway v{version}',
-        'platforms': platforms,
+        'notes': resolved_notes or f'Korvexor Gateway v{version}',
+        'platforms': dict(sorted(platforms.items())),
     }
 
 
@@ -323,6 +423,7 @@ def verify_public_manifest(
     version,
     *,
     host=HOST,
+    expected_platforms=None,
     max_wait_secs=75,
     poll_interval_secs=5,
     monotonic=time.monotonic,
@@ -354,10 +455,17 @@ def verify_public_manifest(
     parsed = json.loads(actual.decode('utf-8'))
     if parsed.get('version') != version:
         raise PreviewError('public latest.json version mismatch')
-    expected_keys = {manifest_key for manifest_key, _ in UPDATER_PACKAGES.values()}
-    if set(parsed.get('platforms', {})) != expected_keys:
+    platforms = parsed.get('platforms')
+    if not isinstance(platforms, dict) or not platforms:
         raise PreviewError('public latest.json missing required platform entries')
-    print(f'Public readback of {R2_MANIFEST_KEY} from {host} verified (v{version})')
+    if expected_platforms is not None:
+        required_keys = set(expected_platforms)
+        if not required_keys or not required_keys.issubset(platforms):
+            raise PreviewError('public latest.json missing required platform entries')
+    print(
+        f"Public readback of {R2_MANIFEST_KEY} from {host} verified "
+        f"(v{version}, platforms={','.join(sorted(platforms))})"
+    )
 
 
 def upload(version, platform, source):
@@ -435,21 +543,70 @@ def tag_source(tag):
     return commits.get(f'{ref}^{{}}', commits.get(ref))
 
 
-def release_notes(version, *, download_host=HOST):
-    labels = ['Windows x64 MSI', 'macOS Apple Silicon DMG', 'macOS Intel DMG']
+def release_notes(version, *, download_host=HOST, published_platforms=None):
+    all_names = artifact_names(version)
+    if published_platforms is None:
+        published = tuple(PACKAGE_TYPES)
+    else:
+        published_set = set(published_platforms)
+        unknown = published_set - set(PACKAGE_TYPES)
+        if unknown:
+            raise PreviewError(f'unsupported release note platforms: {sorted(unknown)}')
+        published = tuple(p for p in PACKAGE_TYPES if p in published_set)
+        if not published:
+            raise PreviewError('release notes require at least one published platform')
     downloads = []
-    for label, filename in zip(labels, artifact_names(version).values()):
+    for platform in published:
+        filename = all_names[platform]
+        label = PLATFORM_LABELS[platform]
         url = f'https://{download_host}{PUBLIC}/{version}/{filename}'
         downloads.append(f'- **{label}** · [下载安装包]({url}) · [SHA-256]({url}.sha256)')
-    return '\n'.join([
-        f'# Korvexor Gateway Desktop v{version}', '', '## 完整安装包', '', *downloads, '',
+    pending = [PLATFORM_LABELS[p] for p in PACKAGE_TYPES if p not in published]
+    lines = [f'# Korvexor Gateway Desktop v{version}', '', '## 完整安装包', '', *downloads, '']
+    if pending:
+        lines.extend([
+            f'其他平台构建将异步补齐并自动合并到更新清单（待补齐：{"、".join(pending)}）。',
+            '',
+        ])
+    lines.extend([
         'Windows 预览包使用自签名证书。首次从 0.1.6 或更早的当前用户版迁移时，先恢复客户端配置并卸载旧版，再运行新版 MSI。', '',
         'macOS 14 或更新版本请使用对应架构的 DMG，并将应用拖入「应用程序」。预览包使用临时签名。', '',
         '本预览版通过完整安装包手动安装或更新。', '',
     ])
+    return '\n'.join(lines)
 
 
-def publish_github_release(version, sha, *, download_host=HOST):
+def _is_immutable_release_error(stderr, stdout=''):
+    combined = f'{stderr}\n{stdout}'.lower()
+    if 'immutable' in combined:
+        return True
+    return ('422' in combined or '403' in combined) and 'release' in combined and (
+        'cannot be edited' in combined
+        or 'cannot edit' in combined
+        or 'cannot be modified' in combined
+        or 'read-only' in combined
+    )
+
+
+def _validate_github_release_metadata(release, tag, sha):
+    if (tag_source(tag) != sha or release['tagName'] != tag or not release['isPrerelease']
+            or release['isDraft'] or release['assets']):
+        raise PreviewError('GitHub Release did not match the verified link-only preview')
+
+
+def publish_github_release(version, sha, *, download_host=HOST, published_platforms=None):
+    all_names = artifact_names(version)
+    if published_platforms is None:
+        requested_platforms = tuple(PACKAGE_TYPES)
+    else:
+        requested_set = set(published_platforms)
+        unknown = requested_set - set(PACKAGE_TYPES)
+        if unknown:
+            raise PreviewError(f'unsupported release platforms: {sorted(unknown)}')
+        requested_platforms = tuple(p for p in PACKAGE_TYPES if p in requested_set)
+        if not requested_platforms:
+            raise PreviewError('GitHub Release requires at least one published platform')
+
     tag = f'v{version}'
     existing = tag_source(tag)
     if existing is not None and existing != sha:
@@ -461,17 +618,64 @@ def publish_github_release(version, sha, *, download_host=HOST):
     if result.returncode:
         with TemporaryDirectory() as folder:
             notes = Path(folder) / 'notes.md'
-            notes.write_text(release_notes(version, download_host=download_host), encoding='utf-8')
+            notes.write_text(
+                release_notes(version, download_host=download_host, published_platforms=requested_platforms),
+                encoding='utf-8',
+            )
             subprocess.run(command + [
                 'create', tag, '--repo', REPOSITORY, '--target', sha, '--prerelease', '--latest=false',
                 '--title', f'Korvexor Gateway Desktop {tag}', '--notes-file', str(notes),
             ], check=True, timeout=30)
         result = subprocess.run(lookup, check=True, capture_output=True, text=True, encoding='utf-8', timeout=30)
+        release = json.loads(result.stdout)
+        _validate_github_release_metadata(release, tag, sha)
+        if any(f'https://{download_host}{PUBLIC}/{version}/{all_names[p]}.sha256' not in release['body']
+               for p in requested_platforms):
+            raise PreviewError('GitHub Release did not match the verified link-only preview')
+        print(release['url'])
+        return
+
     release = json.loads(result.stdout)
-    if (tag_source(tag) != sha or release['tagName'] != tag or not release['isPrerelease']
-            or release['isDraft'] or release['assets']
-            or any(f'https://{download_host}{PUBLIC}/{version}/{name}.sha256' not in release['body']
-                   for name in artifact_names(version).values())):
+    _validate_github_release_metadata(release, tag, sha)
+    existing_body_platforms = {
+        platform for platform, name in all_names.items()
+        if f'https://{download_host}{PUBLIC}/{version}/{name}.sha256' in release['body']
+    }
+    merged_platforms = tuple(
+        p for p in PACKAGE_TYPES if p in existing_body_platforms or p in set(requested_platforms)
+    )
+    if set(requested_platforms).issubset(existing_body_platforms):
+        print(release['url'])
+        return
+
+    with TemporaryDirectory() as folder:
+        notes = Path(folder) / 'notes.md'
+        notes.write_text(
+            release_notes(version, download_host=download_host, published_platforms=merged_platforms),
+            encoding='utf-8',
+        )
+        edit_result = subprocess.run(
+            command + ['edit', tag, '--repo', REPOSITORY, '--notes-file', str(notes)],
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            timeout=30,
+        )
+    if edit_result.returncode:
+        if _is_immutable_release_error(edit_result.stderr, edit_result.stdout):
+            print(
+                f'GitHub Release {tag} is immutable and could not be edited during backfill; '
+                f'R2 artifacts and {R2_MANIFEST_KEY} are already live and verified ({release["url"]})'
+            )
+            return
+        detail = (edit_result.stderr or edit_result.stdout).strip() or f'exit {edit_result.returncode}'
+        raise PreviewError(f'GitHub Release {tag} update failed: {detail}')
+
+    result = subprocess.run(lookup, check=True, capture_output=True, text=True, encoding='utf-8', timeout=30)
+    release = json.loads(result.stdout)
+    _validate_github_release_metadata(release, tag, sha)
+    if any(f'https://{download_host}{PUBLIC}/{version}/{all_names[p]}.sha256' not in release['body']
+           for p in merged_platforms):
         raise PreviewError('GitHub Release did not match the verified link-only preview')
     print(release['url'])
 
@@ -523,17 +727,17 @@ def _verify_staged_file(staging_dir, filename):
     return actual, length
 
 
-def verify_staged_dir(version, staging_dir):
+def verify_staged_dir(version, staging_dir, *, platforms='all'):
     digests = {}
-    for filename in artifact_names(version).values():
+    for filename in artifact_names(version, platforms=platforms).values():
         actual, _ = _verify_staged_file(staging_dir, filename)
         digests[filename] = actual
     return digests
 
 
-def verify_staged_updater_dir(version, staging_dir):
+def verify_staged_updater_dir(version, staging_dir, *, platforms='all'):
     entries = {}
-    for _, (manifest_key, filename) in updater_artifact_names(version).items():
+    for _, (manifest_key, filename) in updater_artifact_names(version, platforms=platforms).items():
         actual_sha, size = _verify_staged_file(staging_dir, filename)
         sig_path = staging_dir / f'{filename}.sig'
         if sig_path.is_symlink() or not sig_path.is_file():
@@ -550,15 +754,17 @@ def verify_staged_updater_dir(version, staging_dir):
     return entries
 
 
-def publish_r2(version, sha, staging_dir, *, with_updater=False):
+def publish_r2(version, sha, staging_dir, *, with_updater=False, platforms='all'):
+    selected = selected_platforms(platforms)
     if (existing := tag_source(f'v{version}')) is not None and existing != sha:
         raise PreviewError('GitHub tag already belongs to a different source commit')
     r2 = r2_config(required=True)
-    digests = verify_staged_dir(version, staging_dir)
-    updater_entries = verify_staged_updater_dir(version, staging_dir) if with_updater else None
+    digests = verify_staged_dir(version, staging_dir, platforms=platforms)
+    updater_entries = verify_staged_updater_dir(version, staging_dir, platforms=platforms) if with_updater else None
 
     mirror_release_to_r2(r2, version, digests, staging_dir)
 
+    published_platforms = selected
     if updater_entries is not None:
         prefix = f"{PUBLIC.lstrip('/')}/{version}"
         # Upload macOS .app.tar.gz archives (not already uploaded by mirror_release_to_r2) and all .sig files.
@@ -588,8 +794,14 @@ def publish_r2(version, sha, staging_dir, *, with_updater=False):
             )
             verify_public_sig(version, filename, entry['sig_bytes'], host=r2['public_host'])
 
-        # Atomically publish mutable latest.json ONLY after every versioned artifact + .sig verified on public host.
-        manifest = build_update_manifest(version, r2['public_host'], updater_entries)
+        # Fetch existing latest.json so same-version backfills merge platforms without losing prior ones.
+        existing_manifest = fetch_existing_manifest(host=r2['public_host'])
+        manifest = build_update_manifest(
+            version,
+            r2['public_host'],
+            updater_entries,
+            existing_manifest=existing_manifest,
+        )
         manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + '\n').encode('utf-8')
         upload_r2_bytes(
             r2,
@@ -598,9 +810,23 @@ def publish_r2(version, sha, staging_dir, *, with_updater=False):
             'application/json; charset=utf-8',
             cache_control=R2_MANIFEST_CACHE_CONTROL,
         )
-        verify_public_manifest(manifest_bytes, version, host=r2['public_host'])
+        verify_public_manifest(
+            manifest_bytes,
+            version,
+            host=r2['public_host'],
+            expected_platforms=set(updater_entries),
+        )
+        published_platforms = tuple(
+            p for p in PACKAGE_TYPES
+            if p in selected or any(MANIFEST_KEY_TO_PLATFORM[k] == p for k in manifest['platforms'])
+        )
 
-    publish_github_release(version, sha, download_host=r2['public_host'])
+    publish_github_release(
+        version,
+        sha,
+        download_host=r2['public_host'],
+        published_platforms=published_platforms,
+    )
 
 
 def finalize(version, sha):
@@ -627,7 +853,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('version')
     commands = parser.add_subparsers(dest='command', required=True)
-    commands.add_parser('plan')
+    plan_cmd = commands.add_parser('plan')
+    plan_cmd.add_argument('--platforms', choices=tuple(PLATFORM_SELECTIONS), default='all')
     commands.add_parser('probe')
     commands.add_parser('probe-r2')
     stage = commands.add_parser('stage')
@@ -640,14 +867,17 @@ def main():
     pub_r2 = commands.add_parser('publish-r2')
     pub_r2.add_argument('staging_dir', type=Path)
     pub_r2.add_argument('--with-updater', action='store_true')
+    pub_r2.add_argument('--platforms', choices=tuple(PLATFORM_SELECTIONS), default='all')
     commands.add_parser('finalize')
     args = parser.parse_args()
 
     sha = release_source(args.version)
     if args.command == 'plan':
+        macos_matrix = json.dumps(macos_matrix_for_platforms(args.platforms), separators=(',', ':'))
         with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
             output.write(f'version={args.version}\n')
-        print(f'Preview version {args.version} pinned to {sha}')
+            output.write(f'macos_matrix={macos_matrix}\n')
+        print(f'Preview version {args.version} pinned to {sha} (platforms={args.platforms})')
     elif args.command == 'probe':
         check_intake()
         r2 = r2_config()
@@ -660,7 +890,13 @@ def main():
     elif args.command == 'upload':
         upload(args.version, args.platform, args.file)
     elif args.command == 'publish-r2':
-        publish_r2(args.version, sha, args.staging_dir, with_updater=args.with_updater)
+        publish_r2(
+            args.version,
+            sha,
+            args.staging_dir,
+            with_updater=args.with_updater,
+            platforms=args.platforms,
+        )
     else:
         finalize(args.version, sha)
 
